@@ -82,10 +82,11 @@ That one comes from writing every `CREATE` before any `INSERT` while
 still dumping the target of a materialized view, so the view fires on
 rows the file also carries: the mistake Chapter 1 warns about.
 
-Nine more cases cover one fixed bug each, with their own small
+Eleven more cases cover one fixed bug each, with their own small
 databases: `ch-null-key`, `pg-null-key`, `ch-native-memory`,
 `ch-native-failed-read`, `ch-native-faults`, `ch-mv-history`,
-`ch-restore-beside`, `pg-restore-beside` and `pg-partitions`.
+`ch-restore-beside`, `pg-restore-beside`, `pg-partitions`,
+`pg-generated` and `pg-fk-cycle`.
 Moving the harness into Go tests behind a build tag is still open.
 
 ## Testing the retry path

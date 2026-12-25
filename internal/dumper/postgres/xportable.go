@@ -83,7 +83,14 @@ func toSchemaTables(tables []*entity) []schema.Table {
 				t = *origin
 			}
 			col := schema.Column{Name: c.Name, Type: t, Nullable: !c.NotNull, Comment: userComment}
-			if c.Default != "" {
+			switch {
+			case c.Generated != "":
+				// The portable schema has no generated columns. The
+				// column is carried as an ordinary one with its values,
+				// and that is said, not done silently (bug 0017). Its
+				// expression is not a default and is not carried as one.
+				fmt.Fprintf(os.Stderr, "%s.%s.%s: generated column, carried as plain values\n", e.Schema, e.Name, c.Name)
+			case c.Default != "":
 				col.Default = &schema.Expr{SourceDialect: string(config.Postgres), Text: c.Default}
 			}
 			cols = append(cols, col)

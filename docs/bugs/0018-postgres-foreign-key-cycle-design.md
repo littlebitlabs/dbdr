@@ -1,7 +1,7 @@
 # 0018 — A Postgres schema with a foreign-key cycle cannot be restored (design)
 
 Research: [0018 research](0018-postgres-foreign-key-cycle-research.md).
-**Awaiting approval. Nothing is fixed yet.**
+**Approved on 2026-12-25 with options 1(a) and 2(a). Fixed; see "As implemented".**
 
 ## Fix: foreign keys are added after the tables exist
 
@@ -61,3 +61,29 @@ the same line on the terminal.
 - Loading data into tables of a cycle (open decision 2).
 - Deferrable constraints: `pg_get_constraintdef` already writes
   `DEFERRABLE` where the source has it, and that is kept.
+
+## As implemented
+
+- As designed, with open decisions 1(a) and 2(a): every foreign key is
+  added in the "Foreign keys" section, and loading data into the tables
+  of a cycle is left to issue #24.
+- **Found while implementing, and fixed with it:** a foreign key on a
+  partitioned table has one `pg_constraint` row per partition as well.
+  Those were written inside each partition's `CREATE TABLE`. Added
+  again by name after the parent's they would fail, so they are left
+  out; adding the parent's, after the partitions are attached, creates
+  them.
+- The foreign-key drops of `--add-drop-statement` also fix something
+  the research did not list: a schema file with drop statements could
+  not be applied twice whenever one table referenced another, cycle or
+  not, because the referenced table could not be dropped.
+- The cycle line is now a note, in the file and on standard error.
+- Run on 2026-12-25 on PostgreSQL 17.10 and 18 (integration case
+  `pg-fk-cycle`): a two-table cycle with a deferrable constraint, a
+  self-reference with rows, a parent and child with rows, and a
+  partitioned table with a foreign key. `pg_constraint` lists the same
+  foreign keys as the source, a foreign key is enforced afterwards, and
+  a schema with drops applies twice. The other Postgres cases pass with
+  the new layout.
+- **Not covered:** data in the tables of a cycle (issue #24).
+- Tests: `postgres/ddl_test.go`, integration case `pg-fk-cycle`.

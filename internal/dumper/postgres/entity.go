@@ -31,6 +31,11 @@ type column struct {
 	// a plain nextval() default, if any, is in Default instead). Mirrors
 	// pg_attribute.attidentity's 'a'/'d'/'' values.
 	Identity string
+
+	// Generated is "STORED", "VIRTUAL", or "" (not a generated column).
+	// Mirrors pg_attribute.attgenerated's 's'/'v'/'' values. For such a
+	// column Default holds the generation expression, not a default.
+	Generated string
 }
 
 // entity is one dumpable object in a Postgres database: a table, view,
@@ -44,10 +49,18 @@ type entity struct {
 
 	ViewDef string // views/matviews only: pg_get_viewdef() body
 
-	// Constraints holds PRIMARY KEY/UNIQUE/FOREIGN KEY/CHECK constraints,
-	// name plus clause (from pg_get_constraintdef()), ready to append
-	// inside the CREATE TABLE's column list as "CONSTRAINT name clause".
+	// Constraints holds PRIMARY KEY/UNIQUE/CHECK constraints, name plus
+	// clause (from pg_get_constraintdef()), ready to append inside the
+	// CREATE TABLE's column list as "CONSTRAINT name clause".
 	Constraints []namedDef
+
+	// ForeignKeys holds the FOREIGN KEY constraints, in the same form.
+	// They are not written inside CREATE TABLE: each is added with ALTER
+	// TABLE after every table exists, so tables whose foreign keys form
+	// a cycle can be created (bug 0018). A foreign key a partition has
+	// only because its parent has it is not listed; adding the parent's
+	// creates it.
+	ForeignKeys []namedDef
 
 	// IndexDefs holds CREATE INDEX statements (from pg_get_indexdef()) for
 	// indexes not already implied by a constraint above.

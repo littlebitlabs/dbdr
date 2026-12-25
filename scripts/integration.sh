@@ -22,6 +22,8 @@
 #        ch-mv-history                                 (bug 0013)
 #        ch-restore-beside pg-restore-beside           (bug 0015)
 #        pg-partitions                                 (bug 0016)
+#        pg-generated                                  (bug 0017)
+#        pg-fk-cycle                                   (bug 0018)
 #
 # Environment overrides:
 #   CH_IMAGE   ClickHouse image   (default clickhouse/clickhouse-server:26.10)
@@ -55,13 +57,14 @@ CASES=()
 for arg in "$@"; do
   case "$arg" in
     --keep) KEEP=1 ;;
-    -h|--help) sed -n '2,34p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,36p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) CASES+=("$arg") ;;
   esac
 done
 ALL_CASES=(ch-sql ch-native ch-portable-ch ch-portable-pg pg-native pg-portable-pg pg-portable-ch
   ch-native-memory ch-native-failed-read ch-null-key pg-null-key ch-native-faults
-  ch-mv-history ch-restore-beside pg-restore-beside pg-partitions)
+  ch-mv-history ch-restore-beside pg-restore-beside pg-partitions
+  pg-generated pg-fk-cycle)
 [ ${#CASES[@]} -eq 0 ] && CASES=("${ALL_CASES[@]}")
 for c in "${CASES[@]}"; do
   [[ " ${ALL_CASES[*]} " == *" $c "* ]] || { echo "unknown case: $c" >&2; exit 2; }
@@ -761,6 +764,104 @@ ORDER BY 1"
   expect_eq "pg-partitions (portable to clickhouse)" "$pwant" \
     "$(ch_q dbdr-it-ch-dst "SELECT (SELECT count() FROM it_part.ev), (SELECT uniqExact(id) FROM it_part.ev), (SELECT sum(id) FROM it_part.ev), (SELECT count() FROM it_part.base), (SELECT count() FROM it_part.child), (SELECT count() FROM it_part.ref)" | tr '\t' ' ')"
   echo "ok   pg-partitions (portable: one table, every row once, on both engines)"
+}
+
+# Bug 0017: a generated column stays generated, its values are computed
+# by the destination and not carried in the archive, and the table can be
+# restored at all. A virtual column is covered where the source has them
+# (PostgreSQL 18 and later).
+case_pg-generated() {
+  pg_fresh it_gen
+  local virtual=""
+  if [ "$(pg_q dbdr-it-pg-src it_gen "SELECT current_setting('server_version_num')::int >= 180000")" = "t" ]; then
+    virtual=', v int GENERATED ALWAYS AS (a * 2) VIRTUAL'
+  fi
+  pg_load dbdr-it-pg-src it_gen <<SQL
+CREATE TABLE g (id int PRIMARY KEY, a int NOT NULL, total int GENERATED ALWAYS AS (a + id) STORED, b int DEFAULT 7, label text GENERATED ALWAYS AS ('n' || a::text) STORED NOT NULL$virtual);
+CREATE TABLE plain (id int GENERATED ALWAYS AS IDENTITY PRIMARY KEY, n int DEFAULT 0);
+INSERT INTO g (id, a) SELECT x, x % 100 FROM generate_series(1, 60000) x;
+INSERT INTO plain (n) SELECT x FROM generate_series(1, 1000) x;
+ANALYZE;
+SQL
+  local q="SELECT 'g ' || count(*) || ' ' || sum(total) || ' ' || sum(b) || ' ' || sum(hashtext(g::text)::bigint) FROM g
+UNION ALL SELECT 'plain ' || count(*) || ' ' || sum(n) || ' ' || sum(id) FROM plain
+UNION ALL SELECT 'generated ' || string_agg(attname::text || '=' || attgenerated::text || '/' || attnotnull::text, ',' ORDER BY attnum) FROM pg_attribute WHERE attrelid = 'g'::regclass AND attnum > 0 AND attgenerated <> ''
+UNION ALL SELECT 'expr ' || string_agg(pg_get_expr(adbin, adrelid), ',' ORDER BY adnum) FROM pg_attrdef WHERE adrelid = 'g'::regclass
+ORDER BY 1"
+  local want; want="$(pg_q dbdr-it-pg-src it_gen "$q")"
+  [[ "$want" == *"generated total=s/"* ]] || { echo "FAIL pg-generated: fixture is not as expected" >&2; echo "$want" >&2; return 1; }
+
+  dbdr_pg_src -db=it_gen --only=schema -o="$WORK/gen.sql"
+  dbdr_pg_src -db=it_gen --only=data -fmt=native --fetch-batch-size=20000 -o="$WORK/gen.zip"
+  restore_pg_dst -s="$WORK/gen.sql" -d="$WORK/gen.zip"
+  compare "pg-generated (native)" "$want" "$(pg_q dbdr-it-pg-dst it_gen "$q")"
+  expect_eq "pg-generated (a new row's value is computed)" "70001 n1" \
+    "$(pg_q dbdr-it-pg-dst it_gen "INSERT INTO g (id, a) VALUES (70000, 1) RETURNING total || ' ' || label" | head -1)"
+  echo "ok   pg-generated (new row computed by the destination)"
+
+  # The data alone, into a schema that pg_dump made.
+  pg_q dbdr-it-pg-dst postgres "DROP DATABASE it_gen WITH (FORCE)" >/dev/null
+  pg_q dbdr-it-pg-dst postgres "CREATE DATABASE it_gen" >/dev/null
+  docker exec dbdr-it-pg-src pg_dump -U postgres --schema-only it_gen | pg_load dbdr-it-pg-dst it_gen
+  restore_pg_dst -d="$WORK/gen.zip"
+  compare "pg-generated (native data into a pg_dump schema)" "$want" "$(pg_q dbdr-it-pg-dst it_gen "$q")"
+
+  # Portable: the column travels as an ordinary one, and the dump says so.
+  local pq="SELECT count(*) || ' ' || sum(total) || ' ' || sum(a) FROM g"
+  local pwant; pwant="$(pg_q dbdr-it-pg-src it_gen "$pq")"
+  dbdr_pg_src -db=it_gen --only=schema -fmt=portable -o="$WORK/gen.dbschema" 2>"$WORK/gen.err"
+  grep -q "g.total: generated column, carried as plain values" "$WORK/gen.err" \
+    || { echo "FAIL pg-generated: the portable dump did not say the column is carried as plain values" >&2; cat "$WORK/gen.err" >&2; return 1; }
+  dbdr_pg_src -db=it_gen --only=data -fmt=portable --fetch-batch-size=20000 -o="$WORK/gen.dbdata"
+  pg_q dbdr-it-pg-dst postgres "DROP DATABASE it_gen WITH (FORCE)" >/dev/null
+  restore_pg_dst -s="$WORK/gen.dbschema" -d="$WORK/gen.dbdata"
+  expect_eq "pg-generated (portable to postgres, as plain values)" "$pwant" "$(pg_q dbdr-it-pg-dst it_gen "$pq")"
+  echo "ok   pg-generated (portable: carried as plain values, and the dump says so)"
+}
+
+# Bug 0018: foreign keys are added after every table exists, so a cycle
+# of foreign keys can be restored, and a schema with drop statements can
+# be applied twice. The tables of the cycle hold no rows: loading data
+# into a cycle is issue #24. The self-reference and the parent/child
+# pair do hold rows.
+case_pg-fk-cycle() {
+  pg_fresh it_fk
+  pg_load dbdr-it-pg-src it_fk <<'SQL'
+CREATE TABLE a (id int PRIMARY KEY, b_id int);
+CREATE TABLE b (id int PRIMARY KEY, a_id int REFERENCES a(id));
+ALTER TABLE a ADD CONSTRAINT a_b_fk FOREIGN KEY (b_id) REFERENCES b(id) DEFERRABLE INITIALLY DEFERRED;
+CREATE TABLE tree (id int PRIMARY KEY, parent int REFERENCES tree(id) ON DELETE CASCADE);
+CREATE TABLE zparent (id int PRIMARY KEY);
+CREATE TABLE child (id int PRIMARY KEY, p int NOT NULL REFERENCES zparent(id) ON UPDATE CASCADE);
+CREATE TABLE pt (id int PRIMARY KEY, p int REFERENCES zparent(id)) PARTITION BY HASH (id);
+CREATE TABLE pt0 PARTITION OF pt FOR VALUES WITH (modulus 2, remainder 0);
+CREATE TABLE pt1 PARTITION OF pt FOR VALUES WITH (modulus 2, remainder 1);
+INSERT INTO tree SELECT g, NULLIF(g / 2, 0) FROM generate_series(1, 5000) g;
+INSERT INTO zparent SELECT g FROM generate_series(1, 100) g;
+INSERT INTO child SELECT g, 1 + g % 100 FROM generate_series(1, 20000) g;
+INSERT INTO pt SELECT g, 1 + g % 100 FROM generate_series(1, 2000) g;
+ANALYZE;
+SQL
+  local q="SELECT 'fk ' || conrelid::regclass || ' ' || conname || ' ' || pg_get_constraintdef(oid) || ' parent=' || (conparentid <> 0) FROM pg_constraint WHERE contype = 'f' AND connamespace = 'public'::regnamespace
+UNION ALL SELECT 'rows ' || (SELECT count(*) FROM tree) || ' ' || (SELECT count(*) FROM zparent) || ' ' || (SELECT count(*) || ' ' || sum(p) FROM child) || ' ' || (SELECT count(*) FROM pt)
+ORDER BY 1"
+  local want; want="$(pg_q dbdr-it-pg-src it_fk "$q")"
+  [[ "$want" == *"fk a a_b_fk"* && "$want" == *"fk b b_a_id_fkey"* ]] || { echo "FAIL pg-fk-cycle: fixture is not as expected" >&2; echo "$want" >&2; return 1; }
+
+  dbdr_pg_src -db=it_fk --only=schema -o="$WORK/fk.sql" 2>"$WORK/fk.err"
+  grep -q "dependency cycle among" "$WORK/fk.err" \
+    || { echo "FAIL pg-fk-cycle: the dump did not report the cycle on the terminal" >&2; cat "$WORK/fk.err" >&2; return 1; }
+  dbdr_pg_src -db=it_fk --only=data -fmt=native -o="$WORK/fk.zip"
+  restore_pg_dst -s="$WORK/fk.sql" -d="$WORK/fk.zip"
+  compare "pg-fk-cycle (schema and data)" "$want" "$(pg_q dbdr-it-pg-dst it_fk "$q")"
+  expect_fail "pg-fk-cycle (a foreign key is enforced after the restore)" "violates foreign key" \
+    pg_q dbdr-it-pg-dst it_fk "INSERT INTO child VALUES (99999, 12345)"
+
+  # With drop statements, the file can be applied over itself.
+  dbdr_pg_src -db=it_fk --only=schema --add-drop-statement -o="$WORK/fkdrop.sql" 2>/dev/null
+  restore_pg_dst -s="$WORK/fkdrop.sql"
+  restore_pg_dst -s="$WORK/fkdrop.sql" -d="$WORK/fk.zip"
+  compare "pg-fk-cycle (schema with drops, applied twice)" "$want" "$(pg_q dbdr-it-pg-dst it_fk "$q")"
 }
 
 # ---------------------------------------------------------------- main

@@ -327,6 +327,78 @@ func buildRangePredicates(splitCol string, boundaries []string) []string {
 	return predicates
 }
 
+// selectList is what a native dump reads from e: every column, or, if e
+// has generated columns, every other column by name in column order. A
+// generated column's value is computed by the destination, and COPY
+// refuses a value for it (bug 0017). For a table without one the query
+// is the same as it always was.
+func selectList(e *entity) string {
+	var names []string
+	generated := false
+	for _, c := range e.Columns {
+		if c.Generated != "" {
+			generated = true
+			continue
+		}
+		names = append(names, quoteIdent(c.Name))
+	}
+	if !generated {
+		return "*"
+	}
+	return strings.Join(names, ", ")
+}
+
+// destColumn is one column of the table a load goes into.
+type destColumn struct {
+	Name      string
+	Generated bool
+}
+
+// destColumns reads target's columns, in column order.
+func destColumns(ctx context.Context, conn *pgx.Conn, schema, name string) ([]destColumn, error) {
+	rows, err := conn.Query(ctx, `
+		SELECT a.attname, COALESCE(to_jsonb(a)->>'attgenerated', '') <> ''
+		FROM pg_attribute a
+		JOIN pg_class c ON c.oid = a.attrelid
+		JOIN pg_namespace n ON n.oid = c.relnamespace
+		WHERE n.nspname = $1 AND c.relname = $2
+		  AND a.attnum > 0 AND NOT a.attisdropped
+		ORDER BY a.attnum`, schema, name)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var cols []destColumn
+	for rows.Next() {
+		var c destColumn
+		if err := rows.Scan(&c.Name, &c.Generated); err != nil {
+			return nil, err
+		}
+		cols = append(cols, c)
+	}
+	return cols, rows.Err()
+}
+
+// copyFromQuery is the statement that loads an archive's rows into
+// target. If the table has generated columns, the others are named, in
+// column order, which is what the dump read (see selectList); otherwise
+// the statement is the same as it always was.
+func copyFromQuery(target string, cols []destColumn) string {
+	var names []string
+	generated := false
+	for _, c := range cols {
+		if c.Generated {
+			generated = true
+			continue
+		}
+		names = append(names, quoteIdent(c.Name))
+	}
+	if !generated {
+		return fmt.Sprintf("COPY %s FROM STDIN (FORMAT binary)", target)
+	}
+	return fmt.Sprintf("COPY %s (%s) FROM STDIN (FORMAT binary)", target, strings.Join(names, ", "))
+}
+
 // copyOuter runs a COPY ... TO STDOUT and writes its output to w. It is
 // what fetchRangeNative needs from a connection, so tests can supply one.
 type copyOuter func(ctx context.Context, w io.Writer, copyQuery string) error
@@ -337,7 +409,7 @@ type copyOuter func(ctx context.Context, w io.Writer, copyQuery string) error
 // only when it is complete, so a failed attempt never leaves partial
 // bytes in the output -- a retry re-issues the exact same (static) query.
 func fetchRangeNative(ctx context.Context, conn *pgx.Conn, spool *compress.Spool, cfg *config.Config, e *entity, predicate string, dst io.Writer) error {
-	query := fmt.Sprintf("SELECT * FROM %s", e.dataSource())
+	query := fmt.Sprintf("SELECT %s FROM %s", selectList(e), e.dataSource())
 	if predicate != "" {
 		query += " WHERE " + predicate
 	}
@@ -450,7 +522,11 @@ func (d *Dumper) RestoreNative(ctx context.Context, cfg *config.Config, database
 
 	schema, name := splitTableName(table)
 	target := quoteIdent(schema) + "." + quoteIdent(name)
-	query := fmt.Sprintf("COPY %s FROM STDIN (FORMAT binary)", target)
+	cols, err := destColumns(ctx, conn, schema, name)
+	if err != nil {
+		return fmt.Errorf("load %s: read the table's columns: %w", target, err)
+	}
+	query := copyFromQuery(target, cols)
 
 	hadRows, err := hasRows(ctx, conn, target)
 	if err != nil {

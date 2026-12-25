@@ -23,8 +23,8 @@ tested). Each bug also has a GitHub issue.
 | 14 | [#18](https://github.com/littlebitlabs/dbdr/issues/18) | A native dump holds a whole range, or a whole table, in memory | fixed (v0.11.1) | [research](0014-native-dump-memory-unbounded-research.md) | [design](0014-native-dump-memory-unbounded-design.md) |
 | 15 | [#19](https://github.com/littlebitlabs/dbdr/issues/19) | A same-engine restore ignores `--database` and appends to existing rows | fixed (v0.11.1) | [research](0015-same-engine-restore-destination-research.md) | [design](0015-same-engine-restore-destination-design.md) |
 | 16 | [#20](https://github.com/littlebitlabs/dbdr/issues/20) | A partitioned Postgres table is dumped twice and restored unpartitioned | fixed (v0.11.1) | [research](0016-postgres-partitioned-tables-research.md) | [design](0016-postgres-partitioned-tables-design.md) |
-| 17 | [#41](https://github.com/littlebitlabs/dbdr/issues/41) | A Postgres generated column is dumped as a `DEFAULT`, and its table cannot be restored | open, design awaiting approval | [research](0017-postgres-generated-columns-research.md) | [design](0017-postgres-generated-columns-design.md) |
-| 18 | [#42](https://github.com/littlebitlabs/dbdr/issues/42) | A Postgres schema with a foreign-key cycle cannot be restored | open, design awaiting approval | [research](0018-postgres-foreign-key-cycle-research.md) | [design](0018-postgres-foreign-key-cycle-design.md) |
+| 17 | [#41](https://github.com/littlebitlabs/dbdr/issues/41) | A Postgres generated column is dumped as a `DEFAULT`, and its table cannot be restored | fixed (v0.12.1) | [research](0017-postgres-generated-columns-research.md) | [design](0017-postgres-generated-columns-design.md) |
+| 18 | [#42](https://github.com/littlebitlabs/dbdr/issues/42) | A Postgres schema with a foreign-key cycle cannot be restored | fixed (v0.12.1) | [research](0018-postgres-foreign-key-cycle-research.md) | [design](0018-postgres-foreign-key-cycle-design.md) |
 
 Bugs 1 to 4 were found on 2026-11-27, while every transcript in the
 `book/` was checked against real ClickHouse 26.6 and Postgres 16
@@ -50,4 +50,7 @@ the design and what was not tested.
 
 Bugs 17 and 18 were found on 2026-12-25 by reading the code while a
 list of requested features was checked against it, and reproduced the
-same day against PostgreSQL 18.7.
+same day against PostgreSQL 18.7. Both designs were approved that day
+with their recommended options, and both fixes are checked by the
+integration script (`pg-generated`, `pg-fk-cycle`) on PostgreSQL 17.10
+and 18.

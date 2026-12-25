@@ -42,7 +42,21 @@ func writeSchemaCreates(w io.Writer, entities []*entity) {
 // shouldn't be able to interact with data being reloaded below it. Tables
 // aren't included here since their own CREATE (with DROP if addDrop is
 // set) handles them individually, in dependency order.
+//
+// The foreign keys of those tables are dropped here too. A table is
+// dropped without CASCADE, so one that another table still references
+// could not be dropped, and a schema file could not be applied twice.
 func writeDropPreamble(w io.Writer, entities []*entity) {
+	if drops := dropForeignKeyStatements(entities); len(drops) > 0 {
+		fmt.Fprintf(w, "-- ----------------------------\n")
+		fmt.Fprintf(w, "-- Drop existing foreign keys first, so the tables below can be dropped\n")
+		fmt.Fprintf(w, "-- ----------------------------\n")
+		for _, stmt := range drops {
+			fmt.Fprintf(w, "%s;\n", stmt)
+		}
+		fmt.Fprintln(w)
+	}
+
 	var names []string
 	for _, e := range entities {
 		if e.Kind == kindView || e.Kind == kindMatview {

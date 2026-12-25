@@ -1,7 +1,7 @@
 # 0017 — A Postgres generated column is dumped as a DEFAULT, and its table cannot be restored (design)
 
 Research: [0017 research](0017-postgres-generated-columns-research.md).
-**Awaiting approval. Nothing is fixed yet.**
+**Approved on 2026-12-25 with option 1(a). Fixed; see "As implemented".**
 
 ## Fix, part 1: the schema says the column is generated
 
@@ -66,3 +66,29 @@ not done silently.
 
 - Enum, domain and extension types, which are issue #23.
 - A portable restore does not recreate the column as generated.
+
+## As implemented
+
+- As designed, with open decision 1(a): an archive made before the fix
+  is refused by the load, and the README says to dump again.
+- `attgenerated` is read as `to_jsonb(a)->>'attgenerated'`, in the dump
+  and in the load, so both queries also run on a server older than
+  PostgreSQL 12, which has no such column.
+- For a table without generated columns the dump still reads `SELECT *`
+  and the load still runs `COPY <table> FROM STDIN`, byte for byte as
+  before.
+- The portable schema no longer carries the generation expression as
+  the column's default. It was not a default, and the destination
+  dropped it with a warning.
+- Run on 2026-12-25 on PostgreSQL 17.10 and 18 (integration case
+  `pg-generated`): two stored columns, one of them `NOT NULL`, and on 18
+  a virtual one. Counts, sums, a row checksum, `attgenerated` and the
+  expressions match the source, also when the data is restored into a
+  schema made by `pg_dump`; a row inserted afterwards has its value
+  computed.
+- **Not covered:** a table whose every column is generated (the load
+  then names no column and fails loudly); enum, domain and extension
+  types (issue #23); a portable restore does not recreate the column as
+  generated.
+- Tests: `postgres/ddl_test.go`, `postgres/native_test.go`, integration
+  case `pg-generated`.

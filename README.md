@@ -254,6 +254,18 @@ combined into the same dependency graph and topologically sorted, same
 algorithm as ClickHouse (Kahn's, alphabetical tie-breaking, cycles
 reported and pushed to the end).
 
+Foreign keys are not written inside `CREATE TABLE`. The schema file adds
+each one with `ALTER TABLE ... ADD CONSTRAINT` in a "Foreign keys"
+section, after every table exists and every partition is attached, the
+same layout `pg_dump` uses. So the order of the tables does not decide
+whether the file can be applied, and tables whose foreign keys form a
+cycle restore; the dump names such a cycle in a note, in the file and on
+the terminal. With `--add-drop-statement` the file drops those foreign
+keys first, so it can be applied over itself. Data is still loaded with
+the foreign keys in place: a native load into tables of a cycle that
+hold rows can be refused by them (loading data before foreign keys is
+issue #24).
+
 One ordering wrinkle Postgres has that ClickHouse doesn't: a `SERIAL`
 column's sequence must exist *before* the table (so its `DEFAULT
 nextval(...)` resolves), but `ALTER SEQUENCE ... OWNED BY` -- which links
@@ -371,6 +383,17 @@ separate tables in the portable dump. An archive made by v0.10 or
 earlier holds a partitioned table's rows twice (under the parent and
 under the partitions); dump again with this version rather than restore
 such an archive.
+
+**Generated columns.** A column defined `GENERATED ALWAYS AS (...)
+STORED` (or `VIRTUAL`, PostgreSQL 18) is created as generated. Its
+values are not in a native archive: the destination computes them, and
+`dbdr restore` loads the other columns by name. A native archive made by
+v0.11 or earlier holds the generated value as one more field and is
+refused by the load (`row field count ...`); dump again with this
+version. `--format=portable` has no generated columns: the column
+travels as an ordinary one with its values, and the dump says so
+(`<schema>.<table>.<column>: generated column, carried as plain
+values`).
 
 **Materialized views.** Postgres has no equivalent of a live
 materialized-view trigger -- a Postgres materialized view is a static

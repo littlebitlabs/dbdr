@@ -161,3 +161,32 @@ func TestSplitTableName(t *testing.T) {
 		t.Errorf("got %q.%q", s, n)
 	}
 }
+
+// Bug 0017: generated columns are computed by the destination, so they
+// are neither read into the archive nor named in the load.
+func TestSelectList(t *testing.T) {
+	plain := tbl("plain")
+	if got := selectList(plain); got != "*" {
+		t.Errorf("no generated column: got %q, want * (the query must not change)", got)
+	}
+	g := tbl("g")
+	g.Columns = append(g.Columns,
+		column{Name: "total", Type: "integer", Generated: "STORED"},
+		column{Name: `we"ird`, Type: "text"},
+		column{Name: "v", Type: "integer", Generated: "VIRTUAL"})
+	if got, want := selectList(g), `"id", "ts", "we""ird"`; got != want {
+		t.Errorf("got %q, want %q", got, want)
+	}
+}
+
+func TestCopyFromQuery(t *testing.T) {
+	const target = `"public"."t"`
+	plain := []destColumn{{Name: "id"}, {Name: "ts"}}
+	if got, want := copyFromQuery(target, plain), `COPY "public"."t" FROM STDIN (FORMAT binary)`; got != want {
+		t.Errorf("no generated column: got %q, want %q (the statement must not change)", got, want)
+	}
+	gen := []destColumn{{Name: "id"}, {Name: "total", Generated: true}, {Name: `we"ird`}}
+	if got, want := copyFromQuery(target, gen), `COPY "public"."t" ("id", "we""ird") FROM STDIN (FORMAT binary)`; got != want {
+		t.Errorf("got %q, want %q", got, want)
+	}
+}

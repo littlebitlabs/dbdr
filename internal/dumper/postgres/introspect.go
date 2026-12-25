@@ -181,7 +181,10 @@ func introspectColumns(ctx context.Context, conn *pgx.Conn, entities []*entity) 
 		       a.attnotnull,
 		       COALESCE(pg_get_expr(ad.adbin, ad.adrelid), ''),
 		       COALESCE(col_description(a.attrelid, a.attnum), ''),
-		       a.attidentity
+		       a.attidentity,
+		       -- attgenerated came with PostgreSQL 12; read this way the
+		       -- query also runs on a server that has no such column.
+		       COALESCE(to_jsonb(a)->>'attgenerated', '')
 		FROM pg_attribute a
 		JOIN pg_class c ON c.oid = a.attrelid
 		JOIN pg_namespace n ON n.oid = c.relnamespace
@@ -197,8 +200,8 @@ func introspectColumns(ctx context.Context, conn *pgx.Conn, entities []*entity) 
 	for rows.Next() {
 		var schema, name string
 		var col column
-		var identity string
-		if err := rows.Scan(&schema, &name, &col.Name, &col.Type, &col.NotNull, &col.Default, &col.Comment, &identity); err != nil {
+		var identity, generated string
+		if err := rows.Scan(&schema, &name, &col.Name, &col.Type, &col.NotNull, &col.Default, &col.Comment, &identity, &generated); err != nil {
 			return fmt.Errorf("scan pg_attribute row: %w", err)
 		}
 		e, ok := byKey[schema+"."+name]
@@ -211,14 +214,16 @@ func introspectColumns(ctx context.Context, conn *pgx.Conn, entities []*entity) 
 		case "d":
 			col.Identity = "BY DEFAULT"
 		}
+		col.Generated = generatedKind(generated)
 		e.Columns = append(e.Columns, col)
 	}
 	return rows.Err()
 }
 
-// introspectConstraintsAndIndexes fills in ConstraintDefs (PK/UNIQUE/CHECK
-// -- FOREIGN KEY is handled separately since it also drives dependency
-// edges) and IndexDefs for every table entity.
+// introspectConstraintsAndIndexes fills in Constraints (PK/UNIQUE/CHECK),
+// ForeignKeys and IndexDefs for every table entity. The dependency edges
+// that foreign keys add are read separately, by
+// introspectForeignKeyDependencies.
 func introspectConstraintsAndIndexes(ctx context.Context, conn *pgx.Conn, entities []*entity) error {
 	byKey := make(map[string]*entity, len(entities))
 	for _, e := range entities {
@@ -231,7 +236,8 @@ func introspectConstraintsAndIndexes(ctx context.Context, conn *pgx.Conn, entiti
 	}
 
 	conRows, err := conn.Query(ctx, `
-		SELECT n.nspname, c.relname, con.conname, pg_get_constraintdef(con.oid)
+		SELECT n.nspname, c.relname, con.conname, pg_get_constraintdef(con.oid),
+		       con.contype = 'f', con.conparentid <> 0
 		FROM pg_constraint con
 		JOIN pg_class c ON c.oid = con.conrelid
 		JOIN pg_namespace n ON n.oid = c.relnamespace
@@ -250,14 +256,24 @@ func introspectConstraintsAndIndexes(ctx context.Context, conn *pgx.Conn, entiti
 
 	for conRows.Next() {
 		var schema, name, conname, def string
-		if err := conRows.Scan(&schema, &name, &conname, &def); err != nil {
+		var foreignKey, fromParent bool
+		if err := conRows.Scan(&schema, &name, &conname, &def, &foreignKey, &fromParent); err != nil {
 			return fmt.Errorf("scan pg_constraint row: %w", err)
 		}
 		e, ok := byKey[schema+"."+name]
 		if !ok {
 			continue
 		}
-		e.Constraints = append(e.Constraints, namedDef{Name: conname, Def: def})
+		switch {
+		case !foreignKey:
+			e.Constraints = append(e.Constraints, namedDef{Name: conname, Def: def})
+		case fromParent:
+			// A partition's copy of its parent's foreign key. Adding
+			// the parent's, after the partitions are attached, creates
+			// it; adding it by name as well would fail.
+		default:
+			e.ForeignKeys = append(e.ForeignKeys, namedDef{Name: conname, Def: def})
+		}
 	}
 	if err := conRows.Err(); err != nil {
 		return fmt.Errorf("iterate pg_constraint: %w", err)

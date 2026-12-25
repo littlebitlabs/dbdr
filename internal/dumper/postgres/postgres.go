@@ -294,7 +294,13 @@ func (d *Dumper) dumpSchema(ctx context.Context, w io.Writer, cfg *config.Config
 
 	ordered, cyclic := topoSort(entities)
 	if len(cyclic) > 0 {
-		fmt.Fprintf(w, "-- warning: dependency cycle detected among: %v (order falls back to alphabetical for these)\n\n", cyclic)
+		// A cycle no longer stops the file from being applied: foreign
+		// keys are added after every table exists (bug 0018). It still
+		// matters for data, which is loaded with the foreign keys in
+		// place, so it is said here and on the terminal.
+		note := fmt.Sprintf("dependency cycle among: %v (created in alphabetical order; their foreign keys are added after every table exists, and a data load into them can be refused by those foreign keys)", cyclic)
+		fmt.Fprintf(w, "-- note: %s\n\n", note)
+		fmt.Fprintf(os.Stderr, "note: %s\n", note)
 	}
 
 	fmt.Fprintf(w, "-- note: materialized views are created WITH NO DATA and populated by\n")
@@ -320,6 +326,20 @@ func (d *Dumper) dumpSchema(ctx context.Context, w io.Writer, cfg *config.Config
 		fmt.Fprintf(w, "-- Attach partitions and inheritance children to their parents\n")
 		fmt.Fprintf(w, "-- ----------------------------\n")
 		for _, stmt := range attach {
+			fmt.Fprintf(w, "%s;\n", stmt)
+		}
+		fmt.Fprintln(w)
+	}
+
+	// Foreign keys go in once every table exists and every partition is
+	// attached, so neither the order of the tables nor a cycle among
+	// them decides whether the file can be applied (bug 0018). A foreign
+	// key on a partitioned table reaches its partitions from here.
+	if fks := foreignKeyStatements(ordered); len(fks) > 0 {
+		fmt.Fprintf(w, "-- ----------------------------\n")
+		fmt.Fprintf(w, "-- Foreign keys\n")
+		fmt.Fprintf(w, "-- ----------------------------\n")
+		for _, stmt := range fks {
 			fmt.Fprintf(w, "%s;\n", stmt)
 		}
 		fmt.Fprintln(w)

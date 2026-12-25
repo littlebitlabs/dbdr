@@ -2,6 +2,7 @@ package postgres
 
 import (
 	"fmt"
+	"sort"
 	"strings"
 )
 
@@ -71,6 +72,12 @@ func createTableStatement(e *entity) string {
 func columnDDL(c column) string {
 	parts := []string{quoteIdent(c.Name), c.Type}
 	switch {
+	case c.Generated != "":
+		// The value is computed from other columns. Written as a
+		// DEFAULT it is refused ("cannot use column reference in
+		// DEFAULT expression"), and the table could not be restored
+		// (bug 0017).
+		parts = append(parts, "GENERATED ALWAYS AS", "("+c.Default+")", c.Generated)
 	case c.Identity != "":
 		parts = append(parts, "GENERATED", c.Identity, "AS IDENTITY")
 	case c.Default != "":
@@ -137,6 +144,62 @@ func attachStatements(ordered []*entity) []string {
 		}
 		for _, parent := range e.Inherits {
 			out = append(out, fmt.Sprintf("ALTER TABLE %s INHERIT %s", e.qualifiedName(), parent.qualifiedName()))
+		}
+	}
+	return out
+}
+
+// generatedKind turns pg_attribute.attgenerated into the keyword that
+// closes a GENERATED ALWAYS AS (...) clause.
+func generatedKind(attgenerated string) string {
+	switch attgenerated {
+	case "s":
+		return "STORED"
+	case "v":
+		return "VIRTUAL"
+	default:
+		return ""
+	}
+}
+
+// sortedForeignKeys returns e's foreign keys by constraint name.
+func sortedForeignKeys(e *entity) []namedDef {
+	fks := append([]namedDef(nil), e.ForeignKeys...)
+	sort.Slice(fks, func(i, j int) bool { return fks[i].Name < fks[j].Name })
+	return fks
+}
+
+// foreignKeyStatements returns the statements that add every foreign
+// key, for tables in the given order and by constraint name within a
+// table. They run after every table has been created and every
+// partition attached, so the order of the tables no longer decides
+// whether a foreign key can be created (bug 0018).
+func foreignKeyStatements(ordered []*entity) []string {
+	var out []string
+	for _, e := range ordered {
+		if e.Kind != kindTable {
+			continue
+		}
+		for _, fk := range sortedForeignKeys(e) {
+			out = append(out, fmt.Sprintf("ALTER TABLE %s ADD CONSTRAINT %s %s", e.qualifiedName(), quoteIdent(fk.Name), fk.Def))
+		}
+	}
+	return out
+}
+
+// dropForeignKeyStatements returns the statements that remove the same
+// foreign keys from a database that may or may not have them. With
+// --add-drop-statement they run before any table is dropped: tables are
+// dropped without CASCADE, and a table another one still references
+// cannot be dropped.
+func dropForeignKeyStatements(ordered []*entity) []string {
+	var out []string
+	for _, e := range ordered {
+		if e.Kind != kindTable {
+			continue
+		}
+		for _, fk := range sortedForeignKeys(e) {
+			out = append(out, fmt.Sprintf("ALTER TABLE IF EXISTS %s DROP CONSTRAINT IF EXISTS %s", e.qualifiedName(), quoteIdent(fk.Name)))
 		}
 	}
 	return out
