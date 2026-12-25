@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/littlebitlabs/dbdr/internal/config"
+	"github.com/littlebitlabs/dbdr/internal/exitcode"
 )
 
 // applyTableFilter returns the entities --include-table and
@@ -20,6 +21,9 @@ import (
 // or the view would be created over nothing. A data-only run has no such
 // rule; what it leaves out is simply not in the archive.
 func applyTableFilter(entities []*entity, cfg *config.Config, writesSchema bool) ([]*entity, error) {
+	if err := checkRequiredTables(entities, cfg); err != nil {
+		return nil, err
+	}
 	f := cfg.Tables
 	if !f.Active() {
 		return entities, nil
@@ -38,7 +42,7 @@ func applyTableFilter(entities []*entity, cfg *config.Config, writesSchema bool)
 		left[e.Name] = true
 	}
 	if err := f.UnmatchedError(fmt.Sprintf("database %q", cfg.Database)); err != nil {
-		return nil, err
+		return nil, exitcode.Wrap(exitcode.Refused, err)
 	}
 
 	if writesSchema {
@@ -64,6 +68,29 @@ func applyTableFilter(entities []*entity, cfg *config.Config, writesSchema bool)
 		}
 		sort.Strings(names)
 		fmt.Fprintf(os.Stderr, "left out by --include-table/--exclude-table (%d): %s\n", len(names), strings.Join(names, ", "))
+		for n := range left {
+			cfg.Report.AddLeftOut(cfg.Database, n+" (table filter)")
+		}
 	}
 	return kept, nil
+}
+
+// checkRequiredTables fails the dump if a --require-table pattern finds
+// no table. ClickHouse lists only the tables the login may read, so a
+// login with too few grants sees a smaller database and would otherwise
+// write a smaller dump and exit 0 (issue #21).
+func checkRequiredTables(entities []*entity, cfg *config.Config) error {
+	req := cfg.RequireTables
+	if !req.Active() {
+		return nil
+	}
+	req.Reset()
+	for _, e := range entities {
+		req.Keep(e.Name)
+	}
+	if missing := req.Unmatched(); len(missing) > 0 {
+		return exitcode.Wrap(exitcode.Refused, fmt.Errorf("--require-table: database %q does not show %s to this login (the table does not exist, or the login may not read it). Nothing was written",
+			cfg.Database, strings.Join(missing, ", ")))
+	}
+	return nil
 }

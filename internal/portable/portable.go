@@ -23,6 +23,7 @@ import (
 	"bufio"
 	"encoding/binary"
 	"fmt"
+	"github.com/littlebitlabs/dbdr/internal/exitcode"
 	"io"
 	"math"
 
@@ -41,7 +42,22 @@ var magic = [4]byte{'D', 'B', 'D', 'R'}
 type Writer struct {
 	w          io.Writer
 	headerDone bool
+	count      *countingWriter
 }
+
+type countingWriter struct {
+	w io.Writer
+	n int64
+}
+
+func (c *countingWriter) Write(p []byte) (int, error) {
+	n, err := c.w.Write(p)
+	c.n += int64(n)
+	return n, err
+}
+
+// Bytes returns how many bytes have been written to the stream so far.
+func (w *Writer) Bytes() int64 { return w.count.n }
 
 // header writes the stream's header, once, before anything else.
 func (w *Writer) header() error {
@@ -58,7 +74,10 @@ func (w *Writer) header() error {
 	return writeString(w.w, formatver.Writer)
 }
 
-func NewWriter(w io.Writer) *Writer { return &Writer{w: w} }
+func NewWriter(w io.Writer) *Writer {
+	c := &countingWriter{w: w}
+	return &Writer{w: c, count: c}
+}
 
 // WriteTable starts a new table section: name, then its column types.
 // Call WriteRow for each row, then EndTable when done with this table's
@@ -137,7 +156,7 @@ type Reader struct {
 // versioning) and the dbdr version that wrote it. It does not judge the
 // version; NextTable does, and so can a caller that wants to check a
 // file before anything is loaded.
-func (r *Reader) Header() (version int, writer string, err error) {
+func (r *Reader) header() (version int, writer string, err error) {
 	if r.headerDone {
 		return r.version, r.writer, nil
 	}
@@ -146,6 +165,12 @@ func (r *Reader) Header() (version int, writer string, err error) {
 		return 0, "", err
 	}
 	if first[0] != magic[0] {
+		// A stream from before headers existed starts with its first
+		// table marker (1) or, if it holds no table, the end marker (0).
+		// Anything else is not a .dbdata stream of any age.
+		if first[0] > 1 {
+			return 0, "", fmt.Errorf("portable: not a .dbdata stream (it starts with %x)", first[0])
+		}
 		r.headerDone = true
 		return 0, "", nil
 	}
@@ -177,9 +202,9 @@ func NewReader(r io.Reader) *Reader {
 
 // NextTable returns the next table's name and column types, or ok=false
 // once every table has been read (end of stream).
-func (r *Reader) NextTable() (name string, columns []schema.Column, ok bool, err error) {
+func (r *Reader) nextTable() (name string, columns []schema.Column, ok bool, err error) {
 	if !r.headerDone {
-		version, writer, err := r.Header()
+		version, writer, err := r.header()
 		if err != nil {
 			return "", nil, false, err
 		}
@@ -214,7 +239,7 @@ func (r *Reader) NextTable() (name string, columns []schema.Column, ok bool, err
 
 // NextRow returns the current table's next row of values, or ok=false
 // once every row of the current table has been read.
-func (r *Reader) NextRow(columns []schema.Column) (values []any, ok bool, err error) {
+func (r *Reader) nextRow(columns []schema.Column) (values []any, ok bool, err error) {
 	marker, err := r.r.ReadByte()
 	if err != nil {
 		return nil, false, err
@@ -241,9 +266,9 @@ func (r *Reader) NextRow(columns []schema.Column) (values []any, ok bool, err er
 
 // SkipTable reads past the rest of the current table's rows without
 // keeping them, for a load that leaves the table out.
-func (r *Reader) SkipTable(columns []schema.Column) error {
+func (r *Reader) skipTable(columns []schema.Column) error {
 	for {
-		_, ok, err := r.NextRow(columns)
+		_, ok, err := r.nextRow(columns)
 		if err != nil {
 			return err
 		}
@@ -542,4 +567,35 @@ func decodeArray(r *bufio.Reader, t schema.Type) (any, error) {
 		}
 	}
 	return out, nil
+}
+
+// The exported Reader methods mark whatever goes wrong as an unreadable
+// archive: a stream that ends early, is not a .dbdata stream, or does
+// not decode. That is what tells a damaged file from a failed server in
+// dbdr's exit status.
+
+// Header reads the stream's header: the format version and the dbdr
+// that wrote it. A stream from before headers existed reports version 0.
+func (r *Reader) Header() (version int, writer string, err error) {
+	version, writer, err = r.header()
+	return version, writer, exitcode.Wrap(exitcode.Archive, err)
+}
+
+// NextTable reads the next table section's name and columns. ok is
+// false at the end of the stream.
+func (r *Reader) NextTable() (name string, columns []schema.Column, ok bool, err error) {
+	name, columns, ok, err = r.nextTable()
+	return name, columns, ok, exitcode.Wrap(exitcode.Archive, err)
+}
+
+// NextRow reads the current table's next row. ok is false at the end of
+// the table.
+func (r *Reader) NextRow(columns []schema.Column) (values []any, ok bool, err error) {
+	values, ok, err = r.nextRow(columns)
+	return values, ok, exitcode.Wrap(exitcode.Archive, err)
+}
+
+// SkipTable reads past the rest of the current table's rows.
+func (r *Reader) SkipTable(columns []schema.Column) error {
+	return exitcode.Wrap(exitcode.Archive, r.skipTable(columns))
 }

@@ -3,6 +3,7 @@ package postgres
 import (
 	"context"
 	"fmt"
+	"github.com/littlebitlabs/dbdr/internal/exitcode"
 	"strings"
 
 	"github.com/jackc/pgx/v5"
@@ -105,6 +106,6 @@ func leftOutError(database string, items []leftOut) error {
 	if len(items) == 0 {
 		return nil
 	}
-	return fmt.Errorf("--strict-schema: database %q has objects a schema dump does not write, and nothing was written:\n  %s",
-		database, strings.Join(leftOutLines(items), "\n  "))
+	return exitcode.Wrap(exitcode.Refused, fmt.Errorf("--strict-schema: database %q has objects a schema dump does not write, and nothing was written:\n  %s",
+		database, strings.Join(leftOutLines(items), "\n  ")))
 }

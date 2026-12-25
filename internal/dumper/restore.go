@@ -34,3 +34,18 @@ type LoadGuard interface {
 	// cancelled. after may be nil when there is nothing to undo.
 	BeforeLoad(ctx context.Context, cfg *config.Config, tables []TableRef) (after func(context.Context) error, err error)
 }
+
+// TableProfiler is implemented by a backend that can say which server
+// it is connected to and profile a table there: its row count and,
+// when asked, a checksum of its content. A dump uses it for the
+// manifest (--manifest-checksums) and `dbdr verify` to compare a
+// restored database with one (issue #21).
+//
+// table is spelled as the manifest spells it: "table" on ClickHouse,
+// "schema.table" on Postgres. Two tables with the same rows have the
+// same checksum on the same engine, whatever the order of the rows; a
+// checksum says nothing across engines.
+type TableProfiler interface {
+	ServerVersion(ctx context.Context) (string, error)
+	ProfileTable(ctx context.Context, cfg *config.Config, database, table string, checksum bool) (rows int64, sum string, err error)
+}

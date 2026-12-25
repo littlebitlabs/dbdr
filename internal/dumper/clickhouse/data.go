@@ -16,6 +16,7 @@ import (
 	"github.com/ClickHouse/clickhouse-go/v2/lib/driver"
 
 	"github.com/littlebitlabs/dbdr/internal/config"
+	"github.com/littlebitlabs/dbdr/internal/report"
 )
 
 // defaultFetchBatchSize is the row count per extraction chunk when
@@ -35,6 +36,11 @@ const defaultFetchBatchSize = 100_000
 // (Log-family engines, an explicit ORDER BY tuple()) fall back to the
 // original single-query behavior.
 func writeData(ctx context.Context, d *Dumper, w io.Writer, e *entity, cfg *config.Config) error {
+	cw := &report.Counter{W: w}
+	w = cw
+	cfg.Report.Begin(e.Database, e.Name)
+	defer func() { cfg.Report.End(e.Database, e.Name, cw.N) }()
+
 	keyExprs := splitTopLevelExpressions(e.SortingKey)
 	if len(keyExprs) == 0 {
 		return writeDataUnchunked(ctx, d.conn, w, e, cfg, "")
@@ -150,6 +156,7 @@ func writeDataChunked(ctx context.Context, d *Dumper, w io.Writer, e *entity, cf
 		fmt.Fprintln(w)
 	}
 	warnSingleRowInserts(e, cfg, totalRows)
+	cfg.Report.AddRows(e.Database, e.Name, int64(totalRows), true)
 
 	// The cursor above only walks rows whose whole key compares with
 	// itself. The rest -- a NULL or NaN in any key column -- can be
@@ -411,6 +418,7 @@ func writeDataUnchunked(ctx context.Context, conn driver.Conn, w io.Writer, e *e
 	if predicate == "" {
 		warnSingleRowInserts(e, cfg, rowCount)
 	}
+	cfg.Report.AddRows(e.Database, e.Name, int64(rowCount), true)
 	return nil
 }
 

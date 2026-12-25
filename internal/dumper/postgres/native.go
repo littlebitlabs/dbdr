@@ -37,6 +37,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/littlebitlabs/dbdr/internal/exitcode"
 	"io"
 	"os"
 	"strconv"
@@ -49,6 +50,7 @@ import (
 	"github.com/littlebitlabs/dbdr/internal/compress"
 	"github.com/littlebitlabs/dbdr/internal/config"
 	"github.com/littlebitlabs/dbdr/internal/formatver"
+	"github.com/littlebitlabs/dbdr/internal/report"
 )
 
 // maxNativeRanges bounds how many chunks a single table is split into,
@@ -165,6 +167,11 @@ func (d *Dumper) DumpNative(ctx context.Context, zipPath string, cfg *config.Con
 }
 
 func dumpEntityNative(ctx context.Context, conn *pgx.Conn, spool *compress.Spool, e *entity, cfg *config.Config, dst io.Writer) error {
+	cw := &report.Counter{W: dst}
+	dst = cw
+	cfg.Report.Begin(cfg.Database, e.key())
+	defer func() { cfg.Report.End(cfg.Database, e.key(), cw.N) }()
+
 	if _, err := dst.Write(pgCopyHeader); err != nil {
 		return err
 	}
@@ -409,7 +416,7 @@ func copyFromQuery(target string, cols []destColumn) string {
 }
 
 // errSnapshotLost marks a failed fetch that must not be tried again.
-var errSnapshotLost = errors.New("the snapshot this dump reads from is gone, so the fetch is not retried (a retry would read another moment); run the dump again")
+var errSnapshotLost = exitcode.Wrap(exitcode.ConnectionLost, errors.New("the snapshot this dump reads from is gone, so the fetch is not retried (a retry would read another moment); run the dump again"))
 
 // copyOuter runs a COPY ... TO STDOUT and writes its output to w. It is
 // what fetchRangeNative needs from a connection, so tests can supply one.
@@ -427,8 +434,15 @@ func fetchRangeNative(ctx context.Context, conn *pgx.Conn, spool *compress.Spool
 	}
 	copyQuery := fmt.Sprintf("COPY (%s) TO STDOUT (FORMAT binary)", query)
 
+	// The server says how many rows each COPY sent ("COPY 1234"). Added
+	// up, that is the number of rows this table has in the archive,
+	// from the statements that put them there.
+	var rows int64
 	copyOut := func(ctx context.Context, w io.Writer, q string) error {
-		_, err := conn.PgConn().CopyTo(ctx, w, q)
+		tag, err := conn.PgConn().CopyTo(ctx, w, q)
+		if err == nil {
+			rows = tag.RowsAffected()
+		}
 		// The dump reads from one snapshot, which is a transaction on
 		// this connection (see Dumper.snapshot). Once the connection is
 		// gone or the transaction has failed there is nothing to retry
@@ -438,7 +452,11 @@ func fetchRangeNative(ctx context.Context, conn *pgx.Conn, spool *compress.Spool
 		}
 		return err
 	}
-	return spoolRange(ctx, copyOut, spool, cfg.FetchRetries, copyQuery, dst, time.Sleep)
+	if err := spoolRange(ctx, copyOut, spool, cfg.FetchRetries, copyQuery, dst, time.Sleep); err != nil {
+		return err
+	}
+	cfg.Report.AddRows(cfg.Database, e.key(), rows, true)
+	return nil
 }
 
 // spoolRange runs copyQuery into spool, retrying on failure, then copies

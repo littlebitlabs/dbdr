@@ -344,6 +344,7 @@ func (d *Dumper) dumpSchema(ctx context.Context, w io.Writer, cfg *config.Config
 		fmt.Fprintf(w, "--\n-- NOT IN THIS FILE: the source database has these objects, and dbdr does\n")
 		fmt.Fprintf(w, "-- not dump them. Recreate them yourself (pg_dump --schema-only writes them).\n")
 		for _, line := range leftOutLines(missing) {
+			cfg.Report.AddLeftOut(cfg.Database, line)
 			fmt.Fprintf(os.Stderr, "  %s\n", line)
 			fmt.Fprintf(w, "--   %s\n", strings.ReplaceAll(line, "\n", " "))
 		}

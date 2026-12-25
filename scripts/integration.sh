@@ -30,6 +30,8 @@
 #        ch-writes-during-dump                         (issue #25)
 #        table-filter                                  (issue #27)
 #        pg-snapshot                                   (issue #22)
+#        manifest-verify                               (issue #21)
+#        exit-codes                                    (issue #31)
 #        pg-vector   (needs pgvector in the Postgres image; issue #32)
 #
 # Environment overrides:
@@ -67,14 +69,14 @@ CASES=()
 for arg in "$@"; do
   case "$arg" in
     --keep) KEEP=1 ;;
-    -h|--help) sed -n '2,46p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,48p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) CASES+=("$arg") ;;
   esac
 done
 ALL_CASES=(ch-sql ch-native ch-portable-ch ch-portable-pg pg-native pg-portable-pg pg-portable-ch
   ch-native-memory ch-native-failed-read ch-null-key pg-null-key ch-native-faults
   ch-mv-history ch-restore-beside pg-restore-beside pg-partitions
-  pg-generated pg-fk-cycle pg-password-file pg-left-out ch-writes-during-dump table-filter pg-snapshot pg-vector)
+  pg-generated pg-fk-cycle pg-password-file pg-left-out ch-writes-during-dump table-filter pg-snapshot manifest-verify exit-codes pg-vector)
 [ ${#CASES[@]} -eq 0 ] && CASES=("${ALL_CASES[@]}")
 for c in "${CASES[@]}"; do
   [[ " ${ALL_CASES[*]} " == *" $c "* ]] || { echo "unknown case: $c" >&2; exit 2; }
@@ -1165,6 +1167,233 @@ SQL
   expect_eq "pg-snapshot (portable: pairs equal)" "t" \
     "$(pg_q dbdr-it-pg-dst it_snap "SELECT (SELECT count(*) FROM ledger_a) = (SELECT count(*) FROM ledger_b) AND (SELECT count(*) FROM parent) = (SELECT count(*) FROM child)")"
   echo "ok   pg-snapshot (portable schema and data from one run)"
+}
+
+# Issue #21: a dump writes a manifest; `dbdr verify` checks the files
+# against it and a restored database against it; --require-table fails a
+# dump that a login with too few grants would otherwise write smaller.
+verify_() { "$WORK/dbdr" verify "$@"; }
+case_manifest-verify() {
+  local m="$WORK/mf" bad="$WORK/mfbad"
+  rm -rf "$m" "$bad"; mkdir -p "$m" "$bad"
+
+  # ---- Postgres, native, with checksums
+  pg_fresh it_mf
+  pg_load dbdr-it-pg-src it_mf <<'SQL'
+CREATE TABLE orders (id int PRIMARY KEY, note text, amount numeric(10,2), at timestamptz);
+CREATE TABLE empty_one (id int PRIMARY KEY);
+CREATE TABLE ev (id int, day date NOT NULL) PARTITION BY RANGE (day);
+CREATE TABLE ev_1 PARTITION OF ev FOR VALUES FROM ('2026-01-01') TO ('2026-07-01');
+CREATE TABLE ev_2 PARTITION OF ev FOR VALUES FROM ('2026-07-01') TO ('2027-01-01');
+INSERT INTO orders SELECT g, 'n' || g, g / 7.0, timestamptz '2026-01-01 00:00+00' + g * interval '1 minute' FROM generate_series(1, 50000) g;
+INSERT INTO ev SELECT g, date '2026-01-01' + g % 365 FROM generate_series(1, 3000) g;
+ANALYZE;
+SQL
+  dbdr_pg_src -db=it_mf --only=data -fmt=native --fetch-batch-size=10000 --manifest-checksums \
+    --schema-output="$m/pg.sql" -o="$m/pg.zip" 2>"$m/pg.err"
+  local mf="$m/pg.zip.manifest.json"
+  [ -f "$mf" ] || { echo "FAIL manifest-verify: no manifest was written" >&2; cat "$m/pg.err" >&2; return 1; }
+  expect_eq "manifest-verify (manifest is private to its owner)" "600" "$(stat -f %Lp "$mf" 2>/dev/null || stat -c %a "$mf")"
+  expect_eq "manifest-verify (postgres manifest: tables, rows, checksums, files)" "empty_one=0 ev_1=1528 ev_2=1472 orders=50000 | exact=True sums=4 | pg.sql pg.zip | postgres native" \
+    "$(python3 - "$mf" <<'PY'
+import json, sys
+r = json.load(open(sys.argv[1]))
+t = r["databases"][0]["tables"]
+print(" ".join("%s=%d" % (x["name"].split(".")[1], x["rows"]) for x in t), "|",
+      "exact=%s sums=%d" % (all(x["rows_exact"] for x in t), sum(1 for x in t if x.get("checksum", "").startswith("pg-"))), "|",
+      " ".join(sorted(f["path"] for f in r["files"] if len(f["sha256"]) == 64 and f["bytes"] > 0)), "|", r["engine"], r["format"])
+PY
+)"
+  echo "ok   manifest-verify (postgres manifest lists every table, row count, checksum and file)"
+  expect_eq "manifest-verify (sha256 in the manifest is the file's)" "$(shasum -a 256 "$m/pg.zip" | cut -d' ' -f1)" \
+    "$(python3 -c 'import json,sys; print([f["sha256"] for f in json.load(open(sys.argv[1]))["files"] if f["path"]=="pg.zip"][0])' "$mf")"
+
+  verify_ "$mf" >"$m/v.out" || { echo "FAIL manifest-verify: an untouched dump did not verify" >&2; cat "$m/v.out" >&2; return 1; }
+  echo "ok   manifest-verify (untouched files verify, with no database)"
+
+  # Damage a copy three ways.
+  cp "$m"/pg.* "$bad"/
+  local size; size=$(wc -c <"$bad/pg.zip" | tr -d ' ')
+  head -c $((size - 100)) "$m/pg.zip" >"$bad/pg.zip"
+  expect_fail "manifest-verify (a truncated archive)" "pg.zip: truncated" verify_ "$bad/pg.zip.manifest.json"
+  cp "$m/pg.zip" "$bad/pg.zip"
+  printf 'X' | dd of="$bad/pg.zip" bs=1 seek=$((size / 2)) conv=notrunc 2>/dev/null
+  expect_fail "manifest-verify (one byte changed)" "pg.zip: changed: same size" verify_ "$bad/pg.zip.manifest.json"
+  rm "$bad/pg.sql"; cp "$m/pg.zip" "$bad/pg.zip"
+  expect_fail "manifest-verify (a missing file)" "pg.sql: missing" verify_ "$bad/pg.zip.manifest.json"
+
+  # A restored database against the manifest.
+  restore_pg_dst -s="$m/pg.sql" -d="$m/pg.zip"
+  local pgv=(-e=postgres -un=postgres -pn="$PG_DST" --tls=disable)
+  verify_ "$mf" "${pgv[@]}" >"$m/v.out" 2>&1 || { echo "FAIL manifest-verify: a faithful restore did not verify" >&2; cat "$m/v.out" >&2; return 1; }
+  grep -qF "ok   table it_mf.public.orders: 50000 rows, checksum as recorded" "$m/v.out" \
+    || { echo "FAIL manifest-verify: no checksum line for orders" >&2; cat "$m/v.out" >&2; return 1; }
+  echo "ok   manifest-verify (a restored postgres database verifies: rows and checksums)"
+  pg_q dbdr-it-pg-dst it_mf "UPDATE orders SET note = 'changed' WHERE id = 31337" >/dev/null
+  expect_fail "manifest-verify (one value changed after the restore)" "it_mf.public.orders: 50000 rows as recorded, but the content differs" verify_ "$mf" "${pgv[@]}"
+  pg_q dbdr-it-pg-dst it_mf "DELETE FROM ev WHERE id = 7" >/dev/null
+  expect_fail "manifest-verify (one row missing after the restore)" "rows, the manifest says" verify_ "$mf" "${pgv[@]}"
+  pg_q dbdr-it-pg-dst it_mf "DROP TABLE empty_one" >/dev/null
+  expect_fail "manifest-verify (a table missing after the restore)" "FAIL table it_mf.public.empty_one" verify_ "$mf" "${pgv[@]}"
+
+  # Portable, loaded into ClickHouse: rows are compared across engines.
+  ch_q dbdr-it-ch-dst "DROP DATABASE IF EXISTS it_mf SYNC"
+  dbdr_pg_src -db=it_mf --only=data -fmt=portable --manifest-checksums \
+    --schema-output="$m/p.dbschema" -o="$m/p.dbdata" 2>/dev/null
+  restore_ch_dst -s="$m/p.dbschema" -d="$m/p.dbdata" 2>/dev/null
+  verify_ "$m/p.dbdata.manifest.json" -e=clickhouse -un=default -pn="$CH_DST_TCP" --tls=disable >"$m/v.out" 2>&1 \
+    || { echo "FAIL manifest-verify: postgres -> clickhouse did not verify" >&2; cat "$m/v.out" >&2; return 1; }
+  grep -qF "ok   table it_mf.orders: 50000 rows (checksum not compared" "$m/v.out" \
+    || { echo "FAIL manifest-verify: unexpected cross-engine output" >&2; cat "$m/v.out" >&2; return 1; }
+  echo "ok   manifest-verify (postgres -> clickhouse: row counts verify, checksums are not compared)"
+
+  # ---- ClickHouse
+  ch_fresh it_mf
+  ch_multi dbdr-it-ch-src <<'SQL'
+CREATE TABLE it_mf.orders (id UInt32, note String) ENGINE = MergeTree ORDER BY id;
+CREATE TABLE it_mf.secret (id UInt32) ENGINE = MergeTree ORDER BY id;
+INSERT INTO it_mf.orders SELECT number, toString(number) FROM numbers(40000);
+INSERT INTO it_mf.secret SELECT number FROM numbers(500);
+DROP USER IF EXISTS it_limited;
+SQL
+  ch_q dbdr-it-ch-src "CREATE USER it_limited IDENTIFIED BY '$PASSWORD'"
+  ch_q dbdr-it-ch-src "GRANT SELECT ON it_mf.orders TO it_limited"
+
+  dbdr_ch_src -db=it_mf --only=data -fmt=native --manifest-checksums --schema-output="$m/ch.sql" -o="$m/ch.zip" 2>/dev/null
+  expect_eq "manifest-verify (clickhouse native manifest)" "orders=40000 secret=500 exact=False sums=2" \
+    "$(python3 -c 'import json,sys; t=json.load(open(sys.argv[1]))["databases"][0]["tables"]; print(" ".join("%s=%d"%(x["name"],x["rows"]) for x in t), "exact=%s"%any(x["rows_exact"] for x in t), "sums=%d"%sum(1 for x in t if x.get("checksum","").startswith("ch-")))' "$m/ch.zip.manifest.json")"
+  restore_ch_dst -s="$m/ch.sql" -d="$m/ch.zip" 2>/dev/null
+  local chv=(-un=default -pn="$CH_DST_TCP" --tls=disable)
+  verify_ "$m/ch.zip.manifest.json" "${chv[@]}" --strict >"$m/v.out" 2>&1 \
+    || { echo "FAIL manifest-verify: a restored clickhouse database did not verify" >&2; cat "$m/v.out" >&2; return 1; }
+  echo "ok   manifest-verify (a restored clickhouse database verifies: rows and checksums)"
+  ch_q dbdr-it-ch-dst "ALTER TABLE it_mf.orders UPDATE note = 'x' WHERE id = 5 SETTINGS mutations_sync = 2"
+  expect_fail "manifest-verify (clickhouse: one value changed)" "the content differs" verify_ "$m/ch.zip.manifest.json" "${chv[@]}"
+
+  # A login that may read one table of two sees a smaller database.
+  "$WORK/dbdr" -un=it_limited -pn="$CH_SRC_TCP" --http-port="$CH_SRC_HTTP" --tls=disable \
+    -db=it_mf --only=data -fmt=native -o="$m/lim.zip" 2>/dev/null
+  expect_eq "manifest-verify (a login with too few grants: a smaller dump, and the manifest says what is in it)" "orders" \
+    "$(python3 -c 'import json,sys; print(" ".join(x["name"] for x in json.load(open(sys.argv[1]))["databases"][0]["tables"]))' "$m/lim.zip.manifest.json")"
+  rm -f "$m/req.zip"
+  expect_fail "manifest-verify (--require-table with too few grants)" 'does not show secret to this login' \
+    "$WORK/dbdr" -un=it_limited -pn="$CH_SRC_TCP" --http-port="$CH_SRC_HTTP" --tls=disable \
+    -db=it_mf --only=data -fmt=native --require-table=orders,secret -o="$m/req.zip"
+  [ ! -e "$m/req.zip" ] && [ ! -e "$m/req.zip.manifest.json" ] \
+    || { echo "FAIL manifest-verify: a refused dump left files behind" >&2; return 1; }
+  echo "ok   manifest-verify (a refused dump leaves no archive and no manifest)"
+  dbdr_ch_src -db=it_mf --only=data -fmt=native --require-table=orders,secret -o="$m/req.zip" 2>/dev/null
+  echo "ok   manifest-verify (--require-table passes for a login that sees both)"
+  expect_fail "manifest-verify (postgres: --require-table for a table that is not there)" 'does not show nope' \
+    dbdr_pg_src -db=it_mf --only=schema --require-table=orders,nope -o="$m/req.sql"
+  ch_q dbdr-it-ch-src "DROP USER it_limited"
+}
+
+# Issue #31: each class of error has its own exit status, and
+# --result-json writes a result that parses, with the same class in it.
+# expect_code <label> <exit status> <class> <command...>
+expect_code() {
+  local label="$1" want="$2" class="$3"; shift 3
+  local rc=0 r="$WORK/result.json"
+  rm -f "$r"
+  "$@" --result-json="$r" >"$WORK/result.out" 2>&1 || rc=$?
+  if [ "$rc" != "$want" ]; then
+    echo "FAIL exit-codes ($label): exit status $rc, want $want" >&2; tail -5 "$WORK/result.out" >&2; return 1
+  fi
+  local got; got="$(python3 - "$r" <<'PY'
+import json, sys
+r = json.load(open(sys.argv[1]))
+assert r["result_version"] == 1 and isinstance(r["databases"], list) and isinstance(r["files"], list)
+assert (r["outcome"] == "ok") == (r["exit_code"] == 0) == ("error" not in r)
+print(r["exit_code"], r["error"]["class"] if "error" in r else "ok", "msg" if r.get("error", {}).get("message") or r["outcome"] == "ok" else "nomsg")
+PY
+)" || { echo "FAIL exit-codes ($label): the JSON result does not parse" >&2; cat "$r" >&2; return 1; }
+  expect_eq "exit-codes ($label: JSON result)" "$want $class msg" "$got"
+  echo "ok   exit-codes ($label: exit $want, class $class)"
+}
+case_exit-codes() {
+  local x="$WORK/xc"; rm -rf "$x"; mkdir -p "$x"
+  pg_fresh it_xc
+  pg_load dbdr-it-pg-src it_xc <<'SQL'
+CREATE TABLE big (id int PRIMARY KEY, pad text);
+CREATE TABLE small (id int PRIMARY KEY);
+INSERT INTO big SELECT g, repeat('x', 200) FROM generate_series(1, 400000) g;
+INSERT INTO small SELECT g FROM generate_series(1, 10) g;
+ANALYZE;
+SQL
+
+  # 0, and what a successful dump's result holds.
+  expect_code "a dump" 0 ok dbdr_pg_src -db=it_xc --only=data -fmt=native --schema-output="$x/s.sql" -o="$x/d.zip"
+  expect_eq "exit-codes (a dump's result lists every table with rows, bytes, duration, and the files)" \
+    "dump postgres native public.big=400000 public.small=10 True d.zip s.sql True" \
+    "$(python3 - "$WORK/result.json" <<'PY'
+import json, os, sys
+r = json.load(open(sys.argv[1]))
+t = r["databases"][0]["tables"]
+print(r["command"], r["engine"], r["format"], " ".join("%s=%d" % (x["name"], x["rows"]) for x in t),
+      all(x["bytes"] > 0 and x["duration_ms"] >= 0 and x["rows_exact"] for x in t),
+      " ".join(sorted(os.path.basename(f["path"]) for f in r["files"])), r["manifest"].endswith("d.zip.manifest.json"))
+PY
+)"
+  echo "ok   exit-codes (a dump's result lists every table with its row count)"
+  # The result on stdout is JSON and nothing else.
+  dbdr_pg_src -db=it_xc --only=schema -o="$x/s2.sql" --result-json=- 2>/dev/null | python3 -c 'import json,sys; assert json.load(sys.stdin)["outcome"] == "ok"' \
+    || { echo "FAIL exit-codes: --result-json=- did not put clean JSON on stdout" >&2; return 1; }
+  echo "ok   exit-codes (--result-json=- writes only the JSON to stdout)"
+
+  # 2 usage
+  expect_code "an unknown flag" 2 usage dbdr_pg_src -db=it_xc --no-such-flag
+  expect_code "contradictory flags" 2 usage dbdr_pg_src -db=it_xc -fmt=native -o="$x/u.zip"
+  expect_code "restore with nothing to restore" 2 usage restore_pg_dst
+  # 3 connect
+  DBDR_PASSWORD=wrong-password expect_code "a wrong password" 3 connect dbdr_pg_src -db=it_xc --only=schema -o="$x/c.sql"
+  expect_code "nothing listening" 3 connect "$WORK/dbdr" -e=postgres -un=postgres -pn=1 --tls=disable -db=it_xc --only=schema -o="$x/c.sql"
+  expect_code "clickhouse, a wrong user" 3 connect "$WORK/dbdr" -un=nobody_here -pn="$CH_SRC_TCP" --http-port="$CH_SRC_HTTP" --tls=disable -db=default --only=schema -o="$x/c.sql"
+  # 4 refused
+  expect_code "a restore" 0 ok restore_pg_dst -s="$x/s.sql" -d="$x/d.zip"
+  expect_eq "exit-codes (a native restore's result names the tables and leaves rows out)" "restore public.big,public.small False" \
+    "$(python3 -c 'import json,sys; r=json.load(open(sys.argv[1])); t=r["databases"][0]["tables"]; print(r["command"], ",".join(sorted(x["name"] for x in t)), any("rows" in x for x in t))' "$WORK/result.json")"
+  expect_code "a destination that already holds rows" 4 refused restore_pg_dst -d="$x/d.zip"
+  expect_code "a required table that is not there" 4 refused dbdr_pg_src -db=it_xc --only=schema --require-table=nope -o="$x/r.sql"
+  expect_code "a table pattern that matches nothing" 4 refused dbdr_pg_src -db=it_xc --only=schema --include-table=nope -o="$x/r.sql"
+  # 6 archive
+  head -c 5000 "$x/d.zip" >"$x/cut.zip"
+  expect_code "a truncated archive" 6 archive restore_pg_dst -d="$x/cut.zip" --append
+  dbdr_pg_src -db=it_xc --only=data -fmt=portable --schema-output="$x/p.dbschema" -o="$x/p.dbdata" 2>/dev/null
+  pg_q dbdr-it-pg-dst postgres "DROP DATABASE it_xc WITH (FORCE)" >/dev/null
+  local psize; psize=$(wc -c <"$x/p.dbdata" | tr -d ' ')
+  head -c $((psize / 2)) "$x/p.dbdata" >"$x/cut.dbdata"
+  expect_code "a truncated portable file" 6 archive restore_pg_dst -s="$x/p.dbschema" -d="$x/cut.dbdata"
+  pg_q dbdr-it-pg-dst postgres "DROP DATABASE IF EXISTS it_xc WITH (FORCE)" >/dev/null
+  printf 'not a dbdr file at all' >"$x/junk.dbdata"
+  expect_code "a file that is not a dump" 6 archive restore_pg_dst -s="$x/p.dbschema" -d="$x/junk.dbdata"
+  expect_code "a manifest that is not one" 6 archive verify_ "$x/s.sql"
+  # A portable restore counts its rows.
+  pg_q dbdr-it-pg-dst postgres "DROP DATABASE IF EXISTS it_xc WITH (FORCE)" >/dev/null
+  expect_code "a portable restore" 0 ok restore_pg_dst -s="$x/p.dbschema" -d="$x/p.dbdata"
+  expect_eq "exit-codes (a portable restore's result has the rows it loaded)" "400010" \
+    "$(python3 -c 'import json,sys; print(sum(x["rows"] for x in json.load(open(sys.argv[1]))["databases"][0]["tables"]))' "$WORK/result.json")"
+  # 7 verify
+  expect_code "verify, nothing differs" 0 ok verify_ "$x/d.zip.manifest.json"
+  cp "$x/d.zip" "$x/d.keep"; printf 'X' | dd of="$x/d.zip" bs=1 seek=3000 conv=notrunc 2>/dev/null
+  expect_code "verify, a changed file" 7 verify_failed verify_ "$x/d.zip.manifest.json"
+  mv "$x/d.keep" "$x/d.zip"
+
+  # 5 connection lost: the server ends the dump's session part-way.
+  (
+    for _ in $(seq 1 400); do
+      [ "$(pg_q dbdr-it-pg-src postgres "SELECT count(pg_terminate_backend(pid)) FROM pg_stat_activity WHERE datname = 'it_xc' AND query LIKE 'COPY %' AND pid <> pg_backend_pid()")" != "0" ] && exit 0
+      sleep 0.05
+    done
+    exit 1
+  ) &
+  local killer=$!
+  expect_code "a session ended by the server during a dump" 5 connection_lost \
+    dbdr_pg_src -db=it_xc --only=data -fmt=native --fetch-batch-size=2000 -o="$x/lost.zip"
+  wait "$killer" || { echo "FAIL exit-codes: the dump's session was never ended" >&2; return 1; }
+  [ ! -e "$x/lost.zip" ] && [ ! -e "$x/lost.zip.manifest.json" ] \
+    || { echo "FAIL exit-codes: a failed dump left an archive or a manifest behind" >&2; return 1; }
+  echo "ok   exit-codes (a failed dump leaves no archive and no manifest)"
 }
 
 # Issue #32: a pgvector column, with an index on it. dbdr does not dump

@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/littlebitlabs/dbdr/internal/report"
 	"github.com/littlebitlabs/dbdr/internal/tablefilter"
 )
 
@@ -89,6 +90,17 @@ type Config struct {
 	// Tables is --include-table / --exclude-table: which tables a dump
 	// holds, or a restore loads. nil keeps every table.
 	Tables *tablefilter.Filter
+
+	// Report collects what the run dumps, for the manifest. nil records
+	// nothing.
+	Report *report.Run
+
+	// RequireTables is --require-table: tables the dump must hold.
+	RequireTables *tablefilter.Filter
+
+	// ManifestChecksums is --manifest-checksums: have the server compute
+	// a checksum of every dumped table, for the manifest.
+	ManifestChecksums bool
 
 	// SchemaOutput is --schema-output: with --only=data in the native or
 	// portable format, the path the same run also writes the schema to.
@@ -172,6 +184,16 @@ func Parse(args []string) (*Config, error) {
 	passwordFile := RegisterPasswordFileFlag(fs)
 
 	tableFilter := RegisterTableFilterFlags(fs)
+
+	// Read by main before the command line is parsed, so that a command
+	// line that does not parse still gets its result written; registered
+	// here so that it is accepted and listed.
+	_ = fs.String("result-json", "", "Write one JSON result of the run to this file, or to stdout for \"-\": outcome, exit code, error class and message, every table with its rows, bytes and duration, the files written and what was left out")
+
+	var requireTables stringList
+	fs.Var(&requireTables, "require-table", "A table the dump must hold (a name or a shell pattern; repeatable, or comma-separated). If the source does not show one of them -- for example because the login may not read it -- the dump fails before writing anything")
+	var manifestChecksums bool
+	fs.BoolVar(&manifestChecksums, "manifest-checksums", false, "Have the server compute a checksum of every dumped table and record it in the manifest (one more read of each table); dbdr verify compares it with a restored database")
 
 	var schemaOutput string
 	fs.StringVar(&schemaOutput, "schema-output", "", "With --only=data and --format=native or portable: also write the schema to this path in the same run (schema.sql for native, .dbschema for portable). On Postgres both files then come from one snapshot")
@@ -290,6 +312,10 @@ func Parse(args []string) (*Config, error) {
 	cfg.AddDropStatement = addDropStatement
 	cfg.StrictSchema = strictSchema
 	cfg.SchemaOutput = schemaOutput
+	cfg.ManifestChecksums = manifestChecksums
+	if cfg.RequireTables, err = tablefilter.New(requireTables, nil); err != nil {
+		return nil, fmt.Errorf("--require-table: %w", err)
+	}
 	if cfg.Tables, err = tableFilter(); err != nil {
 		return nil, err
 	}
@@ -506,6 +532,18 @@ Advanced (long form only -- these have sensible defaults, most runs never
 need to touch them):
   --add-drop-statement     Precede each CREATE with DROP ... IF EXISTS (default false:
                            CREATE fails loudly on a conflict instead of silently replacing it)
+  --result-json            Write one JSON result of the run to this file ("-" for
+                           stdout), whether it succeeds or fails: outcome, exit
+                           code, error class and message, every table with its
+                           rows, bytes and duration, the files written, what was
+                           left out. See "Exit status" below
+  --require-table          A table the dump must hold: a name or a shell pattern,
+                           repeatable or comma-separated. If the source does not show
+                           it -- the login may not read it, or it is gone -- the dump
+                           fails before it writes anything
+  --manifest-checksums     Also record, in the manifest, a checksum of every dumped
+                           table, computed by the server (one more read of each
+                           table). dbdr verify compares it with a restored database
   --schema-output          With --only=data and --format=native or portable: also write
                            the schema to this path in the same run (a schema.sql for
                            native, a .dbschema for portable). On Postgres the two files
@@ -584,6 +622,23 @@ Examples:
   # ...and restoring that pair into another server (add -e=postgres for Postgres)
   dbdr restore -un=default -hn=10.0.0.6 \
     --schema=schema.sql --data=native_dump.zip
+
+Exit status (the same for dump, restore, verify and list-databases; a class
+keeps its number across releases):
+  0  success
+  1  an error of no more specific class
+  2  usage: the command line cannot be run (unknown or contradictory flags,
+     an unreadable password file)
+  3  connect: the server could not be reached, or refused the login
+  4  refused: dbdr declined before changing anything (the destination already
+     holds rows, a --require-table table is not visible, --strict-schema found
+     objects it does not write, a table pattern matches nothing)
+  5  connection_lost: an open connection broke during the run, beyond what
+     the retries could repair
+  6  archive: a dump file cannot be read (truncated, corrupt, not a dbdr
+     file, or of a newer format version)
+  7  verify_failed: dbdr verify found a difference
+--result-json writes the same class, by name, with the message.
 `)
 }
 

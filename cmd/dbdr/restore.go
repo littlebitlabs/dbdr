@@ -4,6 +4,7 @@ import (
 	"archive/zip"
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -19,8 +20,10 @@ import (
 	"github.com/littlebitlabs/dbdr/internal/compress"
 	"github.com/littlebitlabs/dbdr/internal/config"
 	"github.com/littlebitlabs/dbdr/internal/dumper"
+	"github.com/littlebitlabs/dbdr/internal/exitcode"
 	"github.com/littlebitlabs/dbdr/internal/formatver"
 	"github.com/littlebitlabs/dbdr/internal/portable"
+	"github.com/littlebitlabs/dbdr/internal/report"
 	"github.com/littlebitlabs/dbdr/internal/schema"
 	"github.com/littlebitlabs/dbdr/internal/tablefilter"
 )
@@ -53,9 +56,10 @@ type restoreArgs struct {
 }
 
 func runRestore(args []string) error {
+	outcome.command = "restore"
 	rargs, err := parseRestoreArgs(args)
 	if err != nil {
-		return err
+		return usageError(err)
 	}
 
 	d, err := dumper.New(rargs.DatabaseType)
@@ -65,7 +69,7 @@ func runRestore(args []string) error {
 
 	password, err := config.ResolvePassword(rargs.PasswordFile)
 	if err != nil {
-		return err
+		return usageError(err)
 	}
 
 	connCfg := &config.Config{
@@ -80,6 +84,12 @@ func runRestore(args []string) error {
 		Database:     rargs.Database,
 		Tables:       rargs.Tables,
 	}
+	rep := &report.Run{DbdrVersion: buildVersion(), Engine: string(rargs.DatabaseType), Started: time.Now().UTC()}
+	connCfg.Report = rep
+	outcome.rep = rep
+	// A portable load counts the rows it writes. A native load hands the
+	// server a stream it does not decode, so it has no count to give.
+	outcome.rowsCounted = strings.HasSuffix(rargs.DataPath, ".dbdata")
 
 	// An interrupt cancels the context rather than killing the process, so
 	// that what a load changed at the destination for its own duration (a
@@ -90,7 +100,7 @@ func runRestore(args []string) error {
 	portableSchema := strings.HasSuffix(rargs.SchemaPath, ".dbschema")
 	portableData := strings.HasSuffix(rargs.DataPath, ".dbdata")
 	if rargs.SchemaPath != "" && rargs.DataPath != "" && portableSchema != portableData {
-		return fmt.Errorf("--schema and --data must both be portable (.dbschema/.dbdata) or both same-engine (schema.sql/.zip), not a mix")
+		return usageError(fmt.Errorf("--schema and --data must both be portable (.dbschema/.dbdata) or both same-engine (schema.sql/.zip), not a mix"))
 	}
 
 	// A same-engine schema file names its database in its own text, and
@@ -112,14 +122,14 @@ func runRestore(args []string) error {
 	// A same-engine schema file is SQL text; dbdr applies it statement
 	// by statement and cannot leave a table out of it.
 	if rargs.Tables.Active() && rargs.SchemaPath != "" && !portableSchema {
-		return fmt.Errorf("--include-table/--exclude-table cannot be applied to a same-engine schema file (%s is SQL text, applied whole). Restore the schema without them, or dump it with them, and use them on --data", rargs.SchemaPath)
+		return usageError(fmt.Errorf("--include-table/--exclude-table cannot be applied to a same-engine schema file (%s is SQL text, applied whole). Restore the schema without them, or dump it with them, and use them on --data", rargs.SchemaPath))
 	}
 
 	// Every file is asked for its format version before the server is
 	// connected to: a file from a newer dbdr is refused while nothing
 	// has been changed yet (issue #33).
 	if err := checkFormatVersions(rargs.SchemaPath, rargs.DataPath); err != nil {
-		return err
+		return exitcode.Wrap(exitcode.Archive, err)
 	}
 
 	fmt.Fprintf(os.Stderr, "connecting to %s at %s:%d as %q...\n", rargs.DatabaseType, rargs.Hostname, rargs.Port, rargs.Username)
@@ -132,7 +142,12 @@ func runRestore(args []string) error {
 	connectCfg := *connCfg
 	connectCfg.Database = ""
 	if err := d.Connect(ctx, &connectCfg); err != nil {
-		return err
+		return exitcode.Wrap(exitcode.Connect, err)
+	}
+	if tp, ok := d.(dumper.TableProfiler); ok {
+		if v, err := tp.ServerVersion(ctx); err == nil {
+			rep.ServerVersion = v
+		}
 	}
 	defer d.Close()
 
@@ -166,7 +181,7 @@ func runRestore(args []string) error {
 	if rargs.DataPath != "" {
 		if portableData {
 			if connCfg.Database == "" {
-				return fmt.Errorf("--database (or -db) is required to load %s without a paired --schema", rargs.DataPath)
+				return usageError(fmt.Errorf("--database (or -db) is required to load %s without a paired --schema", rargs.DataPath))
 			}
 			var tables []schema.Table
 			if portableDB != nil {
@@ -180,7 +195,7 @@ func runRestore(args []string) error {
 			// before anything changed; without one, only the data can
 			// say whether each pattern found its table.
 			if err := rargs.Tables.UnmatchedError(rargs.DataPath); err != nil {
-				return err
+				return exitcode.Wrap(exitcode.Refused, err)
 			}
 		} else {
 			if err := restoreData(ctx, d, connCfg, rargs.DataPath, rargs.Database, rargs.Append); err != nil {
@@ -190,7 +205,7 @@ func runRestore(args []string) error {
 	}
 
 	if rargs.SchemaPath == "" && rargs.DataPath == "" {
-		return fmt.Errorf("nothing to do: pass --schema and/or --data")
+		return usageError(fmt.Errorf("nothing to do: pass --schema and/or --data"))
 	}
 
 	// Finalize only after data was actually loaded in this invocation --
@@ -241,10 +256,10 @@ func checkSchemaDatabase(database, schemaPath string, stmts []string) error {
 	}
 	name, ok := schemaDatabase(stmts)
 	if !ok {
-		return fmt.Errorf("--database=%s cannot be applied to a same-engine schema: %s has no CREATE DATABASE statement to check it against, and its statements name their database themselves", database, schemaPath)
+		return usageError(fmt.Errorf("--database=%s cannot be applied to a same-engine schema: %s has no CREATE DATABASE statement to check it against, and its statements name their database themselves", database, schemaPath))
 	}
 	if name != database {
-		return fmt.Errorf("--database=%s cannot rename a same-engine schema; %s creates %s. Leave --database out to restore into %s", database, schemaPath, name, name)
+		return usageError(fmt.Errorf("--database=%s cannot rename a same-engine schema; %s creates %s. Leave --database out to restore into %s", database, schemaPath, name, name))
 	}
 	return nil
 }
@@ -278,8 +293,8 @@ func retargetEntries(entries []nativeEntry, database, zipPath string) error {
 			names = append(names, n)
 		}
 		sort.Strings(names)
-		return fmt.Errorf("--database=%s cannot be used with %s: the archive holds %d databases (%s), which cannot be loaded into one",
-			database, zipPath, len(names), strings.Join(names, ", "))
+		return usageError(fmt.Errorf("--database=%s cannot be used with %s: the archive holds %d databases (%s), which cannot be loaded into one",
+			database, zipPath, len(names), strings.Join(names, ", ")))
 	}
 	for i := range entries {
 		entries[i].Database = database
@@ -306,9 +321,9 @@ func checkTablesEmpty(ctx context.Context, rc dumper.RowChecker, cfg *config.Con
 	if len(nonEmpty) == 0 {
 		return nil
 	}
-	return fmt.Errorf("%d destination table(s) already hold rows: %s. Nothing was loaded. "+
+	return exitcode.Wrap(exitcode.Refused, fmt.Errorf("%d destination table(s) already hold rows: %s. Nothing was loaded. "+
 		"Loading would add the archive's rows to them; pass --append if that is what you want",
-		len(nonEmpty), strings.Join(nonEmpty, ", "))
+		len(nonEmpty), strings.Join(nonEmpty, ", ")))
 }
 
 // afterLoadTimeout bounds the work that puts the destination back after a
@@ -318,13 +333,13 @@ const afterLoadTimeout = 2 * time.Minute
 func restoreData(ctx context.Context, d dumper.Dumper, cfg *config.Config, zipPath, database string, appendRows bool) (err error) {
 	zr, err := zip.OpenReader(zipPath)
 	if err != nil {
-		return fmt.Errorf("open %s: %w", zipPath, err)
+		return exitcode.Wrap(exitcode.Archive, fmt.Errorf("open %s: %w", zipPath, err))
 	}
 	defer zr.Close()
 
 	entries := nativeEntriesFromZip(zr)
 	if len(entries) == 0 {
-		return fmt.Errorf("no <database>/<table>.native entries found in %s", zipPath)
+		return exitcode.Wrap(exitcode.Archive, fmt.Errorf("no <database>/<table>.native entries found in %s", zipPath))
 	}
 	if err := retargetEntries(entries, database, zipPath); err != nil {
 		return err
@@ -378,10 +393,12 @@ func restoreData(ctx context.Context, d dumper.Dumper, cfg *config.Config, zipPa
 	for _, e := range entries {
 		fmt.Fprintf(os.Stderr, "loading %s.%s...", e.Database, e.Table)
 		fStart := time.Now()
+		cfg.Report.Begin(e.Database, e.Table)
 		if err := d.RestoreNative(ctx, cfg, e.Database, e.Table, e.file.Open); err != nil {
 			fmt.Fprintln(os.Stderr)
 			return err // the backend's error already names the table
 		}
+		cfg.Report.End(e.Database, e.Table, int64(e.file.UncompressedSize64))
 		fmt.Fprintf(os.Stderr, " done in %s\n", time.Since(fStart).Round(time.Millisecond))
 	}
 	fmt.Fprintf(os.Stderr, "done in %s\n", time.Since(start).Round(time.Millisecond))
@@ -423,7 +440,7 @@ func filterNativeEntries(entries []nativeEntry, f *tablefilter.Filter, engine co
 		}
 	}
 	if err := f.UnmatchedError(zipPath); err != nil {
-		return nil, err
+		return nil, exitcode.Wrap(exitcode.Refused, err)
 	}
 	if len(left) > 0 {
 		fmt.Fprintf(os.Stderr, "left out by --include-table/--exclude-table (%d): %s\n", len(left), strings.Join(left, ", "))
@@ -455,7 +472,7 @@ func filterPortableSchema(db *schema.Database, f *tablefilter.Filter, path strin
 		}
 	}
 	if err := f.UnmatchedError(path); err != nil {
-		return err
+		return exitcode.Wrap(exitcode.Refused, err)
 	}
 	if len(left) > 0 {
 		fmt.Fprintf(os.Stderr, "left out by --include-table/--exclude-table (%d): %s\n", len(left), strings.Join(left, ", "))
@@ -509,7 +526,7 @@ func checkPortableDataVersion(path string) error {
 	}
 	defer f.Close()
 	version, writer, err := portable.NewReader(f).Header()
-	if err == io.EOF {
+	if errors.Is(err, io.EOF) {
 		return fmt.Errorf("%s is empty", path)
 	}
 	if err != nil {
@@ -527,7 +544,7 @@ func loadPortableSchemaFile(path string) (*schema.Database, error) {
 	}
 	var db schema.Database
 	if err := json.Unmarshal(raw, &db); err != nil {
-		return nil, fmt.Errorf("parse %s: %w", path, err)
+		return nil, exitcode.Wrap(exitcode.Archive, fmt.Errorf("parse %s: %w", path, err))
 	}
 	if err := formatver.Check(path, db.FormatVersion, db.DbdrVersion); err != nil {
 		return nil, err
@@ -688,6 +705,7 @@ func parseRestoreArgs(args []string) (*restoreArgs, error) {
 	var httpPort int
 	fs.IntVar(&httpPort, "http-port", 0, "HTTP(S) port, used to load --data (default 8443 with TLS, 8123 with --tls=disable)")
 
+	_ = fs.String("result-json", "", "Write one JSON result of the run to this file (\"-\" for stdout)")
 	resolveTLS := config.RegisterTLSFlags(fs)
 	passwordFile := config.RegisterPasswordFileFlag(fs)
 

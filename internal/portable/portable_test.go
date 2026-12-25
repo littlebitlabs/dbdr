@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/littlebitlabs/dbdr/internal/exitcode"
 	"github.com/littlebitlabs/dbdr/internal/formatver"
 	"github.com/littlebitlabs/dbdr/internal/schema"
 )
@@ -200,5 +201,31 @@ func TestSkipTable(t *testing.T) {
 	}
 	if v, ok, err := r.NextRow(c); err != nil || !ok || v[0] != int64(1) {
 		t.Fatalf("first row of the kept table: %v, %v, %v", v, ok, err)
+	}
+}
+
+// A file that is not a .dbdata stream is refused at its first byte, as
+// an unreadable archive, before any row is read (issue #31).
+func TestReader_NotAStream(t *testing.T) {
+	_, _, err := NewReader(strings.NewReader("not a dbdr file")).Header()
+	if err == nil || exitcode.Of(err) != exitcode.Archive {
+		t.Fatalf("got %v (class %s), want an archive error", err, exitcode.Of(err))
+	}
+	// A truncated stream is an archive error too, not a lost connection.
+	var buf bytes.Buffer
+	w := NewWriter(&buf)
+	cols := []schema.Column{{Name: "a", Type: schema.Type{Kind: schema.KindString}}}
+	if err := w.WriteTable("t", cols); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.WriteRow(cols, []any{"hello, world"}); err != nil {
+		t.Fatal(err)
+	}
+	r := NewReader(bytes.NewReader(buf.Bytes()[:buf.Len()-4]))
+	if _, _, _, err := r.NextTable(); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := r.NextRow(cols); err == nil || exitcode.Of(err) != exitcode.Archive {
+		t.Fatalf("truncated row: got %v (class %s), want an archive error", err, exitcode.Of(err))
 	}
 }

@@ -9,6 +9,7 @@ import (
 
 	"github.com/littlebitlabs/dbdr/internal/config"
 	"github.com/littlebitlabs/dbdr/internal/dumper"
+	"github.com/littlebitlabs/dbdr/internal/exitcode"
 )
 
 // listDatabasesArgs holds the parsed flags for the `dbdr list-databases`
@@ -25,9 +26,10 @@ type listDatabasesArgs struct {
 }
 
 func runListDatabases(args []string) error {
+	outcome.command = "list-databases"
 	la, err := parseListDatabasesArgs(args)
 	if err != nil {
-		return err
+		return usageError(err)
 	}
 
 	d, err := dumper.New(la.DatabaseType)
@@ -37,7 +39,7 @@ func runListDatabases(args []string) error {
 
 	password, err := config.ResolvePassword(la.PasswordFile)
 	if err != nil {
-		return err
+		return usageError(err)
 	}
 
 	connCfg := &config.Config{
@@ -54,7 +56,7 @@ func runListDatabases(args []string) error {
 
 	fmt.Fprintf(os.Stderr, "connecting to %s at %s:%d as %q...\n", la.DatabaseType, la.Hostname, la.Port, la.Username)
 	if err := d.Connect(ctx, connCfg); err != nil {
-		return err
+		return exitcode.Wrap(exitcode.Connect, err)
 	}
 	defer d.Close()
 
@@ -83,6 +85,7 @@ func parseListDatabasesArgs(args []string) (*listDatabasesArgs, error) {
 
 	resolveTLS := config.RegisterTLSFlags(fs)
 	passwordFile := config.RegisterPasswordFileFlag(fs)
+	_ = fs.String("result-json", "", "Write one JSON result of the run to this file (\"-\" for stdout)")
 
 	if len(args) == 0 {
 		fs.Usage()

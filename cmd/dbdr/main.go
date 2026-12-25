@@ -14,7 +14,9 @@ import (
 
 	"github.com/littlebitlabs/dbdr/internal/config"
 	"github.com/littlebitlabs/dbdr/internal/dumper"
+	"github.com/littlebitlabs/dbdr/internal/exitcode"
 	"github.com/littlebitlabs/dbdr/internal/formatver"
+	"github.com/littlebitlabs/dbdr/internal/report"
 
 	_ "github.com/littlebitlabs/dbdr/internal/dumper/clickhouse"
 	_ "github.com/littlebitlabs/dbdr/internal/dumper/mysql"
@@ -23,13 +25,25 @@ import (
 
 func main() {
 	formatver.Writer = buildVersion()
-	if err := run(os.Args[1:]); err != nil {
-		if errors.Is(err, flag.ErrHelp) {
-			os.Exit(0)
-		}
-		fmt.Fprintf(os.Stderr, "dbdr: %v\n", err)
-		os.Exit(1)
+	args := os.Args[1:]
+	started := time.Now()
+	err := run(args)
+	if errors.Is(err, flag.ErrHelp) {
+		os.Exit(0)
 	}
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "dbdr: %v\n", err)
+	}
+	code := exitcode.Code(exitcode.Of(err))
+	if path := resultPathFromArgs(args); path != "" {
+		if werr := writeResult(path, buildResult(args, started, time.Now(), err)); werr != nil {
+			fmt.Fprintf(os.Stderr, "dbdr: %v\n", werr)
+			if code == 0 {
+				code = exitcode.Code(exitcode.Other)
+			}
+		}
+	}
+	os.Exit(code)
 }
 
 func run(args []string) error {
@@ -40,13 +54,17 @@ func run(args []string) error {
 	if len(args) > 0 && args[0] == "restore" {
 		return runRestore(args[1:])
 	}
+	if len(args) > 0 && args[0] == "verify" {
+		return runVerify(args[1:])
+	}
 	if len(args) > 0 && args[0] == "list-databases" {
 		return runListDatabases(args[1:])
 	}
 
+	outcome.command, outcome.rowsCounted = "dump", true
 	cfg, err := config.Parse(args)
 	if err != nil {
-		return err
+		return usageError(err)
 	}
 
 	d, err := dumper.New(cfg.DatabaseType)
@@ -59,7 +77,7 @@ func run(args []string) error {
 
 	fmt.Fprintf(os.Stderr, "connecting to %s at %s:%d as %q...\n", cfg.DatabaseType, cfg.Hostname, cfg.Port, cfg.Username)
 	if err := d.Connect(ctx, cfg); err != nil {
-		return err
+		return exitcode.Wrap(exitcode.Connect, err)
 	}
 	defer d.Close()
 
@@ -75,6 +93,64 @@ func run(args []string) error {
 		fmt.Fprintf(os.Stderr, "--database=all resolved to %d database(s): %s\n", len(names), strings.Join(names, ", "))
 	}
 
+	// The record of this run, written beside its files as the manifest
+	// once every file is complete (issue #21).
+	rep := &report.Run{
+		DbdrVersion:   buildVersion(),
+		Engine:        string(cfg.DatabaseType),
+		Format:        string(cfg.Format),
+		FormatVersion: formatver.Current,
+		Started:       time.Now().UTC(),
+	}
+	switch {
+	case cfg.SchemaOnly:
+		rep.Only = "schema"
+	case cfg.DataOnly:
+		rep.Only = "data"
+	}
+	if tp, ok := d.(dumper.TableProfiler); ok {
+		if v, err := tp.ServerVersion(ctx); err == nil {
+			rep.ServerVersion = v
+		}
+	}
+	for _, dbName := range cfg.Databases {
+		rep.StartDatabase(dbName)
+	}
+	cfg.Report = rep
+	outcome.rep = rep
+
+	if err := dumpAll(ctx, d, cfg); err != nil {
+		return err
+	}
+
+	manifestPath := manifestPathFor(cfg)
+	if err := rep.Finish(manifestPath, time.Now().UTC()); err != nil {
+		return err
+	}
+	outcome.manifest = manifestPath
+	fmt.Fprintf(os.Stderr, "manifest -> %s\n", manifestPath)
+	return nil
+}
+
+// usageError marks err as a command line that cannot be run. Asking for
+// help is not an error and stays what it is.
+func usageError(err error) error {
+	if errors.Is(err, flag.ErrHelp) {
+		return err
+	}
+	return exitcode.Wrap(exitcode.Usage, err)
+}
+
+// manifestPathFor names the manifest after the run's main output file.
+func manifestPathFor(cfg *config.Config) string {
+	base := cfg.Output
+	if cfg.Format == config.FormatNative {
+		base = ensureExt(base, ".zip")
+	}
+	return base + report.ManifestSuffix
+}
+
+func dumpAll(ctx context.Context, d dumper.Dumper, cfg *config.Config) error {
 	if cfg.Format == config.FormatPortable {
 		return dumpPortable(ctx, d, cfg)
 	}
@@ -91,6 +167,37 @@ func run(args []string) error {
 		return dumpCombined(ctx, d, cfg)
 	}
 	return dumpSplit(ctx, d, cfg)
+}
+
+// profileTables has the server compute a checksum of every table of
+// cfg.Database that this run dumped, for the manifest
+// (--manifest-checksums). It runs when the database's files are complete
+// and before the next database is started: on Postgres that is still
+// inside the dump's snapshot, so the profile is of exactly the rows the
+// dump holds, and a row count that differs from the one the dump
+// recorded means the files are not what the server sent. That is an
+// error. ClickHouse has no snapshot, so there the profile is of the
+// moment it is taken and the two counts are not compared.
+func profileTables(ctx context.Context, d dumper.Dumper, cfg *config.Config) error {
+	if !cfg.ManifestChecksums || cfg.SchemaOnly {
+		return nil
+	}
+	tp, ok := d.(dumper.TableProfiler)
+	if !ok {
+		return fmt.Errorf("--manifest-checksums is not supported for %s", cfg.DatabaseType)
+	}
+	for _, t := range cfg.Report.Tables(cfg.Database) {
+		rows, sum, err := tp.ProfileTable(ctx, cfg, cfg.Database, t.Name, true)
+		if err != nil {
+			return fmt.Errorf("--manifest-checksums: %s.%s: %w", cfg.Database, t.Name, err)
+		}
+		if cfg.DatabaseType == config.Postgres && t.RowsExact && rows != t.Rows {
+			return fmt.Errorf("%s.%s: the dump holds %d rows, but the snapshot it was read from has %d. The dump is not complete; run it again",
+				cfg.Database, t.Name, t.Rows, rows)
+		}
+		cfg.Report.SetChecksum(cfg.Database, t.Name, sum)
+	}
+	return nil
 }
 
 // dumpNative writes each database in cfg.Databases as a single Native-format
@@ -128,6 +235,12 @@ func dumpNative(ctx context.Context, d dumper.Dumper, cfg *config.Config) error 
 
 		totalEntries += len(entries)
 		fmt.Fprintf(os.Stderr, " %d table(s) in %s\n", len(entries), time.Since(dbStart).Round(time.Millisecond))
+		if _, err := os.Stat(zipPath); err == nil {
+			cfg.Report.AddFile(zipPath)
+		}
+		if err := profileTables(ctx, d, cfg); err != nil {
+			return err
+		}
 	}
 
 	fmt.Fprintf(os.Stderr, "done in %s (%d table(s) total)\n", time.Since(overallStart).Round(time.Millisecond), totalEntries)
@@ -178,6 +291,7 @@ func dumpSchemaBeside(ctx context.Context, d dumper.Dumper, cfg *config.Config, 
 		return fmt.Errorf("finalize schema file for database %q: %w", dbName, closeErr)
 	}
 	fmt.Fprintf(os.Stderr, " done in %s\n", time.Since(start).Round(time.Millisecond))
+	cfg.Report.AddFile(actualPath)
 	return nil
 }
 
@@ -244,6 +358,10 @@ func dumpPortableSchema(ctx context.Context, d dumper.Dumper, cfg *config.Config
 		}
 
 		fmt.Fprintf(os.Stderr, " done in %s\n", time.Since(dbStart).Round(time.Millisecond))
+		cfg.Report.AddFile(actualPath)
+		if err := profileTables(ctx, d, cfg); err != nil {
+			return err
+		}
 	}
 
 	fmt.Fprintf(os.Stderr, "done in %s\n", time.Since(overallStart).Round(time.Millisecond))
@@ -282,6 +400,12 @@ func dumpPortableData(ctx context.Context, d dumper.Dumper, cfg *config.Config) 
 
 		totalFiles += len(written)
 		fmt.Fprintf(os.Stderr, "  %d file(s) in %s\n", len(written), time.Since(dbStart).Round(time.Millisecond))
+		for _, w := range written {
+			cfg.Report.AddFile(w)
+		}
+		if err := profileTables(ctx, d, cfg); err != nil {
+			return err
+		}
 	}
 
 	fmt.Fprintf(os.Stderr, "done in %s (%d file(s) total)\n", time.Since(overallStart).Round(time.Millisecond), totalFiles)
@@ -320,7 +444,8 @@ func dumpCombined(ctx context.Context, d dumper.Dumper, cfg *config.Config) erro
 	}
 
 	fmt.Fprintf(os.Stderr, " done in %s\n", time.Since(dbStart).Round(time.Millisecond))
-	return nil
+	cfg.Report.AddFile(actualPath)
+	return profileTables(ctx, d, cfg)
 }
 
 // dumpSplit writes each database in cfg.Databases to its own output file.
@@ -358,6 +483,10 @@ func dumpSplit(ctx context.Context, d dumper.Dumper, cfg *config.Config) error {
 		}
 
 		fmt.Fprintf(os.Stderr, " done in %s\n", time.Since(dbStart).Round(time.Millisecond))
+		cfg.Report.AddFile(actualPath)
+		if err := profileTables(ctx, d, cfg); err != nil {
+			return err
+		}
 	}
 
 	fmt.Fprintf(os.Stderr, "done in %s\n", time.Since(overallStart).Round(time.Millisecond))

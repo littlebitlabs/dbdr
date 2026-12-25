@@ -21,6 +21,7 @@ import (
 	"github.com/littlebitlabs/dbdr/internal/compress"
 	"github.com/littlebitlabs/dbdr/internal/config"
 	"github.com/littlebitlabs/dbdr/internal/formatver"
+	"github.com/littlebitlabs/dbdr/internal/report"
 )
 
 // maxNativeRanges bounds how many chunks a single table is split into,
@@ -149,6 +150,22 @@ func (d *Dumper) DumpNative(ctx context.Context, zipPath string, cfg *config.Con
 }
 
 func dumpEntityNative(ctx context.Context, d *Dumper, f *nativeFetcher, e *entity, cfg *config.Config, dst io.Writer) error {
+	cw := &report.Counter{W: dst}
+	dst = cw
+	cfg.Report.Begin(e.Database, e.Name)
+	defer func() { cfg.Report.End(e.Database, e.Name, cw.N) }()
+
+	// The Native stream is copied without being decoded, so its rows
+	// are not counted as they pass. The count for the manifest is this
+	// one, taken before the table is read: exact on a quiet table, a few
+	// rows off on one that is being written to.
+	countQuery := fmt.Sprintf("SELECT count() FROM %s.%s", quoteIdent(e.Database), quoteIdent(e.Name))
+	var rowCount uint64
+	if err := d.conn.QueryRow(ctx, countQuery).Scan(&rowCount); err != nil {
+		return fmt.Errorf("count rows: %w", err)
+	}
+	cfg.Report.AddRows(e.Database, e.Name, int64(rowCount), false)
+
 	keyExprs := splitTopLevelExpressions(e.SortingKey)
 	if len(keyExprs) == 0 {
 		return fetchRangeNative(ctx, f, e, "", dst)
@@ -158,12 +175,6 @@ func dumpEntityNative(ctx context.Context, d *Dumper, f *nativeFetcher, e *entit
 	chunkSize := cfg.FetchBatchSize
 	if chunkSize <= 0 {
 		chunkSize = defaultFetchBatchSize
-	}
-
-	var rowCount uint64
-	countQuery := fmt.Sprintf("SELECT count() FROM %s.%s", quoteIdent(e.Database), quoteIdent(e.Name))
-	if err := d.conn.QueryRow(ctx, countQuery).Scan(&rowCount); err != nil {
-		return fmt.Errorf("count rows: %w", err)
 	}
 
 	numRanges := int(rowCount / uint64(chunkSize))

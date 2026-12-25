@@ -261,6 +261,7 @@ func (d *Dumper) DumpPortableData(ctx context.Context, outputBase string, cfg *c
 				return written, fmt.Errorf("clickhouse: stream data for %s: %w", e.Name, err)
 			}
 			fmt.Fprintf(os.Stderr, "  %s.%s: %d row(s)\n", e.Database, e.Name, n)
+			cfg.Report.AddRows(e.Database, e.Name, int64(n), true)
 			continue
 		}
 
@@ -290,6 +291,7 @@ func (d *Dumper) DumpPortableData(ctx context.Context, outputBase string, cfg *c
 		}
 		written = append(written, actualPath)
 		fmt.Fprintf(os.Stderr, "  %s.%s: %d row(s) -> %s\n", e.Database, e.Name, n, actualPath)
+		cfg.Report.AddRows(e.Database, e.Name, int64(n), true)
 	}
 
 	if group != nil {
@@ -314,6 +316,10 @@ func (d *Dumper) DumpPortableData(ctx context.Context, outputBase string, cfg *c
 // by; it still lands in its own file if it's large, just without
 // mid-table retry).
 func dumpOneTablePortable(ctx context.Context, d *Dumper, pw *portable.Writer, e *entity, cols []schema.Column, cfg *config.Config, rowCount uint64, chunkSize int) (int, error) {
+	before := pw.Bytes()
+	cfg.Report.Begin(e.Database, e.Name)
+	defer func() { cfg.Report.End(e.Database, e.Name, pw.Bytes()-before) }()
+
 	if err := pw.WriteTable(e.Name, cols); err != nil {
 		return 0, fmt.Errorf("write table header: %w", err)
 	}
@@ -667,6 +673,7 @@ func (d *Dumper) LoadPortableData(ctx context.Context, cfg *config.Config, r io.
 			return fmt.Errorf("clickhouse: send batch for %s: %w", name, err)
 		}
 		fmt.Fprintf(os.Stderr, "  %s.%s: %d row(s)\n", cfg.Database, name, rowCount)
+		cfg.Report.AddRows(cfg.Database, name, int64(rowCount), true)
 	}
 }
 

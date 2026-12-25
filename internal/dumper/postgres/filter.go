@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/littlebitlabs/dbdr/internal/config"
+	"github.com/littlebitlabs/dbdr/internal/exitcode"
 )
 
 // applyTableFilter returns the entities --include-table and
@@ -21,6 +22,9 @@ import (
 // partition of it: the schema file would not apply. A data-only run has
 // no such rule.
 func applyTableFilter(entities []*entity, cfg *config.Config, writesSchema bool) ([]*entity, error) {
+	if err := checkRequiredTables(entities, cfg); err != nil {
+		return nil, err
+	}
 	f := cfg.Tables
 	if !f.Active() {
 		return entities, nil
@@ -34,7 +38,7 @@ func applyTableFilter(entities []*entity, cfg *config.Config, writesSchema bool)
 		}
 	}
 	if err := f.UnmatchedError(fmt.Sprintf("database %q", cfg.Database)); err != nil {
-		return nil, err
+		return nil, exitcode.Wrap(exitcode.Refused, err)
 	}
 
 	var kept []*entity
@@ -70,6 +74,29 @@ func applyTableFilter(entities []*entity, cfg *config.Config, writesSchema bool)
 		}
 		sort.Strings(names)
 		fmt.Fprintf(os.Stderr, "left out by --include-table/--exclude-table (%d): %s\n", len(names), strings.Join(names, ", "))
+		for _, n := range names {
+			cfg.Report.AddLeftOut(cfg.Database, n+" (table filter)")
+		}
 	}
 	return kept, nil
+}
+
+// checkRequiredTables fails the dump if a --require-table pattern finds
+// no table in the database (issue #21).
+func checkRequiredTables(entities []*entity, cfg *config.Config) error {
+	req := cfg.RequireTables
+	if !req.Active() {
+		return nil
+	}
+	req.Reset()
+	for _, e := range entities {
+		if e.Kind != kindSequence {
+			req.Keep(e.key(), e.Name)
+		}
+	}
+	if missing := req.Unmatched(); len(missing) > 0 {
+		return exitcode.Wrap(exitcode.Refused, fmt.Errorf("--require-table: database %q does not show %s to this login (the table does not exist, or the login may not see it). Nothing was written",
+			cfg.Database, strings.Join(missing, ", ")))
+	}
+	return nil
 }

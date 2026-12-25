@@ -201,6 +201,7 @@ func (d *Dumper) DumpPortableData(ctx context.Context, outputBase string, cfg *c
 				return written, fmt.Errorf("postgres: stream data for %s: %w", e.qualifiedName(), err)
 			}
 			fmt.Fprintf(os.Stderr, "  %s: %d row(s)\n", e.qualifiedName(), n)
+			cfg.Report.AddRows(cfg.Database, e.key(), int64(n), true)
 			continue
 		}
 
@@ -230,6 +231,7 @@ func (d *Dumper) DumpPortableData(ctx context.Context, outputBase string, cfg *c
 		}
 		written = append(written, actualPath)
 		fmt.Fprintf(os.Stderr, "  %s: %d row(s) -> %s\n", e.qualifiedName(), n, actualPath)
+		cfg.Report.AddRows(cfg.Database, e.key(), int64(n), true)
 	}
 
 	if group != nil {
@@ -253,6 +255,10 @@ func (d *Dumper) DumpPortableData(ctx context.Context, outputBase string, cfg *c
 // to split ranges on; it still lands in its own file if it's large,
 // just without mid-table retry).
 func dumpOneTablePortable(ctx context.Context, conn *pgx.Conn, pw *portable.Writer, e *entity, cols []schema.Column, cfg *config.Config, rowCount int64, chunkSize int) (int, error) {
+	before := pw.Bytes()
+	cfg.Report.Begin(cfg.Database, e.key())
+	defer func() { cfg.Report.End(cfg.Database, e.key(), pw.Bytes()-before) }()
+
 	if err := pw.WriteTable(e.Name, cols); err != nil {
 		return 0, fmt.Errorf("write table header: %w", err)
 	}
@@ -551,6 +557,7 @@ func (d *Dumper) LoadPortableData(ctx context.Context, cfg *config.Config, r io.
 			return fmt.Errorf("postgres: load %s: %w", name, err)
 		}
 		fmt.Fprintf(os.Stderr, "  %s: %d row(s)\n", name, rowCount)
+		cfg.Report.AddRows(cfg.Database, name, int64(rowCount), true)
 	}
 }
 
