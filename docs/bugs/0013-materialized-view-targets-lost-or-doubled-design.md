@@ -128,5 +128,8 @@ Part 1 is needed for either option.
   the book say to detach the views first or to use `--rebuild-mv-data`.
 - Tests: `clickhouse/restore_test.go`, `config/config_test.go`,
   `cmd/dbdr/restore_native_test.go`, integration case `ch-mv-history`.
-- **Not tested:** an interrupt during a real load. The fake backend
-  covers the order of calls, not a signal.
+- **Tested by hand on 2026-12-25** (ClickHouse 26.10): `SIGINT` sent
+  during a 40,000,000-row native load while a view was detached. dbdr
+  exited 1 within a second, attached the view again, did not retry, and
+  said the table may hold part of the load. The automated suite covers
+  the order of calls with a fake backend, not a signal.

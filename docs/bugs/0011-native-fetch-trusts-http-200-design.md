@@ -104,9 +104,12 @@ it and say so in Volume II, Chapter 5.
 - **Differs from the design:** the integration case allows 10 seconds,
   not 2, so that a slow host does not fail it. Before the fix the same
   run took 31 seconds; with it, 0.1 to 0.6 seconds were measured.
-- **Not tested against a real server:** the fallback for a server that
-  sends no tag header. No such server version was at hand; a fake server
-  covers it.
+- **Tested by hand on 2026-12-25** against ClickHouse 24.8.14.39, which
+  sends no tag header: dbdr printed its note, switched to
+  `wait_end_of_query=1`, failed the limited user's dump at once with the
+  server's `TOO_MANY_ROWS_OR_BYTES` (HTTP 500, no archive left), and a
+  dump and restore of the same 300,000-row table matched in count and
+  checksum. The automated suite covers this with a fake server only.
 - **Still open, as the design said:** a proxy that ends a response early
   and cleanly, with no error from ClickHouse, cannot be detected without
   row counts in the archive.

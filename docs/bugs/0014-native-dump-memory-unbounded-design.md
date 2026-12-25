@@ -85,5 +85,10 @@ not needed to bound memory. I suggest it as a feature after these bugs.
   same: it is gone on every way out of the dump.
 - Measured: 19 MiB peak for a dump of 478 MiB (integration case
   `ch-native-memory`), against 917 to 1,044 MiB before.
-- **Not done:** the 10 GB run by hand that the design asks for before a
-  release.
+- **The 10 GB run, done by hand on 2026-12-25** (ClickHouse 26.10 in a
+  2 CPU, 4 GiB VM): a 10,000,000-row table of 10.6 GB in Native format,
+  keyed by a text column with 20 distinct values, so fetched as one
+  range. dbdr peaked at 19 MiB of memory; the spool file grew to
+  10.6 GB beside the archive and was removed; the dump took 30 seconds.
+  Restored into a second database, count and checksum matched the
+  source.

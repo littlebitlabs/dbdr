@@ -101,5 +101,11 @@ whether loading into a non-empty table should be allowed at all.
   detached by bug 0013's fix does not fire, so the retry is safe.
 - Tests: `clickhouse/restore_test.go` (against a fake server),
   `postgres/native_test.go`, integration case `ch-native-faults`.
-- **Not tested:** the Postgres retry against a real dropped connection.
-  Only the rule that decides whether to retry has a unit test.
+- **Tested by hand on 2026-12-25** (PostgreSQL 18.7, a 1,500,000-row
+  table, a TCP proxy between dbdr and the server): with the connection
+  cut in the middle of the `COPY`, and with it cut as the server's
+  `CommandComplete` came back (the rows were committed), dbdr
+  reconnected, emptied the table and loaded it again. Count and checksum
+  matched the source both times. Not part of `scripts/integration.sh`;
+  the automated suite still covers only the rule that decides whether
+  to retry.

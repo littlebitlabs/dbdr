@@ -107,8 +107,8 @@ they stay in the portable dump, and their parent is read with `ONLY`.
   an identity column, foreign keys and an inheritance pair: counts,
   bounds, indexes and constraints match the source, also when the data
   is restored into a schema made by `pg_dump`.
-- **Not run:** PostgreSQL 17, the integration script's default image.
-  The run used a PostgreSQL 18 image that was already present.
+- Also run on 2026-12-25 on PostgreSQL 17.10, the integration script's
+  default image: all 16 cases pass, `pg-partitions` among them.
 - **Not covered:** an archive made by v0.10 or earlier still holds a
   partitioned table's rows twice. The README says to dump again.
 - Tests: `postgres/ddl_test.go`, integration case `pg-partitions`.
