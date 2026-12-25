@@ -93,6 +93,14 @@ func (f *fakeServer) handler(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// requests returns what the server has seen so far. The handler runs on
+// the server's goroutines, so a test must not read seen directly.
+func (f *fakeServer) requests() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.seen...)
+}
+
 // dropReply reads the whole INSERT body, as a server that stored every
 // row would, then closes the connection without answering.
 func dropReply(w http.ResponseWriter, r *http.Request) {
@@ -131,8 +139,8 @@ func TestLoad_ReplyDroppedOnEmptyTable_EmptiedThenRetried(t *testing.T) {
 		t.Fatalf("load: %v", err)
 	}
 	want := []string{"count", "deps", "insert", "processes", "processes", "processes", "truncate", "insert"}
-	if !reflect.DeepEqual(f.seen, want) {
-		t.Errorf("requests %v, want %v", f.seen, want)
+	if !reflect.DeepEqual(f.requests(), want) {
+		t.Errorf("requests %v, want %v", f.requests(), want)
 	}
 }
 
@@ -142,8 +150,8 @@ func TestLoad_ReplyDroppedOnNonEmptyTable_NotRetried(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "shop.orders") || !strings.Contains(err.Error(), "held rows before the load") {
 		t.Fatalf("want an error naming the table and the reason, got %v", err)
 	}
-	if want := []string{"count", "deps", "insert"}; !reflect.DeepEqual(f.seen, want) {
-		t.Errorf("requests %v, want %v", f.seen, want)
+	if want := []string{"count", "deps", "insert"}; !reflect.DeepEqual(f.requests(), want) {
+		t.Errorf("requests %v, want %v", f.requests(), want)
 	}
 }
 
@@ -153,8 +161,8 @@ func TestLoad_ReplyDroppedWithDependentView_NotRetried(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "shop.mv_hourly") {
 		t.Fatalf("want an error naming the view, got %v", err)
 	}
-	if want := []string{"count", "deps", "insert"}; !reflect.DeepEqual(f.seen, want) {
-		t.Errorf("requests %v, want %v", f.seen, want)
+	if want := []string{"count", "deps", "insert"}; !reflect.DeepEqual(f.requests(), want) {
+		t.Errorf("requests %v, want %v", f.requests(), want)
 	}
 }
 
@@ -167,8 +175,8 @@ func TestLoad_ServerErrorOnInsert_NotRetried(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "CANNOT_PARSE_INPUT") {
 		t.Fatalf("want the server's message, got %v", err)
 	}
-	if want := []string{"count", "deps", "insert"}; !reflect.DeepEqual(f.seen, want) {
-		t.Errorf("requests %v, want %v", f.seen, want)
+	if want := []string{"count", "deps", "insert"}; !reflect.DeepEqual(f.requests(), want) {
+		t.Errorf("requests %v, want %v", f.requests(), want)
 	}
 }
 
@@ -178,8 +186,8 @@ func TestLoad_TruncateRefused_NoSecondInsert(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "ACCESS_DENIED") || !strings.Contains(err.Error(), "could not be emptied") {
 		t.Fatalf("want the truncate error, got %v", err)
 	}
-	if want := []string{"count", "deps", "insert", "processes", "truncate"}; !reflect.DeepEqual(f.seen, want) {
-		t.Errorf("requests %v, want %v", f.seen, want)
+	if want := []string{"count", "deps", "insert", "processes", "truncate"}; !reflect.DeepEqual(f.requests(), want) {
+		t.Errorf("requests %v, want %v", f.requests(), want)
 	}
 }
 
@@ -189,8 +197,8 @@ func TestLoad_EveryAttemptFails_SaysTheTableMayBePartial(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "attempt 2/2") || !strings.Contains(err.Error(), "may now hold part of this load") {
 		t.Fatalf("got %v", err)
 	}
-	if want := []string{"count", "deps", "insert", "processes", "truncate", "insert"}; !reflect.DeepEqual(f.seen, want) {
-		t.Errorf("requests %v, want %v", f.seen, want)
+	if want := []string{"count", "deps", "insert", "processes", "truncate", "insert"}; !reflect.DeepEqual(f.requests(), want) {
+		t.Errorf("requests %v, want %v", f.requests(), want)
 	}
 }
 
@@ -259,8 +267,8 @@ func TestDetachViews_DetachesThenAttaches(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := []string{"views", "detach table `d1`.`mv_hourly`", "attach table `d1`.`mv_hourly`"}
-	if !reflect.DeepEqual(f.seen, want) {
-		t.Errorf("requests %v, want %v", f.seen, want)
+	if !reflect.DeepEqual(f.requests(), want) {
+		t.Errorf("requests %v, want %v", f.requests(), want)
 	}
 }
 
