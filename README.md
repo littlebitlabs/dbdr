@@ -100,6 +100,7 @@ need to touch them):
 |---|---|
 | `--http-port` | HTTP(S) port for ClickHouse's `--format=native` raw data streaming (default `8443` with TLS, `8123` with `--tls=disable`); unused for Postgres, which streams over the same connection as everything else |
 | `--add-drop-statement` | Precede each `CREATE` with `DROP ... IF EXISTS` (default `false` -- see below) |
+| `--schema-output` | With `--only=data` and `--format=native` or `portable`: also write the schema to this path in the same run. On Postgres both files then come from one snapshot -- see [One snapshot (Postgres)](#one-snapshot-postgres) |
 | `--include-table`, `--exclude-table` | Dump only, or leave out, the tables whose name matches a shell pattern; also on `restore` -- see [Choosing tables](#choosing-tables---include-table-and---exclude-table) |
 | `--strict-schema` | Postgres: fail, before writing anything, if the database has objects a schema dump leaves out (see [Known limitations](#known-limitations)); by default they are listed by name and the dump goes on |
 | `--password-file` | Read the password from this file; see **Password** above |
@@ -949,6 +950,50 @@ the tables collapse or expire rows. dbdr offers no flag for this: a time
 bound would need every table to have a column that orders its inserts,
 and ClickHouse has none of its own. After a dump taken during writes,
 compare counts on a quiet source and destination before relying on it.
+
+## One snapshot (Postgres)
+
+A Postgres dump reads everything from one moment. When dbdr starts on a
+database it opens a `REPEATABLE READ, READ ONLY` transaction and reads
+the catalog, every range of every table, and the sequence values inside
+it. Rows written while the dump runs are not in it, a large table read
+in many ranges neither misses nor repeats a row that moves between
+them, and tables agree with each other: every foreign key in the dump
+holds, because it held at that moment.
+
+Schema and data are separate files in the native and portable formats.
+Two runs of dbdr are two snapshots, so write both in one run:
+
+```sh
+dbdr -e=postgres -db=shop -un=dumper --only=data -fmt=native \
+  --schema-output=shop_schema.sql -o=shop.zip
+```
+
+`--schema-output` names the schema file the same run also writes (a
+`schema.sql` beside a native archive, a `.dbschema` beside a portable
+`.dbdata`; `_<database>` is inserted when several databases are dumped).
+The schema is written first and the data is read from the same
+snapshot.
+
+- **Sequences.** A sequence's value is not part of any snapshot;
+  Postgres hands it out outside transactions. dbdr reads it after the
+  snapshot is taken, so the restored sequence is at or above every value
+  its column holds in the dump, and may be above it by the numbers
+  handed out since.
+- **A lost connection ends the dump.** The snapshot lives in one
+  connection. If that connection is lost, or the transaction fails,
+  dbdr stops with an error and does not retry: a new connection could
+  only read another moment. (`--fetch-retries` therefore has little
+  left to do on Postgres.) Run the dump again.
+- **Cost on the server.** An open snapshot keeps vacuum from removing
+  rows deleted after it began, for as long as the dump runs. On a busy
+  database, dump a replica, or expect some bloat after a long dump. A
+  server-side `idle_in_transaction_session_timeout` shorter than the
+  time dbdr spends between two queries ends the dump.
+- **Several databases** are dumped one after another, each from its own
+  snapshot; Postgres has no snapshot across databases.
+- **ClickHouse** accepts `--schema-output` too, as a convenience. It has
+  no snapshots; see "A dump taken while the database is written to".
 
 ## Data dump semantics (Postgres)
 

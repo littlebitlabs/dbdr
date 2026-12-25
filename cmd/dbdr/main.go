@@ -110,6 +110,13 @@ func dumpNative(ctx context.Context, d dumper.Dumper, cfg *config.Config) error 
 			zipPath = perDatabasePath(base, dbName)
 		}
 
+		// The schema first: on Postgres it opens the snapshot the data
+		// is then read from, and it reads the sequence values, which
+		// must not be older than the rows.
+		if err := dumpSchemaBeside(ctx, d, cfg, dbName); err != nil {
+			return err
+		}
+
 		fmt.Fprintf(os.Stderr, "dumping database %q (native) -> %s...", dbName, zipPath)
 		dbStart := time.Now()
 
@@ -124,6 +131,53 @@ func dumpNative(ctx context.Context, d dumper.Dumper, cfg *config.Config) error 
 	}
 
 	fmt.Fprintf(os.Stderr, "done in %s (%d table(s) total)\n", time.Since(overallStart).Round(time.Millisecond), totalEntries)
+	return nil
+}
+
+// dumpSchemaBeside writes dbName's schema to --schema-output, if that
+// was given: the file a data-only run would otherwise need a second run
+// of dbdr for. For the native format it is a same-engine schema.sql, for
+// the portable format a .dbschema. cfg.Database is already dbName.
+func dumpSchemaBeside(ctx context.Context, d dumper.Dumper, cfg *config.Config, dbName string) error {
+	if cfg.SchemaOutput == "" {
+		return nil
+	}
+	path := cfg.SchemaOutput
+	if len(cfg.Databases) > 1 {
+		path = perDatabasePath(path, dbName)
+	}
+
+	schemaCfg := *cfg
+	schemaCfg.SchemaOnly, schemaCfg.DataOnly = true, false
+
+	wc, actualPath, err := openOutput(path, config.CompressionNone)
+	if err != nil {
+		return fmt.Errorf("create schema file for database %q: %w", dbName, err)
+	}
+	bw := bufio.NewWriter(wc)
+
+	fmt.Fprintf(os.Stderr, "dumping database %q (schema) -> %s...", dbName, actualPath)
+	start := time.Now()
+	var dumpErr error
+	if cfg.Format == config.FormatPortable {
+		dumpErr = d.DumpPortableSchema(ctx, bw, &schemaCfg)
+	} else {
+		schemaCfg.Format = config.FormatSQL
+		dumpErr = d.Dump(ctx, bw, &schemaCfg)
+	}
+	flushErr := bw.Flush()
+	closeErr := wc.Close()
+	discardOnFailure(actualPath, dumpErr, flushErr, closeErr)
+	switch {
+	case dumpErr != nil:
+		fmt.Fprintln(os.Stderr)
+		return fmt.Errorf("database %q: %w", dbName, dumpErr)
+	case flushErr != nil:
+		return fmt.Errorf("flush schema file for database %q: %w", dbName, flushErr)
+	case closeErr != nil:
+		return fmt.Errorf("finalize schema file for database %q: %w", dbName, closeErr)
+	}
+	fmt.Fprintf(os.Stderr, " done in %s\n", time.Since(start).Round(time.Millisecond))
 	return nil
 }
 
@@ -212,6 +266,10 @@ func dumpPortableData(ctx context.Context, d dumper.Dumper, cfg *config.Config) 
 		path := base
 		if len(cfg.Databases) > 1 {
 			path = perDatabasePath(base, dbName)
+		}
+
+		if err := dumpSchemaBeside(ctx, d, cfg, dbName); err != nil {
+			return err
 		}
 
 		fmt.Fprintf(os.Stderr, "dumping database %q (portable) -> %s...\n", dbName, path)

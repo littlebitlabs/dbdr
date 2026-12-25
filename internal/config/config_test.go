@@ -340,3 +340,42 @@ func TestParse_MaterializedViewDataIsDumpedByDefault(t *testing.T) {
 		t.Error("--rebuild-mv-data with --dump-mv-data must be refused")
 	}
 }
+
+// Issue #22: --schema-output names the schema file a data-only native or
+// portable run also writes.
+func TestParse_SchemaOutput(t *testing.T) {
+	t.Setenv(passwordEnvVar, "x")
+	for _, args := range [][]string{
+		{"-db=a", "-un=u", "--only=data", "-fmt=native", "--schema-output=s.sql"},
+		{"-db=a", "-un=u", "--only=data", "-fmt=portable", "--schema-output=s.dbschema"},
+	} {
+		cfg, err := Parse(args)
+		if err != nil || cfg.SchemaOutput == "" {
+			t.Errorf("%v: got %v, %v", args, cfg, err)
+		}
+	}
+	for _, args := range [][]string{
+		{"-db=a", "-un=u", "--schema-output=s.sql"},
+		{"-db=a", "-un=u", "--only=schema", "--schema-output=s.sql"},
+		{"-db=a", "-un=u", "--only=data", "--schema-output=s.sql"},
+		{"-db=a", "-un=u", "--only=schema", "-fmt=portable", "--schema-output=s.dbschema"},
+	} {
+		if _, err := Parse(args); err == nil || !strings.Contains(err.Error(), "--schema-output goes with") {
+			t.Errorf("%v: got %v, want a refusal", args, err)
+		}
+	}
+}
+
+func TestParse_TableFilter(t *testing.T) {
+	t.Setenv(passwordEnvVar, "x")
+	cfg, err := Parse([]string{"-db=a", "-un=u", "--include-table=orders", "--include-table=a*,b", "--exclude-table=scratch"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.Tables.Keep("a1") || cfg.Tables.Keep("scratch") || cfg.Tables.Keep("zzz") {
+		t.Error("the patterns of every --include-table and --exclude-table must apply")
+	}
+	if _, err := Parse([]string{"-db=a", "-un=u", "--include-table=[x"}); err == nil {
+		t.Error("a malformed pattern must be refused")
+	}
+}

@@ -50,6 +50,11 @@ type Dumper struct {
 
 	conns map[string]*pgx.Conn // database name -> live connection
 
+	// snapConn is the connection that holds the open snapshot of
+	// database snapDB, once a dump of it has begun (see snapshot).
+	snapConn *pgx.Conn
+	snapDB   string
+
 	// currentDatabase is which of conns Exec should route a statement to
 	// by default, set by CREATE DATABASE sniffing (see Exec) so schema.sql
 	// replay tracks database context the way a psql session's \c would,
@@ -103,6 +108,50 @@ func (d *Dumper) ensureDB(ctx context.Context, database string) (*pgx.Conn, erro
 	}
 
 	d.conns[database] = conn
+	return conn, nil
+}
+
+// snapshot returns the connection a dump of database reads through, with
+// a REPEATABLE READ, READ ONLY transaction open on it. Everything one
+// run of dbdr reads of that database -- the catalog, every range of every
+// table, the sequences -- then comes from one moment, however long the
+// run takes and whatever is written meanwhile (issue #22). A schema file
+// and a data file written by the same run (--schema-output) share it.
+//
+// The snapshot is the transaction, and the transaction is the
+// connection: if that connection is lost, or the transaction fails, what
+// has been written is of one moment and anything read afterwards would
+// be of another. That is an error, never a silent second snapshot.
+//
+// Sequence values are not transactional: they are read as they are when
+// the schema is written, which is after the snapshot was taken, so each
+// is at or above every value its column holds in the dump.
+//
+// Starting on another database ends the previous one's transaction, so
+// its snapshot does not hold back vacuum for the rest of the run.
+func (d *Dumper) snapshot(ctx context.Context, database string) (*pgx.Conn, error) {
+	if d.snapConn != nil && d.snapDB == database {
+		switch {
+		case d.snapConn.IsClosed():
+			return nil, fmt.Errorf("postgres: the connection that held the snapshot of database %q was lost. What was read before is of one moment and the rest would be of another; run the dump again", database)
+		case d.snapConn.PgConn().TxStatus() != 'T':
+			return nil, fmt.Errorf("postgres: the snapshot transaction of database %q has failed or ended; run the dump again", database)
+		}
+		return d.snapConn, nil
+	}
+	if d.snapConn != nil && !d.snapConn.IsClosed() {
+		_, _ = d.snapConn.Exec(ctx, "ROLLBACK")
+	}
+	d.snapConn, d.snapDB = nil, ""
+
+	conn, err := d.ensureDB(ctx, database)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := conn.Exec(ctx, "BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY"); err != nil {
+		return nil, fmt.Errorf("postgres: open a snapshot of database %q: %w", database, err)
+	}
+	d.snapConn, d.snapDB = conn, database
 	return conn, nil
 }
 
@@ -261,7 +310,7 @@ func (d *Dumper) Dump(ctx context.Context, w io.Writer, cfg *config.Config) erro
 }
 
 func (d *Dumper) dumpSchema(ctx context.Context, w io.Writer, cfg *config.Config) error {
-	conn, err := d.ensureDB(ctx, cfg.Database)
+	conn, err := d.snapshot(ctx, cfg.Database)
 	if err != nil {
 		return err
 	}

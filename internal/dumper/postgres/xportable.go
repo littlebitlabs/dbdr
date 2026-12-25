@@ -108,7 +108,7 @@ func toSchemaTables(tables []*entity) []schema.Table {
 
 // DumpPortableSchema writes cfg.Database's schema as engine-neutral JSON.
 func (d *Dumper) DumpPortableSchema(ctx context.Context, w io.Writer, cfg *config.Config) error {
-	conn, err := d.ensureDB(ctx, cfg.Database)
+	conn, err := d.snapshot(ctx, cfg.Database)
 	if err != nil {
 		return err
 	}
@@ -133,7 +133,7 @@ func (d *Dumper) DumpPortableSchema(ctx context.Context, w io.Writer, cfg *confi
 // query nor one huge file to move whole, and a transient failure only
 // costs that table's progress.
 func (d *Dumper) DumpPortableData(ctx context.Context, outputBase string, cfg *config.Config) (written []string, err error) {
-	conn, err := d.ensureDB(ctx, cfg.Database)
+	conn, err := d.snapshot(ctx, cfg.Database)
 	if err != nil {
 		return nil, err
 	}

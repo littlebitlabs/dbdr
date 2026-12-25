@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -188,5 +189,20 @@ func TestCopyFromQuery(t *testing.T) {
 	gen := []destColumn{{Name: "id"}, {Name: "total", Generated: true}, {Name: `we"ird`}}
 	if got, want := copyFromQuery(target, gen), `COPY "public"."t" ("id", "we""ird") FROM STDIN (FORMAT binary)`; got != want {
 		t.Errorf("got %q, want %q", got, want)
+	}
+}
+
+// Issue #22: a fetch that failed because the snapshot is gone is not
+// tried again, since a retry could only read another moment.
+func TestSpoolRange_SnapshotLostIsNotRetried(t *testing.T) {
+	spool := testSpool(t)
+	calls := 0
+	copyOut := func(_ context.Context, _ io.Writer, _ string) error {
+		calls++
+		return fmt.Errorf("%w: %w", errSnapshotLost, errors.New("conn closed"))
+	}
+	err := spoolRange(context.Background(), copyOut, spool, 5, "COPY", io.Discard, func(time.Duration) { t.Error("must not wait to retry") })
+	if err == nil || !errors.Is(err, errSnapshotLost) || calls != 1 {
+		t.Fatalf("got %v after %d call(s); want one call and the snapshot error", err, calls)
 	}
 }

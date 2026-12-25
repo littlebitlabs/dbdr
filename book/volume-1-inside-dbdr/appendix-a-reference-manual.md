@@ -66,6 +66,7 @@ Every output file is created with mode `0600`.
 | `--rebuild-mv-data` | | `false` | leave out the rows of materialized views and their target tables; the views rebuild them on restore (A.8) |
 | `--dump-mv-data` | | `true` | the default since v0.11, kept for older scripts; `=false` means `--rebuild-mv-data` |
 | `--add-drop-statement` | | `false` | put `DROP ... IF EXISTS` before each `CREATE` |
+| `--schema-output` | | | with `--only=data` and `-fmt=native` or `portable`: also write the schema to this path in the same run; on Postgres both come from one snapshot |
 | `--include-table` | | | keep only the tables whose name matches this shell pattern; repeatable or comma-separated; a pattern that matches nothing is an error; also on `restore` |
 | `--exclude-table` | | | leave out the tables whose name matches; what is left out is listed; also on `restore` |
 | `--strict-schema` | | `false` | Postgres: fail, before writing anything, if the database has objects a schema dump leaves out |

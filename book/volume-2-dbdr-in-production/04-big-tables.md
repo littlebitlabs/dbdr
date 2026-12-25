@@ -77,8 +77,15 @@ lightweight delete, a TTL, a merge in a `ReplacingMergeTree` or
 rollup is read at a different moment from its source table, so the two
 can disagree in the dump when they agreed in the database.
 
-For an exact copy, stop the writes for the length of the dump, or dump
-a replica that has stopped fetching; stop merges and TTL as well if
+Postgres is different. dbdr reads a Postgres database inside one
+`REPEATABLE READ` transaction, so a dump is of one moment whatever is
+written meanwhile, provided schema and data come from one run: give the
+data run `--schema-output=<file>` and it writes the schema from the same
+snapshot. A lost connection ends such a dump, since the snapshot dies
+with it.
+
+For an exact copy of a ClickHouse database, stop the writes for the
+length of the dump, or dump a replica that has stopped fetching; stop merges and TTL as well if
 tables collapse or expire rows. There is no flag that does this for
 you. The README's "A dump taken while the database is written to" has
 the statements.

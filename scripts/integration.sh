@@ -29,6 +29,7 @@
 #        pg-left-out                                   (issue #39)
 #        ch-writes-during-dump                         (issue #25)
 #        table-filter                                  (issue #27)
+#        pg-snapshot                                   (issue #22)
 #        pg-vector   (needs pgvector in the Postgres image; issue #32)
 #
 # Environment overrides:
@@ -66,14 +67,14 @@ CASES=()
 for arg in "$@"; do
   case "$arg" in
     --keep) KEEP=1 ;;
-    -h|--help) sed -n '2,45p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,46p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) CASES+=("$arg") ;;
   esac
 done
 ALL_CASES=(ch-sql ch-native ch-portable-ch ch-portable-pg pg-native pg-portable-pg pg-portable-ch
   ch-native-memory ch-native-failed-read ch-null-key pg-null-key ch-native-faults
   ch-mv-history ch-restore-beside pg-restore-beside pg-partitions
-  pg-generated pg-fk-cycle pg-password-file pg-left-out ch-writes-during-dump table-filter pg-vector)
+  pg-generated pg-fk-cycle pg-password-file pg-left-out ch-writes-during-dump table-filter pg-snapshot pg-vector)
 [ ${#CASES[@]} -eq 0 ] && CASES=("${ALL_CASES[@]}")
 for c in "${CASES[@]}"; do
   [[ " ${ALL_CASES[*]} " == *" $c "* ]] || { echo "unknown case: $c" >&2; exit 2; }
@@ -1088,6 +1089,82 @@ SQL
   restore_ch_dst -s="$WORK/pf.dbschema" -d="$WORK/pf.dbdata" --exclude-table=scratch
   expect_eq "table-filter (portable to clickhouse, scratch left out on restore)" "3000 1" \
     "$(ch_q dbdr-it-ch-dst "SELECT (SELECT count() FROM it_filter.orders), (SELECT count() FROM system.tables WHERE database = 'it_filter')" | tr '\t' ' ')"
+}
+
+# Issue #22: a Postgres dump reads the schema, every table and the
+# sequence values from one snapshot, while the database is written to.
+# The writer adds, in one transaction each, a parent row, a child row
+# that refers to it, and a row to a second pair of tables that must stay
+# equal; it also moves rows of a chunked table from one end of its key
+# to the other, which a dump without a snapshot would miss or repeat.
+case_pg-snapshot() {
+  pg_fresh it_snap
+  pg_load dbdr-it-pg-src it_snap <<'SQL'
+CREATE TABLE parent (id serial PRIMARY KEY, v int NOT NULL);
+CREATE TABLE child (id int GENERATED ALWAYS AS IDENTITY PRIMARY KEY, parent_id int NOT NULL REFERENCES parent(id));
+CREATE TABLE ledger_a (n int PRIMARY KEY);
+CREATE TABLE ledger_b (n int PRIMARY KEY);
+CREATE TABLE moving (k int PRIMARY KEY, tag int NOT NULL);
+INSERT INTO parent (v) SELECT g FROM generate_series(1, 20000) g;
+INSERT INTO child (parent_id) SELECT g FROM generate_series(1, 20000) g;
+INSERT INTO ledger_a SELECT g FROM generate_series(1, 20000) g;
+INSERT INTO ledger_b SELECT g FROM generate_series(1, 20000) g;
+INSERT INTO moving SELECT g, g FROM generate_series(1, 200000) g;
+ANALYZE;
+SQL
+  : > "$WORK/snap.run"
+  (
+    i=0
+    while [ -e "$WORK/snap.run" ]; do
+      i=$((i + 1))
+      pg_q dbdr-it-pg-src it_snap "BEGIN;
+        WITH p AS (INSERT INTO parent (v) VALUES (0) RETURNING id) INSERT INTO child (parent_id) SELECT id FROM p;
+        INSERT INTO ledger_b VALUES ($((20000 + i)));
+        INSERT INTO ledger_a VALUES ($((20000 + i)));
+        UPDATE moving SET k = k + 1000000 WHERE k BETWEEN $((i * 50 - 49)) AND $((i * 50));
+        COMMIT;" >/dev/null || exit 1
+    done
+  ) &
+  local writer=$!
+  sleep 1
+  dbdr_pg_src -db=it_snap --only=data -fmt=native --fetch-batch-size=10000 \
+    --schema-output="$WORK/snap.sql" -o="$WORK/snap.zip"
+  rm -f "$WORK/snap.run"
+  wait "$writer" || { echo "FAIL pg-snapshot: the background writer failed" >&2; return 1; }
+  local after; after="$(pg_q dbdr-it-pg-src it_snap "SELECT count(*) FROM ledger_a")"
+
+  # The foreign key is in place while the data loads: a child whose
+  # parent is not in the dump would stop the restore here.
+  restore_pg_dst -s="$WORK/snap.sql" -d="$WORK/snap.zip"
+  local got; got="$(pg_q dbdr-it-pg-dst it_snap "SELECT
+      (SELECT count(*) FROM ledger_a) = (SELECT count(*) FROM ledger_b)
+      AND NOT EXISTS (SELECT 1 FROM ledger_a a FULL JOIN ledger_b b USING (n) WHERE a.n IS NULL OR b.n IS NULL),
+      (SELECT count(*) FROM parent) = (SELECT count(*) FROM child),
+      (SELECT count(*) || ' ' || count(DISTINCT tag) FROM moving),
+      (SELECT last_value >= (SELECT max(id) FROM parent) FROM parent_id_seq),
+      (SELECT last_value >= (SELECT max(id) FROM child) FROM pg_sequences WHERE sequencename = 'child_id_seq'),
+      (SELECT count(*) FROM ledger_a) < $after" | tr '|' ' ')"
+  expect_eq "pg-snapshot (pairs equal; parents = children; every moving row once; sequences not behind; taken before the writes ended)" \
+    "t t 200000 200000 t t t" "$got"
+  echo "ok   pg-snapshot (one moment across tables, ranges and sequences, with writes running; $after ledger rows at the end)"
+  # A row inserted after the restore does not collide with a restored id.
+  pg_q dbdr-it-pg-dst it_snap "INSERT INTO parent (v) VALUES (1); INSERT INTO child (parent_id) VALUES (1)" >/dev/null
+  echo "ok   pg-snapshot (new rows after the restore get fresh ids)"
+
+  # The portable pair, also from one run.
+  : > "$WORK/snap.run"
+  ( i=500000; while [ -e "$WORK/snap.run" ]; do i=$((i + 1)); pg_q dbdr-it-pg-src it_snap "BEGIN; INSERT INTO ledger_b VALUES ($i); INSERT INTO ledger_a VALUES ($i); COMMIT;" >/dev/null || exit 1; done ) &
+  writer=$!
+  sleep 1
+  dbdr_pg_src -db=it_snap --only=data -fmt=portable --fetch-batch-size=10000 \
+    --schema-output="$WORK/snap.dbschema" -o="$WORK/snap.dbdata" 2>/dev/null
+  rm -f "$WORK/snap.run"
+  wait "$writer" || { echo "FAIL pg-snapshot: the background writer failed" >&2; return 1; }
+  pg_q dbdr-it-pg-dst postgres "DROP DATABASE it_snap WITH (FORCE)" >/dev/null
+  restore_pg_dst -s="$WORK/snap.dbschema" -d="$WORK/snap.dbdata"
+  expect_eq "pg-snapshot (portable: pairs equal)" "t" \
+    "$(pg_q dbdr-it-pg-dst it_snap "SELECT (SELECT count(*) FROM ledger_a) = (SELECT count(*) FROM ledger_b) AND (SELECT count(*) FROM parent) = (SELECT count(*) FROM child)")"
+  echo "ok   pg-snapshot (portable schema and data from one run)"
 }
 
 # Issue #32: a pgvector column, with an index on it. dbdr does not dump

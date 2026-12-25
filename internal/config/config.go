@@ -90,6 +90,10 @@ type Config struct {
 	// holds, or a restore loads. nil keeps every table.
 	Tables *tablefilter.Filter
 
+	// SchemaOutput is --schema-output: with --only=data in the native or
+	// portable format, the path the same run also writes the schema to.
+	SchemaOutput string
+
 	// StrictSchema is --strict-schema: a schema dump fails, before it
 	// writes anything, if the source has objects it would leave out.
 	StrictSchema   bool
@@ -168,6 +172,9 @@ func Parse(args []string) (*Config, error) {
 	passwordFile := RegisterPasswordFileFlag(fs)
 
 	tableFilter := RegisterTableFilterFlags(fs)
+
+	var schemaOutput string
+	fs.StringVar(&schemaOutput, "schema-output", "", "With --only=data and --format=native or portable: also write the schema to this path in the same run (schema.sql for native, .dbschema for portable). On Postgres both files then come from one snapshot")
 
 	var strictSchema bool
 	fs.BoolVar(&strictSchema, "strict-schema", false, "Postgres: fail, before writing anything, if the database has objects a schema dump leaves out (extensions, functions, triggers, types, policies, grants, owners, ...); by default they are listed and the dump goes on")
@@ -282,6 +289,7 @@ func Parse(args []string) (*Config, error) {
 	cfg.DumpMVData = dumpMVData && !rebuildMVData
 	cfg.AddDropStatement = addDropStatement
 	cfg.StrictSchema = strictSchema
+	cfg.SchemaOutput = schemaOutput
 	if cfg.Tables, err = tableFilter(); err != nil {
 		return nil, err
 	}
@@ -332,6 +340,9 @@ func (c *Config) applyDefaultsAndValidate() error {
 		return fmt.Errorf("--format=native doesn't support --compress=gzip (its output is always one .zip archive holding every table; use --compress=zip to compress the entries inside it, or none to store them uncompressed)")
 	}
 
+	if c.SchemaOutput != "" && (!c.DataOnly || c.Format == FormatSQL) {
+		return fmt.Errorf("--schema-output goes with --only=data and --format=native or --format=portable (it names the schema file the same run also writes); a plain --format=sql dump already holds both")
+	}
 	if c.Format == FormatPortable && !c.SchemaOnly && !c.DataOnly {
 		return fmt.Errorf("--format=portable requires --only=schema or --only=data (schema and data are separate files in this format, same as --format=native)")
 	}
@@ -495,6 +506,10 @@ Advanced (long form only -- these have sensible defaults, most runs never
 need to touch them):
   --add-drop-statement     Precede each CREATE with DROP ... IF EXISTS (default false:
                            CREATE fails loudly on a conflict instead of silently replacing it)
+  --schema-output          With --only=data and --format=native or portable: also write
+                           the schema to this path in the same run (a schema.sql for
+                           native, a .dbschema for portable). On Postgres the two files
+                           then come from one snapshot of the database
   --include-table          Dump only the tables (and views) whose name matches this
                            shell pattern; repeatable, or comma-separated. On Postgres
                            a pattern is matched against "schema.table" and "table".

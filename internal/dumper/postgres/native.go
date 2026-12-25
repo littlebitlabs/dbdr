@@ -74,7 +74,7 @@ var pgCopyTrailer = []byte{0xff, 0xff}
 // entity.hasData) since COPY is rejected against them -- Finalize
 // repopulates them after restore instead.
 func (d *Dumper) DumpNative(ctx context.Context, zipPath string, cfg *config.Config) (written []string, err error) {
-	conn, err := d.ensureDB(ctx, cfg.Database)
+	conn, err := d.snapshot(ctx, cfg.Database)
 	if err != nil {
 		return nil, err
 	}
@@ -408,6 +408,9 @@ func copyFromQuery(target string, cols []destColumn) string {
 	return fmt.Sprintf("COPY %s (%s) FROM STDIN (FORMAT binary)", target, strings.Join(names, ", "))
 }
 
+// errSnapshotLost marks a failed fetch that must not be tried again.
+var errSnapshotLost = errors.New("the snapshot this dump reads from is gone, so the fetch is not retried (a retry would read another moment); run the dump again")
+
 // copyOuter runs a COPY ... TO STDOUT and writes its output to w. It is
 // what fetchRangeNative needs from a connection, so tests can supply one.
 type copyOuter func(ctx context.Context, w io.Writer, copyQuery string) error
@@ -426,6 +429,13 @@ func fetchRangeNative(ctx context.Context, conn *pgx.Conn, spool *compress.Spool
 
 	copyOut := func(ctx context.Context, w io.Writer, q string) error {
 		_, err := conn.PgConn().CopyTo(ctx, w, q)
+		// The dump reads from one snapshot, which is a transaction on
+		// this connection (see Dumper.snapshot). Once the connection is
+		// gone or the transaction has failed there is nothing to retry
+		// on: a new connection would read another moment.
+		if err != nil && (conn.IsClosed() || conn.PgConn().TxStatus() == 'E') {
+			return fmt.Errorf("%w: %w", errSnapshotLost, err)
+		}
 		return err
 	}
 	return spoolRange(ctx, copyOut, spool, cfg.FetchRetries, copyQuery, dst, time.Sleep)
@@ -460,6 +470,10 @@ func spoolRange(ctx context.Context, copyOut copyOuter, spool *compress.Spool, r
 			return spool.Reset()
 		}
 		lastErr = err
+		if errors.Is(err, errSnapshotLost) {
+			_ = spool.Reset()
+			return fmt.Errorf("fetch range: %w", err)
+		}
 		if attempt == maxAttempts {
 			_ = spool.Reset()
 			return fmt.Errorf("fetch range (attempt %d/%d): %w", attempt, maxAttempts, err)
