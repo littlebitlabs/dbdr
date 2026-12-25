@@ -20,6 +20,7 @@ import (
 
 	"github.com/littlebitlabs/dbdr/internal/compress"
 	"github.com/littlebitlabs/dbdr/internal/config"
+	"github.com/littlebitlabs/dbdr/internal/formatver"
 )
 
 // maxNativeRanges bounds how many chunks a single table is split into,
@@ -84,6 +85,11 @@ func (d *Dumper) DumpNative(ctx context.Context, zipPath string, cfg *config.Con
 	}()
 
 	zw := zip.NewWriter(f)
+	// The archive's format version travels as the zip comment, which a
+	// dbdr from before versioning ignores (issue #33).
+	if err := zw.SetComment(formatver.NativeComment()); err != nil {
+		return nil, err
+	}
 
 	method := zip.Store
 	if cfg.Compression == config.CompressionZip {

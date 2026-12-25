@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"runtime"
 	"strings"
 
 	"golang.org/x/term"
@@ -16,11 +17,22 @@ import (
 const passwordEnvVar = "DBDR_PASSWORD"
 
 // ResolvePassword resolves the connection password without a --password
-// flag: the DBDR_PASSWORD environment variable, then an interactive
-// prompt with echo disabled (if stdin is a terminal), then a single line
-// read from stdin (if piped, e.g. `echo "$SECRET" | dbdr ...`) -- in
-// that order. There is no way to pass the password as a plain argument.
-func ResolvePassword() (string, error) {
+// flag: the file named by --password-file if one was given, else the
+// DBDR_PASSWORD environment variable, then an interactive prompt with
+// echo disabled (if stdin is a terminal), then a single line read from
+// stdin (if piped, e.g. `echo "$SECRET" | dbdr ...`) -- in that order.
+// There is no way to pass the password as a plain argument.
+//
+// --password-file together with DBDR_PASSWORD is refused: two sources
+// that may disagree are a mistake to report, not to settle silently.
+func ResolvePassword(passwordFile string) (string, error) {
+	if passwordFile != "" {
+		if os.Getenv(passwordEnvVar) != "" {
+			return "", fmt.Errorf("--password-file and %s are both set; use one", passwordEnvVar)
+		}
+		return readPasswordFile(passwordFile)
+	}
+
 	if pw := os.Getenv(passwordEnvVar); pw != "" {
 		return pw, nil
 	}
@@ -40,4 +52,44 @@ func ResolvePassword() (string, error) {
 		return "", fmt.Errorf("read password from stdin: %w", err)
 	}
 	return strings.TrimRight(line, "\r\n"), nil
+}
+
+// RegisterPasswordFileFlag adds --password-file to fs and returns a
+// pointer to its value, for the three commands that connect.
+func RegisterPasswordFileFlag(fs interface {
+	StringVar(p *string, name, value, usage string)
+}) *string {
+	var path string
+	fs.StringVar(&path, "password-file", "", "Read the password from this file (one line; the trailing newline is removed). The file must not be readable by group or others. Cannot be combined with DBDR_PASSWORD")
+	return &path
+}
+
+// readPasswordFile reads the password from path: the file's content
+// without its trailing newline. A file that group or others can read is
+// refused, not warned about: a secret other accounts can read is no
+// longer one. (Windows has no such permission bits, so the check is not
+// made there.)
+func readPasswordFile(path string) (string, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return "", fmt.Errorf("--password-file: %w", err)
+	}
+	if !info.Mode().IsRegular() {
+		return "", fmt.Errorf("--password-file: %s is not a regular file", path)
+	}
+	if runtime.GOOS != "windows" && info.Mode().Perm()&0o077 != 0 {
+		return "", fmt.Errorf("--password-file: %s is readable by group or others (mode %04o); make it private, e.g. chmod 600", path, info.Mode().Perm())
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return "", fmt.Errorf("--password-file: %w", err)
+	}
+	pw := strings.TrimRight(string(data), "\r\n")
+	if pw == "" {
+		return "", fmt.Errorf("--password-file: %s is empty", path)
+	}
+	if strings.ContainsAny(pw, "\r\n") {
+		return "", fmt.Errorf("--password-file: %s holds more than one line", path)
+	}
+	return pw, nil
 }

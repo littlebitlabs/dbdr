@@ -18,6 +18,7 @@ import (
 
 	"github.com/littlebitlabs/dbdr/internal/compress"
 	"github.com/littlebitlabs/dbdr/internal/config"
+	"github.com/littlebitlabs/dbdr/internal/formatver"
 	"github.com/littlebitlabs/dbdr/internal/portable"
 	"github.com/littlebitlabs/dbdr/internal/schema"
 )
@@ -111,7 +112,8 @@ func (d *Dumper) DumpPortableSchema(ctx context.Context, w io.Writer, cfg *confi
 		return err
 	}
 
-	db := schema.Database{Name: cfg.Database, Tables: toSchemaTables(tables)}
+	db := schema.Database{FormatVersion: formatver.Current, DbdrVersion: formatver.Writer,
+		Name: cfg.Database, Tables: toSchemaTables(tables)}
 	enc := json.NewEncoder(w)
 	enc.SetIndent("", "  ")
 	return enc.Encode(db)

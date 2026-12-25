@@ -49,7 +49,8 @@ after it.
 | Views | yes | yes | n/a | **left out** |
 | Materialized views | yes | `WITH NO DATA`, refreshed after load | n/a | **left out** |
 | A materialized view's target table | schema and rows (rows rebuilt by trigger with `--rebuild-mv-data`) | n/a | rows (left out with `--rebuild-mv-data`) | schema and rows |
-| Sequences and their values | n/a | yes, with `setval` | n/a | **left out** |
+| Sequences and their values | n/a | yes, with `setval` (column-owned ones; standalone sequences are **left out**) | n/a | **left out** |
+| Postgres extensions, functions, triggers, enum/domain/range/composite types, row-level policies, foreign tables, grants, owners | n/a | **left out**; the dump lists the ones the source has, by name, on the terminal and in the file's header, and `--strict-schema` fails instead | n/a | **left out** |
 | Constraints and indexes | as declared | as declared | n/a | sort key only, as a plain index |
 | Column defaults | as declared | as declared | n/a | only `now()`, `true`, `false`, `0`, `1`; the rest are dropped with a warning |
 | Column comments | as declared | not written | n/a | yes |
@@ -82,7 +83,15 @@ dbdr -db=shop -un=dumper --split-insert-size=10000 --compress=gzip -o=shop.sql
 Always pass `--split-insert-size`. Without it every row is its own
 `INSERT`, and on ClickHouse each `INSERT` becomes a separate part on
 disk. In Volume I's test, single-row statements replayed more than a
-thousand times slower than batches of 10,000.
+thousand times slower than batches of 10,000. A dump that writes
+100,000 rows or more of one table as single-row statements prints a
+warning that names the table.
+
+SQL is for small dumps and for dumps you will edit by hand. As a rule of
+thumb, stay under about a million rows in a database; above that, use
+native or portable. `dbdr restore` does not load SQL data at all: its
+`--data` takes a native `.zip` or a portable `.dbdata`, and a SQL data
+dump is replayed with `clickhouse client`.
 
 **A move between engines.** Use portable, in two files:
 

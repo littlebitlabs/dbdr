@@ -2,9 +2,11 @@ package portable
 
 import (
 	"bytes"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/littlebitlabs/dbdr/internal/formatver"
 	"github.com/littlebitlabs/dbdr/internal/schema"
 )
 
@@ -110,5 +112,68 @@ func TestRoundTrip(t *testing.T) {
 	_, _, ok, err = r.NextTable()
 	if err != nil || ok {
 		t.Fatalf("expected end of stream, got ok=%v err=%v", ok, err)
+	}
+}
+
+// Issue #33: a .dbdata stream says which format version it is.
+func TestHeader_WrittenAndRead(t *testing.T) {
+	var buf bytes.Buffer
+	w := NewWriter(&buf)
+	cols := []schema.Column{{Name: "id", Type: schema.Type{Kind: schema.KindInt}}}
+	if err := w.WriteTable("t", cols); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.WriteRow(cols, []any{int64(7)}); err != nil {
+		t.Fatal(err)
+	}
+	_ = w.EndTable()
+	_ = w.Close()
+	if !bytes.HasPrefix(buf.Bytes(), []byte("DBDR")) {
+		t.Fatalf("stream does not start with the magic: % x", buf.Bytes()[:8])
+	}
+
+	r := NewReader(bytes.NewReader(buf.Bytes()))
+	v, writer, err := r.Header()
+	if err != nil || v != formatver.Current || writer != formatver.Writer {
+		t.Fatalf("Header() = %d, %q, %v", v, writer, err)
+	}
+	name, _, ok, err := r.NextTable()
+	if err != nil || !ok || name != "t" {
+		t.Fatalf("NextTable() = %q, %v, %v", name, ok, err)
+	}
+}
+
+// A stream from before versioning has no header and must still be read.
+func TestHeader_UnversionedStreamStillReads(t *testing.T) {
+	var buf bytes.Buffer
+	w := NewWriter(&buf)
+	w.headerDone = true // write the stream the way dbdr did before versioning
+	cols := []schema.Column{{Name: "id", Type: schema.Type{Kind: schema.KindInt}}}
+	_ = w.WriteTable("old", cols)
+	_ = w.WriteRow(cols, []any{int64(1)})
+	_ = w.EndTable()
+	_ = w.Close()
+
+	r := NewReader(bytes.NewReader(buf.Bytes()))
+	if v, _, err := r.Header(); err != nil || v != 0 {
+		t.Fatalf("Header() = %d, %v; want version 0", v, err)
+	}
+	name, _, ok, err := r.NextTable()
+	if err != nil || !ok || name != "old" {
+		t.Fatalf("NextTable() = %q, %v, %v", name, ok, err)
+	}
+	// An empty unversioned stream is just the end marker.
+	r = NewReader(bytes.NewReader([]byte{0}))
+	if _, _, ok, err := r.NextTable(); ok || err != nil {
+		t.Fatalf("empty stream: ok=%v err=%v", ok, err)
+	}
+}
+
+func TestHeader_NewerVersionIsRefused(t *testing.T) {
+	stream := append([]byte("DBDR"), 99, 2, 'v', '9', 0)
+	r := NewReader(bytes.NewReader(stream))
+	_, _, _, err := r.NextTable()
+	if err == nil || !strings.Contains(err.Error(), "format version 99") {
+		t.Fatalf("got %v, want a refusal naming version 99", err)
 	}
 }

@@ -19,6 +19,9 @@ type listDatabasesArgs struct {
 	Username     string
 	DatabaseType config.DatabaseType
 	TLS          config.TLS
+
+	// PasswordFile is --password-file: where to read the password from.
+	PasswordFile string
 }
 
 func runListDatabases(args []string) error {
@@ -32,7 +35,7 @@ func runListDatabases(args []string) error {
 		return err
 	}
 
-	password, err := config.ResolvePassword()
+	password, err := config.ResolvePassword(la.PasswordFile)
 	if err != nil {
 		return err
 	}
@@ -79,6 +82,7 @@ func parseListDatabasesArgs(args []string) (*listDatabasesArgs, error) {
 	fs.StringVar(&engine2, "e", "", "Alias for --engine")
 
 	resolveTLS := config.RegisterTLSFlags(fs)
+	passwordFile := config.RegisterPasswordFileFlag(fs)
 
 	if len(args) == 0 {
 		fs.Usage()
@@ -101,6 +105,8 @@ func parseListDatabasesArgs(args []string) (*listDatabasesArgs, error) {
 	if la.TLS, err = resolveTLS(); err != nil {
 		return nil, err
 	}
+
+	la.PasswordFile = *passwordFile
 
 	la.Port = port
 	if port2 != 0 {
@@ -130,10 +136,13 @@ Flags:
                            text: the password and all data are readable on the network)
   --tls-ca                 PEM file of CAs to trust (default: the system trust store)
   --tls-server-name        Name to verify the certificate against, if not --hostname
+  --password-file          Read the password from this file (private to its owner)
 
-Password: never a flag. Checked in order -- the DBDR_PASSWORD environment
-variable, an interactive prompt (if stdin is a terminal), or a line read
-from stdin (if piped), so it's never visible in `+"`ps`"+` or shell history.
+Password: never a flag. Checked in order -- the file named by
+--password-file, the DBDR_PASSWORD environment variable, an interactive
+prompt (if stdin is a terminal), or a line read from stdin (if piped), so
+it's never visible in `+"`ps`"+` or shell history. --password-file and
+DBDR_PASSWORD together are refused.
 
 Prints one database name per line to stdout. ClickHouse-managed databases
 that are never a meaningful dump target are omitted ("system",

@@ -14,8 +14,9 @@
 #     Kubernetes CronJob) can alert on it.
 #
 # The password is never on the command line: it is read from the file
-# named by DBDR_PASSWORD_FILE (for example, a mounted secret) and handed
-# to dbdr through DBDR_PASSWORD.
+# named by DBDR_PASSWORD_FILE (for example, a mounted secret) by dbdr
+# itself (--password-file), so it is not in this script's environment
+# either. The file must be readable by its owner only.
 
 set -euo pipefail
 umask 077                         # dumps contain real data: owner-only files
@@ -45,15 +46,12 @@ if ! mkdir "$lock" 2>/dev/null; then
 fi
 trap 'rmdir "$lock"' EXIT
 
-DBDR_PASSWORD="$(cat "$DBDR_PASSWORD_FILE")"
-export DBDR_PASSWORD
-
 stamp="$(date -u +%Y%m%dT%H%M%SZ)"
 out="$BACKUP_ROOT/$DB_NAME-$stamp"
 work="$out.partial"
 mkdir "$work"
 
-conn=(-e="$ENGINE" -hn="$DB_HOST" -un="$DB_USER" -db="$DB_NAME" --tls="$TLS_MODE")
+conn=(-e="$ENGINE" -hn="$DB_HOST" -un="$DB_USER" -db="$DB_NAME" --tls="$TLS_MODE" --password-file="$DBDR_PASSWORD_FILE")
 [[ -n "$DB_PORT" ]] && conn+=(-pn="$DB_PORT")
 [[ -n "$TLS_CA" ]] && conn+=(--tls-ca="$TLS_CA")
 native=(--only=data -fmt=native --compress=zip)

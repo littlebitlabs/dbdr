@@ -86,7 +86,12 @@ Eleven more cases cover one fixed bug each, with their own small
 databases: `ch-null-key`, `pg-null-key`, `ch-native-memory`,
 `ch-native-failed-read`, `ch-native-faults`, `ch-mv-history`,
 `ch-restore-beside`, `pg-restore-beside`, `pg-partitions`,
-`pg-generated` and `pg-fk-cycle`.
+`pg-generated` and `pg-fk-cycle`. Four cover a feature each:
+`pg-password-file`, `pg-left-out`, `ch-writes-during-dump` and
+`pg-vector`. The last needs pgvector in the Postgres image and is
+skipped without it; CI runs the whole harness a second time on
+`pgvector/pgvector:0.8.1-pg18` with `IT_REQUIRE_VECTOR=1`, which turns
+the skip into a failure.
 Moving the harness into Go tests behind a build tag is still open.
 
 ## Testing the retry path

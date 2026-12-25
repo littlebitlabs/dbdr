@@ -248,15 +248,18 @@ the portable format is nearly as fast as the native one.
    backend's `xportable_test.go`.
 
 Never change an existing kind's payload. Every `.dbdata` file already
-written depends on it. The stream has no version number yet, which is
-the first exercise.
+written depends on it. If you must, raise `formatver.Current`: the
+stream's header carries that number, and a `dbdr` that knows only the
+old one refuses the file before it changes anything (Appendix A.10).
 
 ## Exercises
 
-**Exercise 6-1.** Add a format version byte to the start of `.dbdata`
-streams, and a `"Version"` field to `.dbschema`. Readers should give a
-clear error for a version they don't know. How will a new reader deal
-with files written before the version existed?
+**Exercise 6-1.** `.dbdata` streams start with a header that holds a
+format version, and `.dbschema` has a `format_version` field
+(`internal/formatver`). Read `Reader.Header` in `portable.go`: how does
+it tell a stream written before the header existed from one that has
+it? Why is the native archive's version in the zip comment and not in
+an entry of its own?
 
 **Exercise 6-2.** `OrderKey` follows the key's own order,
 `product_id, order_date, id`, and not the table's column order. Read

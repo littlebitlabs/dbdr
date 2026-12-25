@@ -26,11 +26,15 @@ call it `dbdr` and assume it is on your `PATH`. Check that it runs:
 
 ```
 $ dbdr --version
-dbdr dev (commit none, built unknown)
+dbdr v0.12.1 (commit f88e304, built 2026-12-25T14:38:10Z, go1.27.5)
 ```
 
-A plain `go build` prints exactly that. A binary built by
-`scripts/build.sh` stamps in the tag, commit and build time instead.
+A binary built by `scripts/build.sh` stamps in the tag, commit and
+build time. A plain `go build` in a checkout, or `go install
+...@v0.12.1`, has no such stamp and reports what the Go toolchain
+recorded instead: the module version, and in a checkout the commit, its
+time and `-dirty` if the tree had uncommitted changes. The last field is
+the Go release the binary was built with.
 
 Now load the example database. `shop-database.sql`, next to this
 chapter, holds the same small bakery twice: once for ClickHouse and

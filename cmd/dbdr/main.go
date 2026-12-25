@@ -14,6 +14,7 @@ import (
 
 	"github.com/littlebitlabs/dbdr/internal/config"
 	"github.com/littlebitlabs/dbdr/internal/dumper"
+	"github.com/littlebitlabs/dbdr/internal/formatver"
 
 	_ "github.com/littlebitlabs/dbdr/internal/dumper/clickhouse"
 	_ "github.com/littlebitlabs/dbdr/internal/dumper/mysql"
@@ -21,6 +22,7 @@ import (
 )
 
 func main() {
+	formatver.Writer = buildVersion()
 	if err := run(os.Args[1:]); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			os.Exit(0)

@@ -21,9 +21,14 @@ arguments prints that command's full help.
 
 There is no password flag. In order, `dbdr` uses:
 
-1. the `DBDR_PASSWORD` environment variable, if it is set and not empty;
-2. a prompt with echo turned off, if standard input is a terminal;
-3. one line read from standard input, without its trailing newline.
+1. the file named by `--password-file`, if the flag is given: its one
+   line, without the trailing newline. The file must be readable by its
+   owner only; a file that group or others can read, a missing or empty
+   file, and a file with more than one line are refused. Giving the flag
+   while `DBDR_PASSWORD` is set is refused too;
+2. the `DBDR_PASSWORD` environment variable, if it is set and not empty;
+3. a prompt with echo turned off, if standard input is a terminal;
+4. one line read from standard input, without its trailing newline.
 
 ## A.2a Encryption
 
@@ -61,6 +66,8 @@ Every output file is created with mode `0600`.
 | `--rebuild-mv-data` | | `false` | leave out the rows of materialized views and their target tables; the views rebuild them on restore (A.8) |
 | `--dump-mv-data` | | `true` | the default since v0.11, kept for older scripts; `=false` means `--rebuild-mv-data` |
 | `--add-drop-statement` | | `false` | put `DROP ... IF EXISTS` before each `CREATE` |
+| `--strict-schema` | | `false` | Postgres: fail, before writing anything, if the database has objects a schema dump leaves out |
+| `--password-file` | | | read the password from this file (A.2); also on `restore` and `list-databases` |
 | `--fetch-batch-size` | | `100000` | rows per piece or range for large tables |
 | `--fetch-retries` | | `5` | retries per piece on a network error; `0` means none |
 
@@ -126,6 +133,7 @@ file.
 | Sequences | n/a | `CREATE` + `setval` | n/a | omitted |
 | Constraints, indexes | in DDL | yes | n/a | `OrderKey` only, as a plain index |
 | Column comments | in DDL | not written | n/a | yes, plus origin marker |
+| Extensions, functions, triggers, standalone sequences, enum/domain/range/composite types, row-level policies, foreign tables, grants, owners (PG) | n/a | **not written**; listed by name at dump time and in the file's header; `--strict-schema` fails instead | n/a | **omitted** |
 | Restorable into | same engine | same engine | same engine | any engine |
 
 ## A.8 SQL dump layout (ClickHouse)
@@ -146,6 +154,8 @@ JSON for `schema.Database`:
 
 ```json
 {
+  "format_version": 1,
+  "dbdr_version": "v0.13.1",
   "Name": "shop",
   "Tables": [
     {
@@ -165,12 +175,15 @@ JSON for `schema.Database`:
 ```
 
 `Schema`, `Width`, `Precision`, `Scale`, `Elem`, `Default`, `Comment`
-and `OrderKey` are left out when they are empty.
+and `OrderKey` are left out when they are empty. `format_version` and
+`dbdr_version` are absent from a file written by v0.12 or earlier, which
+is read as version 0.
 
 ## A.10 The .dbdata format
 
 ```
-stream := table* 0x00
+stream := [header] table* 0x00
+header := "DBDR" uvarint:format_version str:dbdr_version
 table  := 0x01 str:name uvarint:ncols column{ncols} row* 0x00
 column := str:name str:kind uvarint:width uvarint:prec uvarint:scale
           byte:hasElem [column:elem] byte:nullable
@@ -189,7 +202,12 @@ str    := uvarint:len byte{len}
 | `string`, `bytes`, `uuid`, `inet`, `json`, `decimal` | `str` |
 | `array` | `uvarint:count`, then `count` payloads of the element kind (no NULL flags) |
 
-The format has no version number (see Exercise 6-1).
+A stream written by v0.12 or earlier has no header and starts with a
+table's `0x01` or the final `0x00`; neither is `D`, so one byte tells a
+reader which it has. `dbdr restore` refuses a `format_version` greater
+than the one it knows (1) before it connects to the server. The native
+archive carries the same two values as its zip comment, and the
+`.dbschema` as two JSON fields.
 
 ## A.11 Type mapping
 

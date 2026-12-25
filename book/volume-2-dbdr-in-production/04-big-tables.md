@@ -62,6 +62,27 @@ The server then finishes each query before it answers and a failure
 arrives as an error status. The cost is one range buffered on the
 *server's* disk.
 
+## Dumping while the database is written to
+
+ClickHouse has no snapshot that spans queries, so each of the queries
+above sees the table as it is when that query runs, and tables are read
+one after another. For a table that only receives inserts, every row
+that was there before the dump started is in the dump exactly once: the
+ranges do not overlap and together cover every key. A row inserted
+during the dump is in it only if its range had not been read yet.
+
+Rows that are removed or rewritten during the dump (a mutation, a
+lightweight delete, a TTL, a merge in a `ReplacingMergeTree` or
+`SummingMergeTree`) can be in one range and gone from another. And a
+rollup is read at a different moment from its source table, so the two
+can disagree in the dump when they agreed in the database.
+
+For an exact copy, stop the writes for the length of the dump, or dump
+a replica that has stopped fetching; stop merges and TTL as well if
+tables collapse or expire rows. There is no flag that does this for
+you. The README's "A dump taken while the database is written to" has
+the statements.
+
 ## --fetch-batch-size
 
 The default is 100,000 rows. Each piece or range is held **in memory in

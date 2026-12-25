@@ -69,3 +69,24 @@ jobs:
           go-version-file: go.mod
       - name: round trips against ClickHouse and Postgres
         run: scripts/integration.sh
+
+  # The same harness on PostgreSQL 18, from the pgvector image, so the
+  # pg-vector case runs instead of being skipped. A job of its own, not
+  # a matrix: the name of the job above is a required check on main.
+  integration-pg18:
+    name: integration (PostgreSQL 18 with pgvector)
+    runs-on: ubuntu-latest
+    needs: unit
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - name: round trips against ClickHouse and PostgreSQL 18 with pgvector
+        env:
+          PG_IMAGE: pgvector/pgvector:0.8.1-pg18
+          IT_REQUIRE_VECTOR: "1"
+        run: scripts/integration.sh

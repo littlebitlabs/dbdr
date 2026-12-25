@@ -24,10 +24,18 @@
 #        pg-partitions                                 (bug 0016)
 #        pg-generated                                  (bug 0017)
 #        pg-fk-cycle                                   (bug 0018)
+#   and one per feature:
+#        pg-password-file                              (issue #26)
+#        pg-left-out                                   (issue #39)
+#        ch-writes-during-dump                         (issue #25)
+#        pg-vector   (needs pgvector in the Postgres image; issue #32)
 #
 # Environment overrides:
-#   CH_IMAGE   ClickHouse image   (default clickhouse/clickhouse-server:26.10)
+#   CH_IMAGE   ClickHouse image   (default clickhouse/clickhouse-server:26.10.40.7)
 #   PG_IMAGE   Postgres image     (default postgres:17.10-alpine)
+#   IT_REQUIRE_VECTOR=1  fail pg-vector, not skip it, if the Postgres
+#                        image has no pgvector (CI sets it for the
+#                        pgvector/pgvector image)
 #   IT_PORT_BASE  first of 7 host ports to use (default 39000); the 7th is
 #                 the fault proxy's (scripts/faultproxy), used by two cases
 #
@@ -40,7 +48,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 FIXTURE="$ROOT/book/volume-1-inside-dbdr/shop-database.sql"
 
-CH_IMAGE="${CH_IMAGE:-clickhouse/clickhouse-server:26.10}"
+CH_IMAGE="${CH_IMAGE:-clickhouse/clickhouse-server:26.10.40.7}"
 PG_IMAGE="${PG_IMAGE:-postgres:17.10-alpine}"
 BASE="${IT_PORT_BASE:-39000}"
 
@@ -57,14 +65,14 @@ CASES=()
 for arg in "$@"; do
   case "$arg" in
     --keep) KEEP=1 ;;
-    -h|--help) sed -n '2,36p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,44p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) CASES+=("$arg") ;;
   esac
 done
 ALL_CASES=(ch-sql ch-native ch-portable-ch ch-portable-pg pg-native pg-portable-pg pg-portable-ch
   ch-native-memory ch-native-failed-read ch-null-key pg-null-key ch-native-faults
   ch-mv-history ch-restore-beside pg-restore-beside pg-partitions
-  pg-generated pg-fk-cycle)
+  pg-generated pg-fk-cycle pg-password-file pg-left-out ch-writes-during-dump pg-vector)
 [ ${#CASES[@]} -eq 0 ] && CASES=("${ALL_CASES[@]}")
 for c in "${CASES[@]}"; do
   [[ " ${ALL_CASES[*]} " == *" $c "* ]] || { echo "unknown case: $c" >&2; exit 2; }
@@ -862,6 +870,175 @@ ORDER BY 1"
   restore_pg_dst -s="$WORK/fkdrop.sql"
   restore_pg_dst -s="$WORK/fkdrop.sql" -d="$WORK/fk.zip"
   compare "pg-fk-cycle (schema with drops, applied twice)" "$want" "$(pg_q dbdr-it-pg-dst it_fk "$q")"
+}
+
+# Issue #26: a dump and a restore take the password from a private file,
+# with no DBDR_PASSWORD in the environment. A file others can read, a
+# missing one, and the flag together with the variable are refused.
+case_pg-password-file() {
+  pg_fresh it_pw
+  pg_load dbdr-it-pg-src it_pw <<'SQL'
+CREATE TABLE t (id int PRIMARY KEY, v text);
+INSERT INTO t SELECT g, 'v' || g FROM generate_series(1, 5000) g;
+SQL
+  local q="SELECT count(*) || ' ' || sum(hashtext(t::text)::bigint) FROM t"
+  local want; want="$(pg_q dbdr-it-pg-src it_pw "$q")"
+  local secret="$WORK/secret"
+  ( umask 077; printf '%s\n' "$PASSWORD" > "$secret" )
+
+  expect_fail "pg-password-file (flag and DBDR_PASSWORD together)" "both set" \
+    dbdr_pg_src -db=it_pw --only=schema --password-file="$secret" -o="$WORK/pw.sql"
+  (
+    unset DBDR_PASSWORD
+    dbdr_pg_src -db=it_pw --only=schema --password-file="$secret" -o="$WORK/pw.sql" </dev/null
+    dbdr_pg_src -db=it_pw --only=data -fmt=native --password-file="$secret" -o="$WORK/pw.zip" </dev/null
+    restore_pg_dst -s="$WORK/pw.sql" -d="$WORK/pw.zip" --password-file="$secret" </dev/null
+    "$WORK/dbdr" list-databases -e=postgres -un=postgres -pn="$PG_SRC" --tls=disable --password-file="$secret" </dev/null | grep -qx it_pw
+    chmod 644 "$secret"
+    expect_fail "pg-password-file (file readable by others)" "readable by group or others" \
+      dbdr_pg_src -db=it_pw --only=schema --password-file="$secret" -o="$WORK/pw2.sql"
+    expect_fail "pg-password-file (missing file)" "no such file" \
+      restore_pg_dst -s="$WORK/pw.sql" --password-file="$WORK/nope"
+  )
+  compare "pg-password-file (dump and restore with the file only)" "$want" "$(pg_q dbdr-it-pg-dst it_pw "$q")"
+}
+
+# Issue #39: a schema dump names what the source has and it does not
+# write, on the terminal and in the file's header, and --strict-schema
+# makes that an error with nothing written.
+case_pg-left-out() {
+  pg_fresh it_left
+  pg_load dbdr-it-pg-src it_left <<'SQL'
+CREATE EXTENSION pg_trgm;
+CREATE TYPE mood AS ENUM ('sad', 'ok');
+CREATE DOMAIN posint AS int CHECK (VALUE > 0);
+CREATE SEQUENCE loose_seq;
+CREATE TABLE t (id int PRIMARY KEY, v text);
+CREATE FUNCTION touch() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+CREATE TRIGGER t_touch BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION touch();
+ALTER TABLE t ENABLE ROW LEVEL SECURITY;
+CREATE POLICY t_all ON t USING (true);
+CREATE ROLE it_left_reader;
+GRANT SELECT ON t TO it_left_reader;
+SQL
+  dbdr_pg_src -db=it_left --only=schema -o="$WORK/left.sql" 2>"$WORK/left.err"
+  local want
+  for want in "extension (1): pg_trgm" "enum type (1): public.mood" "domain (1): public.posint" \
+      "standalone sequence (1): public.loose_seq" "function (1): public.touch()" \
+      "trigger (1): public.t.t_touch" "row-level policy (1): public.t.t_all" "grants on (1): public.t"; do
+    grep -qF "$want" "$WORK/left.err" || { echo "FAIL pg-left-out: the dump did not print [$want]" >&2; cat "$WORK/left.err" >&2; return 1; }
+    grep -qF -- "--   $want" "$WORK/left.sql" || { echo "FAIL pg-left-out: the schema file's header lacks [$want]" >&2; head -30 "$WORK/left.sql" >&2; return 1; }
+  done
+  echo "ok   pg-left-out (8 kinds named on the terminal and in the file's header)"
+  # None of pg_trgm's own functions is listed one by one.
+  if grep -q "similarity" "$WORK/left.err"; then echo "FAIL pg-left-out: an extension's own function is listed" >&2; return 1; fi
+
+  rm -f "$WORK/strict.sql"
+  expect_fail "pg-left-out (--strict-schema)" "trigger (1): public.t.t_touch" \
+    dbdr_pg_src -db=it_left --only=schema --strict-schema -o="$WORK/strict.sql"
+  if [ -s "$WORK/strict.sql" ]; then echo "FAIL pg-left-out: --strict-schema left a schema file behind" >&2; return 1; fi
+  echo "ok   pg-left-out (--strict-schema wrote nothing)"
+
+  # A database with nothing left out passes --strict-schema, without a note.
+  pg_fresh it_left
+  pg_load dbdr-it-pg-src it_left <<'SQL'
+CREATE TABLE t (id int GENERATED ALWAYS AS IDENTITY PRIMARY KEY, v text);
+SQL
+  dbdr_pg_src -db=it_left --only=schema --strict-schema -o="$WORK/clean.sql" 2>"$WORK/clean.err"
+  if grep -q "does not write" "$WORK/clean.err" || grep -q "NOT IN THIS FILE" "$WORK/clean.sql"; then
+    echo "FAIL pg-left-out: a database with nothing left out got a note" >&2; cat "$WORK/clean.err" >&2; return 1
+  fi
+  echo "ok   pg-left-out (nothing left out: no note, --strict-schema passes)"
+  pg_q dbdr-it-pg-src postgres "DROP DATABASE it_left WITH (FORCE)" >/dev/null
+  pg_q dbdr-it-pg-src postgres "DROP ROLE IF EXISTS it_left_reader" >/dev/null
+}
+
+# Issue #25: what a dump holds when rows are inserted while it runs. The
+# documented rule for a table that only receives inserts: every row that
+# was there before the dump started is in the dump exactly once; rows
+# inserted during the dump may or may not be. Inserts run for the whole
+# of the dump here, and the rule is checked, whatever the timing.
+case_ch-writes-during-dump() {
+  ch_fresh it_live
+  ch_multi dbdr-it-ch-src <<'SQL'
+CREATE TABLE it_live.ev (id UInt64, v UInt32) ENGINE = MergeTree ORDER BY id;
+INSERT INTO it_live.ev SELECT number, number % 7 FROM numbers(1, 400000);
+SQL
+  local before=400000
+  : > "$WORK/live.run"
+  (
+    n=$before
+    while [ -e "$WORK/live.run" ]; do
+      ch_q dbdr-it-ch-src "INSERT INTO it_live.ev SELECT number, 1 FROM numbers($((n + 1)), 20000)" || exit 1
+      n=$((n + 20000))
+    done
+  ) &
+  local writer=$!
+  sleep 1
+  dbdr_ch_src -db=it_live --only=schema -o="$WORK/live.sql"
+  dbdr_ch_src -db=it_live --only=data -fmt=native --fetch-batch-size=20000 -o="$WORK/live.zip"
+  rm -f "$WORK/live.run"
+  wait "$writer" || { echo "FAIL ch-writes-during-dump: the background inserts failed" >&2; return 1; }
+  local after; after="$(ch_q dbdr-it-ch-src "SELECT count() FROM it_live.ev")"
+  [ "$after" -gt "$before" ] || { echo "FAIL ch-writes-during-dump: nothing was inserted during the dump" >&2; return 1; }
+
+  restore_ch_dst -s="$WORK/live.sql" -d="$WORK/live.zip"
+  local got; got="$(ch_q dbdr-it-ch-dst "SELECT countIf(id <= $before), uniqExactIf(id, id <= $before), count() = uniqExact(id), count() >= $before, count() <= $after FROM it_live.ev" | tr '\t' ' ')"
+  expect_eq "ch-writes-during-dump (rows from before the dump: all, once; no row twice; total between before and after)" \
+    "$before $before 1 1 1" "$got"
+  echo "ok   ch-writes-during-dump ($before rows before, $after after, $(ch_q dbdr-it-ch-dst "SELECT count() FROM it_live.ev") in the dump)"
+}
+
+# Issue #32: a pgvector column, with an index on it. dbdr does not dump
+# extensions (issue #23), so a schema restore into a database without
+# the extension is refused; with the extension created first, the schema
+# and the native data restore and the checksums match. The portable
+# format has no vector type: it is carried as text, which is said.
+case_pg-vector() {
+  if [ "$(pg_q dbdr-it-pg-src postgres "SELECT count(*) FROM pg_available_extensions WHERE name = 'vector'")" != "1" ]; then
+    if [ "${IT_REQUIRE_VECTOR:-0}" = 1 ]; then echo "FAIL pg-vector: $PG_IMAGE has no pgvector" >&2; return 1; fi
+    echo "skip pg-vector ($PG_IMAGE has no pgvector)"; return 0
+  fi
+  pg_fresh it_vec
+  pg_load dbdr-it-pg-src it_vec <<'SQL'
+CREATE EXTENSION vector;
+CREATE TABLE items (id int PRIMARY KEY, label text NOT NULL, emb vector(3) NOT NULL);
+CREATE INDEX items_emb_hnsw ON items USING hnsw (emb vector_l2_ops);
+INSERT INTO items SELECT g, 'i' || g, ('[' || g % 10 || ',' || g % 7 || ',' || g % 3 || ']')::vector FROM generate_series(1, 20000) g;
+ANALYZE;
+SQL
+  local q="SELECT 'rows ' || count(*) || ' ' || sum(hashtext(items::text)::bigint) FROM items
+UNION ALL SELECT 'type ' || format_type(atttypid, atttypmod) FROM pg_attribute WHERE attrelid = 'items'::regclass AND attname = 'emb'
+UNION ALL SELECT 'index ' || indexdef FROM pg_indexes WHERE tablename = 'items'
+UNION ALL SELECT 'nearest ' || string_agg(id::text, ',') FROM (SELECT id FROM items ORDER BY emb <-> '[1,2,0]', id LIMIT 5) s
+ORDER BY 1"
+  local want; want="$(pg_q dbdr-it-pg-src it_vec "$q")"
+  [[ "$want" == *"type vector(3)"* ]] || { echo "FAIL pg-vector: fixture is not as expected" >&2; echo "$want" >&2; return 1; }
+
+  dbdr_pg_src -db=it_vec --only=schema -o="$WORK/vec.sql" 2>"$WORK/vec.err"
+  grep -qF "extension (1): vector" "$WORK/vec.err" || { echo "FAIL pg-vector: the dump did not say the extension is left out" >&2; cat "$WORK/vec.err" >&2; return 1; }
+  dbdr_pg_src -db=it_vec --only=data -fmt=native -o="$WORK/vec.zip"
+
+  expect_fail "pg-vector (schema restore without the extension)" 'type "vector" does not exist' \
+    restore_pg_dst -s="$WORK/vec.sql"
+  pg_q dbdr-it-pg-dst postgres "DROP DATABASE IF EXISTS it_vec WITH (FORCE)" >/dev/null
+  pg_q dbdr-it-pg-dst postgres "CREATE DATABASE it_vec" >/dev/null
+  pg_q dbdr-it-pg-dst it_vec "CREATE EXTENSION vector" >/dev/null
+  restore_pg_dst -s="$WORK/vec.sql" -d="$WORK/vec.zip"
+  compare "pg-vector (native, extension created first)" "$want" "$(pg_q dbdr-it-pg-dst it_vec "$q")"
+
+  # Portable: no vector type. The column arrives as text, and the dump says so.
+  local pq="SELECT count(*) || ' ' || sum(hashtext(emb::text)::bigint) FROM items"
+  local pwant; pwant="$(pg_q dbdr-it-pg-src it_vec "$pq")"
+  dbdr_pg_src -db=it_vec --only=schema -fmt=portable -o="$WORK/vec.dbschema" 2>"$WORK/vecp.err"
+  grep -q 'column "emb" has type "vector(3)" with no recognized neutral equivalent, mapped to string' "$WORK/vecp.err" \
+    || { echo "FAIL pg-vector: the portable dump did not say the column is carried as text" >&2; cat "$WORK/vecp.err" >&2; return 1; }
+  dbdr_pg_src -db=it_vec --only=data -fmt=portable -o="$WORK/vec.dbdata"
+  pg_q dbdr-it-pg-dst postgres "DROP DATABASE it_vec WITH (FORCE)" >/dev/null
+  restore_pg_dst -s="$WORK/vec.dbschema" -d="$WORK/vec.dbdata"
+  expect_eq "pg-vector (portable: same values, as text)" "$pwant text" \
+    "$(pg_q dbdr-it-pg-dst it_vec "$pq") $(pg_q dbdr-it-pg-dst it_vec "SELECT format_type(atttypid, atttypmod) FROM pg_attribute WHERE attrelid = 'items'::regclass AND attname = 'emb'")"
+  echo "ok   pg-vector (portable: the column is carried as text, and the dump says so)"
 }
 
 # ---------------------------------------------------------------- main

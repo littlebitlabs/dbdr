@@ -83,8 +83,12 @@ type Config struct {
 	DataCompact      bool
 	DumpMVData       bool
 	AddDropStatement bool
-	FetchBatchSize   int
-	FetchRetries     int
+
+	// StrictSchema is --strict-schema: a schema dump fails, before it
+	// writes anything, if the source has objects it would leave out.
+	StrictSchema   bool
+	FetchBatchSize int
+	FetchRetries   int
 
 	Output      string
 	Compression Compression
@@ -155,6 +159,11 @@ func Parse(args []string) (*Config, error) {
 	var fetchRetries int
 	fs.IntVar(&fetchRetries, "fetch-retries", 0, "Retry attempts per chunk on a transient network/connection error before giving up (default 5)")
 
+	passwordFile := RegisterPasswordFileFlag(fs)
+
+	var strictSchema bool
+	fs.BoolVar(&strictSchema, "strict-schema", false, "Postgres: fail, before writing anything, if the database has objects a schema dump leaves out (extensions, functions, triggers, types, policies, grants, owners, ...); by default they are listed and the dump goes on")
+
 	var compress string
 	fs.StringVar(&compress, "compress", string(CompressionNone), "Compress the output as it's written: none, gzip, or zip")
 
@@ -185,7 +194,7 @@ func Parse(args []string) (*Config, error) {
 		cfg.Databases = parsedDatabases
 	}
 	cfg.Username = firstNonEmpty(username2, username)
-	password, err := ResolvePassword()
+	password, err := ResolvePassword(*passwordFile)
 	if err != nil {
 		return nil, err
 	}
@@ -264,6 +273,7 @@ func Parse(args []string) (*Config, error) {
 	}
 	cfg.DumpMVData = dumpMVData && !rebuildMVData
 	cfg.AddDropStatement = addDropStatement
+	cfg.StrictSchema = strictSchema
 
 	cfg.FetchBatchSize = fetchBatchSize
 	if cfg.FetchBatchSize == 0 {
@@ -419,9 +429,11 @@ Frequently-used flags have a short alias; advanced/rare ones only have the
 long form, so you type a descriptive name instead of memorizing a code.
 
 Password: never a flag, never visible in `+"`ps`"+` or shell history. Checked in
-order -- the DBDR_PASSWORD environment variable, an interactive prompt with
+order -- the file named by --password-file (one line, readable by its owner
+only), the DBDR_PASSWORD environment variable, an interactive prompt with
 echo off (if stdin is a terminal), or a line read from stdin (if piped, e.g.
-"echo "$SECRET" | dbdr ...").
+"echo "$SECRET" | dbdr ..."). --password-file and DBDR_PASSWORD together are
+refused.
 
 "restore" and "list-databases" are separate subcommands. "restore" loads
 a schema.sql and/or a --format=native .zip archive (produced by this same
@@ -452,7 +464,10 @@ Dump behavior:
                            statements, no CREATE/DROP; assumes schema already exists at
                            the destination); unset dumps both
   --format, -fmt           sql (portable INSERT statements, default; ClickHouse only for
-                           now) | native (the source engine's own binary wire format --
+                           now; for small or hand-edited dumps, up to about a million
+                           rows: dbdr restore does not load SQL data, it is replayed
+                           with clickhouse client, and it should be batched with
+                           --split-insert-size) | native (the source engine's own binary wire format --
                            ClickHouse's Native format or Postgres's binary COPY format --
                            fastest but same-engine only; requires --only=data, pair with
                            a separate --only=schema dump; packs every table into one .zip
@@ -469,6 +484,13 @@ Advanced (long form only -- these have sensible defaults, most runs never
 need to touch them):
   --add-drop-statement     Precede each CREATE with DROP ... IF EXISTS (default false:
                            CREATE fails loudly on a conflict instead of silently replacing it)
+  --strict-schema          Postgres: fail, before writing anything, if the database has
+                           objects a schema dump leaves out (extensions, functions,
+                           triggers, standalone sequences, types, policies, foreign
+                           tables, grants, owners). By default they are listed, by
+                           name, on the terminal and in the schema file's header
+  --password-file          Read the password from this file (one line; readable by its
+                           owner only). Cannot be combined with DBDR_PASSWORD
   --split-insert-size      Rows per multi-row INSERT statement; unset (or 0) means
                            single-row INSERTs, any positive value groups that many rows
                            per statement

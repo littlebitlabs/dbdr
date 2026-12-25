@@ -271,9 +271,32 @@ func (d *Dumper) dumpSchema(ctx context.Context, w io.Writer, cfg *config.Config
 		return fmt.Errorf("postgres: introspect database %q: %w", cfg.Database, err)
 	}
 
+	// What the database has and this file will not: said on the
+	// terminal and in the file's header, by name, and with
+	// --strict-schema an error before anything is written (issue #39).
+	missing, err := introspectLeftOut(ctx, conn)
+	if err != nil {
+		return fmt.Errorf("postgres: database %q: %w", cfg.Database, err)
+	}
+	if cfg.StrictSchema {
+		if err := leftOutError(cfg.Database, missing); err != nil {
+			return err
+		}
+	}
+
 	fmt.Fprintf(w, "-- dbdr: Postgres dump of database %q\n", cfg.Database)
 	fmt.Fprintf(w, "-- generated: %s\n", time.Now().Format(time.RFC3339))
 	fmt.Fprintf(w, "-- entities: %d\n", len(entities))
+	if len(missing) > 0 {
+		fmt.Fprintf(os.Stderr, "note: database %q has objects this schema dump does not write (--strict-schema makes this an error):\n", cfg.Database)
+		fmt.Fprintf(w, "--\n-- NOT IN THIS FILE: the source database has these objects, and dbdr does\n")
+		fmt.Fprintf(w, "-- not dump them. Recreate them yourself (pg_dump --schema-only writes them).\n")
+		for _, line := range leftOutLines(missing) {
+			fmt.Fprintf(os.Stderr, "  %s\n", line)
+			fmt.Fprintf(w, "--   %s\n", strings.ReplaceAll(line, "\n", " "))
+		}
+		fmt.Fprintf(w, "--\n")
+	}
 
 	// Postgres has no CREATE DATABASE IF NOT EXISTS -- Exec() special-cases
 	// this statement (creating the database via the maintenance connection

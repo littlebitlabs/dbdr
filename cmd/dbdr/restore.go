@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -18,15 +19,20 @@ import (
 	"github.com/littlebitlabs/dbdr/internal/compress"
 	"github.com/littlebitlabs/dbdr/internal/config"
 	"github.com/littlebitlabs/dbdr/internal/dumper"
+	"github.com/littlebitlabs/dbdr/internal/formatver"
+	"github.com/littlebitlabs/dbdr/internal/portable"
 	"github.com/littlebitlabs/dbdr/internal/schema"
 )
 
 // restoreArgs holds the parsed flags for the `dbdr restore` subcommand.
 type restoreArgs struct {
-	Hostname     string
-	Port         int
-	HTTPPort     int
-	TLS          config.TLS
+	Hostname string
+	Port     int
+	HTTPPort int
+	TLS      config.TLS
+
+	// PasswordFile is --password-file: where to read the password from.
+	PasswordFile string
 	Username     string
 	DatabaseType config.DatabaseType
 
@@ -52,7 +58,7 @@ func runRestore(args []string) error {
 		return err
 	}
 
-	password, err := config.ResolvePassword()
+	password, err := config.ResolvePassword(rargs.PasswordFile)
 	if err != nil {
 		return err
 	}
@@ -95,6 +101,13 @@ func runRestore(args []string) error {
 		if err := checkSchemaDatabase(rargs.Database, rargs.SchemaPath, schemaStmts); err != nil {
 			return err
 		}
+	}
+
+	// Every file is asked for its format version before the server is
+	// connected to: a file from a newer dbdr is refused while nothing
+	// has been changed yet (issue #33).
+	if err := checkFormatVersions(rargs.SchemaPath, rargs.DataPath); err != nil {
+		return err
 	}
 
 	fmt.Fprintf(os.Stderr, "connecting to %s at %s:%d as %q...\n", rargs.DatabaseType, rargs.Hostname, rargs.Port, rargs.Username)
@@ -342,6 +355,60 @@ func restoreData(ctx context.Context, d dumper.Dumper, cfg *config.Config, zipPa
 	return nil
 }
 
+// checkFormatVersions refuses a restore if any of its files has a format
+// version this dbdr does not know. It reads only each file's stamp: the
+// .dbschema's two fields, the native archive's zip comment, and the
+// header of every .dbdata file the restore would load.
+func checkFormatVersions(schemaPath, dataPath string) error {
+	var tables []schema.Table
+	if strings.HasSuffix(schemaPath, ".dbschema") {
+		db, err := loadPortableSchemaFile(schemaPath)
+		if err != nil {
+			return err
+		}
+		tables = db.Tables
+	}
+	switch {
+	case dataPath == "":
+		return nil
+	case strings.HasSuffix(dataPath, ".dbdata"):
+		files, err := discoverPortableDataFiles(dataPath, tables)
+		if err != nil {
+			return fmt.Errorf("locate portable data files for %s: %w", dataPath, err)
+		}
+		for _, path := range files {
+			if err := checkPortableDataVersion(path); err != nil {
+				return err
+			}
+		}
+		return nil
+	default:
+		zr, err := zip.OpenReader(dataPath)
+		if err != nil {
+			return fmt.Errorf("open %s: %w", dataPath, err)
+		}
+		defer zr.Close()
+		version, writer := formatver.ParseNativeComment(zr.Comment)
+		return formatver.Check(dataPath, version, writer)
+	}
+}
+
+func checkPortableDataVersion(path string) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return fmt.Errorf("open %s: %w", path, err)
+	}
+	defer f.Close()
+	version, writer, err := portable.NewReader(f).Header()
+	if err == io.EOF {
+		return fmt.Errorf("%s is empty", path)
+	}
+	if err != nil {
+		return fmt.Errorf("read %s: %w", path, err)
+	}
+	return formatver.Check(path, version, writer)
+}
+
 // loadPortableSchemaFile reads a .dbschema file (the engine-neutral JSON IR
 // produced by `dbdr -so -fmt=portable`) into memory.
 func loadPortableSchemaFile(path string) (*schema.Database, error) {
@@ -352,6 +419,9 @@ func loadPortableSchemaFile(path string) (*schema.Database, error) {
 	var db schema.Database
 	if err := json.Unmarshal(raw, &db); err != nil {
 		return nil, fmt.Errorf("parse %s: %w", path, err)
+	}
+	if err := formatver.Check(path, db.FormatVersion, db.DbdrVersion); err != nil {
+		return nil, err
 	}
 	return &db, nil
 }
@@ -510,6 +580,7 @@ func parseRestoreArgs(args []string) (*restoreArgs, error) {
 	fs.IntVar(&httpPort, "http-port", 0, "HTTP(S) port, used to load --data (default 8443 with TLS, 8123 with --tls=disable)")
 
 	resolveTLS := config.RegisterTLSFlags(fs)
+	passwordFile := config.RegisterPasswordFileFlag(fs)
 
 	var username, username2 string
 	fs.StringVar(&username, "username", "", "Username to connect with (required)")
@@ -560,6 +631,7 @@ func parseRestoreArgs(args []string) (*restoreArgs, error) {
 		ra.Port = port2
 	}
 	var err error
+	ra.PasswordFile = *passwordFile
 	if ra.TLS, err = resolveTLS(); err != nil {
 		return nil, err
 	}
@@ -608,8 +680,10 @@ per-table file is discovered and loaded automatically -- nothing else to
 pass.
 
 Password: never a flag, never visible in `+"`ps`"+` or shell history. Checked in
-order -- the DBDR_PASSWORD environment variable, an interactive prompt with
+order -- the file named by --password-file (one line, readable by its owner
+only), the DBDR_PASSWORD environment variable, an interactive prompt with
 echo off (if stdin is a terminal), or a line read from stdin (if piped).
+--password-file and DBDR_PASSWORD together are refused.
 
 Usage:
   dbdr restore -un=<username> [--schema=<path>] [--data=<path>]

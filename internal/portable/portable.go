@@ -26,12 +26,36 @@ import (
 	"io"
 	"math"
 
+	"github.com/littlebitlabs/dbdr/internal/formatver"
 	"github.com/littlebitlabs/dbdr/internal/schema"
 )
 
+// magic opens a .dbdata stream: these four bytes, the format version as
+// a varint, and the dbdr version that wrote the file as a string. A
+// stream from before versioning has no header and starts with a table
+// marker (1) or the end marker (0), neither of which is the magic's
+// first byte, so a reader tells the two apart from one byte.
+var magic = [4]byte{'D', 'B', 'D', 'R'}
+
 // Writer streams tables and their rows in the portable format.
 type Writer struct {
-	w io.Writer
+	w          io.Writer
+	headerDone bool
+}
+
+// header writes the stream's header, once, before anything else.
+func (w *Writer) header() error {
+	if w.headerDone {
+		return nil
+	}
+	w.headerDone = true
+	if _, err := w.w.Write(magic[:]); err != nil {
+		return err
+	}
+	if err := writeVarint(w.w, formatver.Current); err != nil {
+		return err
+	}
+	return writeString(w.w, formatver.Writer)
 }
 
 func NewWriter(w io.Writer) *Writer { return &Writer{w: w} }
@@ -40,6 +64,9 @@ func NewWriter(w io.Writer) *Writer { return &Writer{w: w} }
 // Call WriteRow for each row, then EndTable when done with this table's
 // rows. Call Close after the last table.
 func (w *Writer) WriteTable(name string, columns []schema.Column) error {
+	if err := w.header(); err != nil {
+		return err
+	}
 	if err := writeByte(w.w, 1); err != nil {
 		return err
 	}
@@ -91,12 +118,57 @@ func (w *Writer) EndTable() error {
 
 // Close marks the end of the whole stream (no more tables).
 func (w *Writer) Close() error {
+	if err := w.header(); err != nil {
+		return err
+	}
 	return writeByte(w.w, 0)
 }
 
 // Reader reads back what Writer produced.
 type Reader struct {
-	r *bufio.Reader
+	r          *bufio.Reader
+	headerDone bool
+	version    int
+	writer     string
+}
+
+// Header reads the stream's header, if it has one and it has not been
+// read yet, and returns the format version (0 for a stream from before
+// versioning) and the dbdr version that wrote it. It does not judge the
+// version; NextTable does, and so can a caller that wants to check a
+// file before anything is loaded.
+func (r *Reader) Header() (version int, writer string, err error) {
+	if r.headerDone {
+		return r.version, r.writer, nil
+	}
+	first, err := r.r.Peek(1)
+	if err != nil {
+		return 0, "", err
+	}
+	if first[0] != magic[0] {
+		r.headerDone = true
+		return 0, "", nil
+	}
+	var got [4]byte
+	if _, err := io.ReadFull(r.r, got[:]); err != nil {
+		return 0, "", err
+	}
+	if got != magic {
+		return 0, "", fmt.Errorf("portable: not a .dbdata stream (it starts with % x)", got)
+	}
+	v, err := readVarint(r.r)
+	if err != nil {
+		return 0, "", err
+	}
+	if v > math.MaxInt32 {
+		return 0, "", fmt.Errorf("portable: format version %d is not one dbdr ever wrote", v)
+	}
+	if r.writer, err = readString(r.r); err != nil {
+		return 0, "", err
+	}
+	r.version = int(v)
+	r.headerDone = true
+	return r.version, r.writer, nil
 }
 
 func NewReader(r io.Reader) *Reader {
@@ -106,6 +178,15 @@ func NewReader(r io.Reader) *Reader {
 // NextTable returns the next table's name and column types, or ok=false
 // once every table has been read (end of stream).
 func (r *Reader) NextTable() (name string, columns []schema.Column, ok bool, err error) {
+	if !r.headerDone {
+		version, writer, err := r.Header()
+		if err != nil {
+			return "", nil, false, err
+		}
+		if err := formatver.Check("the portable data", version, writer); err != nil {
+			return "", nil, false, err
+		}
+	}
 	marker, err := r.r.ReadByte()
 	if err != nil {
 		return "", nil, false, err

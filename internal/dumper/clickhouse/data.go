@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"os"
 	"reflect"
 	"strings"
 	"time"
@@ -148,6 +149,7 @@ func writeDataChunked(ctx context.Context, d *Dumper, w io.Writer, e *entity, cf
 	if totalRows > 0 {
 		fmt.Fprintln(w)
 	}
+	warnSingleRowInserts(e, cfg, totalRows)
 
 	// The cursor above only walks rows whose whole key compares with
 	// itself. The rest -- a NULL or NaN in any key column -- can be
@@ -404,7 +406,35 @@ func writeDataUnchunked(ctx context.Context, conn driver.Conn, w io.Writer, e *e
 	if rowCount > 0 {
 		fmt.Fprintln(w)
 	}
+	// A table read in two fetches (its comparable rows, then the rest)
+	// is counted by its caller; one read whole is counted here.
+	if predicate == "" {
+		warnSingleRowInserts(e, cfg, rowCount)
+	}
 	return nil
+}
+
+// singleRowInsertWarnRows is the table size from which a dump of
+// single-row INSERTs gets a warning.
+const singleRowInsertWarnRows = 100_000
+
+// singleRowInsertWarning is what a dump says about a large table it
+// wrote as one INSERT per row, or "" if there is nothing to say. Such a
+// file is correct but slow to replay, and `dbdr restore` does not load
+// SQL data at all (issue #38).
+func singleRowInsertWarning(database, table string, rows int, splitInsert bool) string {
+	if splitInsert || rows < singleRowInsertWarnRows {
+		return ""
+	}
+	return fmt.Sprintf("warning: %s.%s: %d rows written as one INSERT each, which is slow to replay. "+
+		"Pass --split-insert-size=10000, or use --format=native or --format=portable, which `dbdr restore` loads",
+		database, table, rows)
+}
+
+func warnSingleRowInserts(e *entity, cfg *config.Config, rows int) {
+	if msg := singleRowInsertWarning(e.Database, e.Name, rows, cfg.SplitInsert); msg != "" {
+		fmt.Fprintln(os.Stderr, msg)
+	}
 }
 
 func writeInsert(w io.Writer, prefix string, rowTuples []string, compact bool) {

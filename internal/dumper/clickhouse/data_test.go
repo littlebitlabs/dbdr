@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net"
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -113,5 +114,22 @@ func TestIsRetryableErr(t *testing.T) {
 				t.Errorf("isRetryableErr(%v) = %v, want %v", tc.err, got, tc.want)
 			}
 		})
+	}
+}
+
+// Issue #38: a large table written as single-row INSERTs gets a warning
+// that names the faster ways; a small one, or a batched one, does not.
+func TestSingleRowInsertWarning(t *testing.T) {
+	if got := singleRowInsertWarning("shop", "orders", singleRowInsertWarnRows-1, false); got != "" {
+		t.Errorf("small table: got %q, want no warning", got)
+	}
+	if got := singleRowInsertWarning("shop", "orders", 5_000_000, true); got != "" {
+		t.Errorf("batched dump: got %q, want no warning", got)
+	}
+	got := singleRowInsertWarning("shop", "orders", singleRowInsertWarnRows, false)
+	for _, want := range []string{"shop.orders", "100000 rows", "--split-insert-size", "--format=native", "--format=portable"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("warning %q does not mention %q", got, want)
+		}
 	}
 }

@@ -91,6 +91,12 @@ type Table struct {
 // consumes -- everything needed to recreate one database on any
 // supported destination engine.
 type Database struct {
+	// FormatVersion and DbdrVersion say which version of the format
+	// this file is and which dbdr wrote it (see internal/formatver). A
+	// file from before versioning has neither: version 0.
+	FormatVersion int    `json:"format_version,omitempty"`
+	DbdrVersion   string `json:"dbdr_version,omitempty"`
+
 	Name   string
 	Tables []Table
 }

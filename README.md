@@ -42,6 +42,10 @@ gh attestation verify dbdr_<version>_<os>_<arch>.tar.gz --repo littlebitlabs/dbd
 `go install github.com/littlebitlabs/dbdr/cmd/dbdr@latest` also works,
 but it builds with your own Go, so your Go decides which standard-library
 fixes the binary gets. Use a supported Go release (one of the two newest).
+`dbdr --version` on such a binary reports the module version it was
+installed at and the Go release that built it; a plain `go build` in a
+checkout reports the commit, and `-dirty` if the tree had uncommitted
+changes.
 
 ## Usage
 
@@ -58,9 +62,20 @@ only have the long form, so you type a descriptive name instead of
 memorizing a code.
 
 **Password:** never a flag, never visible in `ps` or shell history. Checked
-in order -- the `DBDR_PASSWORD` environment variable, an interactive prompt
-with echo off (if stdin is a terminal), or a line read from stdin (if
-piped, e.g. `echo "$SECRET" | dbdr ...`).
+in order -- the file named by `--password-file`, the `DBDR_PASSWORD`
+environment variable, an interactive prompt with echo off (if stdin is a
+terminal), or a line read from stdin (if piped, e.g. `echo "$SECRET" |
+dbdr ...`).
+
+`--password-file=<path>` works on a dump, `restore` and `list-databases`.
+The file holds the password on one line; its trailing newline is removed
+and nothing else is. It must be readable by its owner only (`chmod 600`,
+or `defaultMode: 0400` on a mounted Kubernetes secret): a file that group
+or others can read is refused, as are a missing or empty file and a file
+with more than one line. `--password-file` together with `DBDR_PASSWORD`
+is refused. Unlike the environment variable, a password read from a file
+is not in the process environment (`/proc/<pid>/environ`, a container's
+inspect output).
 
 ## Flags
 
@@ -85,6 +100,8 @@ need to touch them):
 |---|---|
 | `--http-port` | HTTP(S) port for ClickHouse's `--format=native` raw data streaming (default `8443` with TLS, `8123` with `--tls=disable`); unused for Postgres, which streams over the same connection as everything else |
 | `--add-drop-statement` | Precede each `CREATE` with `DROP ... IF EXISTS` (default `false` -- see below) |
+| `--strict-schema` | Postgres: fail, before writing anything, if the database has objects a schema dump leaves out (see [Known limitations](#known-limitations)); by default they are listed by name and the dump goes on |
+| `--password-file` | Read the password from this file; see **Password** above |
 | `--split-insert-size` | Rows per multi-row `INSERT` statement; unset (or `0`) means single-row `INSERT`s, any positive value groups that many rows per statement |
 | `--data-compact` | `true` (default) = compact/machine-friendly single-line INSERTs, `false` = pretty/human-readable, one row per line |
 | `--rebuild-mv-data` | Leave out the data of materialized views and of the tables they write to, and let the views rebuild it on restore (default `false`: that data is dumped like any other table's -- see below) |
@@ -477,6 +494,30 @@ archive handles this itself; for an SQL file, detach the views first or
 dump with `--rebuild-mv-data`, which pairs with a schema loaded first --
 the views then fill their targets as the source rows arrive.
 
+## When to use `--format=sql`
+
+`--format=sql` is the default and the only format a person can read and
+edit. It is meant for small dumps, and for dumps that will be edited by
+hand:
+
+- **Size.** As a rule of thumb, use it up to about a million rows in a
+  database. Every value is formatted as text on the way out and parsed
+  again on the way in, so it is the slowest format in both directions.
+  Above that size use `--format=native` (same engine) or
+  `--format=portable` (either engine).
+- **`dbdr restore` does not load SQL data.** `--data` accepts a native
+  `.zip` or a portable `.dbdata`. A SQL data dump is replayed with
+  `clickhouse client --multiquery < dump.sql`. `dbdr restore --schema`
+  does apply a SQL schema file.
+- **Batch the rows.** Without `--split-insert-size` every row is its own
+  `INSERT`, and on ClickHouse each `INSERT` becomes a separate part on
+  disk; single-row statements replay more than a thousand times slower
+  than batches of 10,000. A dump that writes 100,000 rows or more of one
+  table as single-row statements prints a warning naming that table. The
+  default stays one row per statement, because such a file can be cut
+  and edited line by line.
+- **Postgres** has no SQL data path: use `native` or `portable`.
+
 ## Fastest dumps: `--format=native` and `dbdr restore`
 
 `--format=native` (with `--only=data`) writes each table's data in the target
@@ -831,6 +872,40 @@ table), and `DESCRIBE` confirmed the origin-marker mechanism recovered
   instead (unless `--rebuild-mv-data` leaves it out) (`INSERT INTO db.mv_name ...`, which
   ClickHouse routes to whatever internal storage is currently attached).
 
+### A dump taken while the database is written to (ClickHouse)
+
+ClickHouse gives dbdr no snapshot that spans queries, and dbdr does not
+pretend to one. A table is read by several queries (a row count, one
+pass to pick key ranges, then one query per range), and tables are read
+one after another. Each query sees the table as it is when that query
+runs. What that guarantees, and what it does not:
+
+- **One table, inserts only.** Every row that was in the table before
+  the dump started, and is still there when its range is read, is in the
+  dump exactly once: the ranges do not overlap, together they cover every
+  key, and a row does not change its key. A row inserted during the dump
+  is in the dump if its range had not been read yet, and absent
+  otherwise.
+- **One table, rows removed or rewritten.** Rows removed during the dump
+  by a mutation (`ALTER ... DELETE/UPDATE`), a lightweight `DELETE`, a
+  TTL, or a merge that collapses rows (`ReplacingMergeTree`,
+  `CollapsingMergeTree`, `SummingMergeTree`, `AggregatingMergeTree`) may
+  be present in one range and absent from another. The dump holds what
+  each range held at its own moment.
+- **Across tables.** Tables are not read at the same moment. A rollup (a
+  materialized view's target) can hold the contribution of rows its
+  source table's dump does not have, or lack that of rows it does have,
+  depending on which was read first.
+
+To get an exact copy, stop the writes for the length of the dump (pause
+the ingest, or dump a replica whose replication queue is stopped with
+`SYSTEM STOP FETCHES` / `SYSTEM STOP REPLICATION QUEUES`), and stop
+merges and TTL too (`SYSTEM STOP MERGES`, `SYSTEM STOP TTL MERGES`) if
+the tables collapse or expire rows. dbdr offers no flag for this: a time
+bound would need every table to have a column that orders its inserts,
+and ClickHouse has none of its own. After a dump taken during writes,
+compare counts on a quiet source and destination before relying on it.
+
 ## Data dump semantics (Postgres)
 
 - Plain views have no storage of their own and are never dumped with data.
@@ -842,8 +917,9 @@ table), and `DESCRIBE` confirmed the origin-marker mechanism recovered
   their own; their current counter value is captured and restored as
   part of the schema dump instead of as `--format=native` data -- see the
   same section above.
-- Foreign tables and standalone (not column-owned) sequences aren't
-  introspected yet -- see [Known limitations](#known-limitations).
+- Foreign tables, standalone (not column-owned) sequences and several
+  other kinds of object are not dumped; the dump names the ones the
+  source has -- see [Known limitations](#known-limitations).
 
 ## Large tables: `--fetch-batch-size` and `--fetch-retries`
 
@@ -900,6 +976,54 @@ regardless of streaming -- that's a property of the zip container format
 itself, not a sign that compression was deferred to the end; the actual
 per-chunk compression work happens as data streams in.
 
+## Format versions
+
+Every dump file dbdr writes says which version of its format it is, and
+which dbdr wrote it:
+
+| File | Where the version is |
+|---|---|
+| native archive (`.zip`) | the zip comment: `{"format":"dbdr-native","format_version":1,"dbdr_version":"v0.13.1"}` |
+| `.dbschema` | the JSON fields `format_version` and `dbdr_version` |
+| `.dbdata` | a header: the bytes `DBDR`, the version, the dbdr version |
+
+The current format version is **1** for all three. The promise:
+
+- A dbdr restores every format version up to its own, and files written
+  before versioning (v0.12 and earlier), which carry no version.
+- A dbdr refuses a file with a newer format version than it knows. The
+  check reads only the files, before the server is connected to, so
+  nothing has been changed when it refuses. Restore such a file with a
+  dbdr at least as new as the one that wrote it.
+- The format version goes up only when a dbdr that knows the old format
+  would read a new file wrongly or not at all. A new dbdr release does
+  not by itself change it.
+
+A native archive written by this version still restores with an older
+dbdr, which ignores the zip comment. `.dbdata` and `.dbschema` files
+written by this version need v0.13.1 or later to restore: an older dbdr
+does not know the `.dbdata` header. A same-engine schema file
+(`schema.sql`) is SQL text and carries no version.
+
+## Tested versions
+
+Every push runs `scripts/integration.sh`, real dumps and restores
+against real servers, on these images:
+
+| Engine | Image | In CI |
+|---|---|---|
+| ClickHouse | `clickhouse/clickhouse-server:26.10.40.7` | both jobs |
+| PostgreSQL 17 | `postgres:17.10-alpine` | job "integration (shop fixture round trips)" |
+| PostgreSQL 18 with pgvector 0.8.1 | `pgvector/pgvector:0.8.1-pg18` | job "integration (PostgreSQL 18 with pgvector)" |
+
+A `vector` column and its `hnsw` index restore with identical checksums
+in the native format, once the extension exists at the destination:
+dbdr does not dump `CREATE EXTENSION` (see Known limitations), so create
+the database and the extension there first. The portable format has no
+vector type and carries the column as text, with a warning. Other
+versions are not tested; the oldest ClickHouse dbdr has been run against
+by hand is 24.8.
+
 ## Known limitations
 
 - Named `Tuple` columns are formatted from a Go map, so element order in
@@ -928,8 +1052,28 @@ per-chunk compression work happens as data streams in.
   isn't implemented yet -- `Dump()` returns a clear error if you ask for
   it without `--only=schema`. Use `--format=native` (paired with
   `--only=schema`) in the meantime.
-- **Postgres:** foreign tables and standalone (not column-owned)
-  sequences aren't introspected or dumped.
+- **Postgres: objects a schema dump leaves out.** A schema dump writes
+  tables (with their columns, defaults, generated and identity columns,
+  primary keys, unique, check and foreign-key constraints, indexes,
+  partitioning and inheritance), views, materialized views, and the
+  sequences that columns own. It does **not** write:
+  - extensions (`CREATE EXTENSION`), and so the types they bring;
+  - functions, procedures and aggregates;
+  - triggers;
+  - standalone sequences (not owned by a column);
+  - enum, domain, range and composite types;
+  - row-level security policies;
+  - foreign tables;
+  - grants (`GRANT ... ON`), and ownership: every object is created as
+    the role that runs the restore.
+
+  A table that uses a left-out type cannot be created until that type
+  exists at the destination. Every dump counts these objects: each kind
+  that the source has is printed on the terminal and written into the
+  schema file's header, with every object by name. `--strict-schema`
+  makes their presence an error, and nothing is written. Until dbdr
+  dumps them (issue #23), `pg_dump --schema-only` is the way to carry
+  them.
 - **Postgres:** `--format=native` chunking splits on the table's primary
   key (or first usable unique index) only; a table with neither falls
   back to a single unchunked fetch, same tradeoff as ClickHouse's
