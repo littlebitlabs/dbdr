@@ -25,6 +25,7 @@ tested). Each bug also has a GitHub issue.
 | 16 | [#20](https://github.com/littlebitlabs/dbdr/issues/20) | A partitioned Postgres table is dumped twice and restored unpartitioned | fixed (v0.11.1) | [research](0016-postgres-partitioned-tables-research.md) | [design](0016-postgres-partitioned-tables-design.md) |
 | 17 | [#41](https://github.com/littlebitlabs/dbdr/issues/41) | A Postgres generated column is dumped as a `DEFAULT`, and its table cannot be restored | fixed (v0.12.1) | [research](0017-postgres-generated-columns-research.md) | [design](0017-postgres-generated-columns-design.md) |
 | 18 | [#42](https://github.com/littlebitlabs/dbdr/issues/42) | A Postgres schema with a foreign-key cycle cannot be restored | fixed (v0.12.1) | [research](0018-postgres-foreign-key-cycle-research.md) | [design](0018-postgres-foreign-key-cycle-design.md) |
+| 19 | [#44](https://github.com/littlebitlabs/dbdr/issues/44) | A Postgres dump taken by a role under row-level security holds only the rows its policies allow, and exits 0 | open; design not approved | [research](0019-postgres-row-level-security-research.md) | [design](0019-postgres-row-level-security-design.md) |
 
 Bugs 1 to 4 were found on 2026-11-27, while every transcript in the
 `book/` was checked against real ClickHouse 26.6 and Postgres 16
