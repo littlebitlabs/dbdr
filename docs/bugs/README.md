@@ -16,13 +16,15 @@ tested). Each bug also has a GitHub issue.
 | 7 | [#7](https://github.com/littlebitlabs/dbdr/issues/7) | Security: Postgres TLS silently falls back to plain text and never verifies the certificate | fixed | [research](0007-postgres-sslmode-prefer-research.md) | [design](0007-postgres-sslmode-prefer-design.md) |
 | 8 | [#8](https://github.com/littlebitlabs/dbdr/issues/8) | Security: dump files are created readable by every local user (0644) | fixed | [research](0008-dump-files-world-readable-research.md) | [design](0008-dump-files-world-readable-design.md) |
 | 9 | [#13](https://github.com/littlebitlabs/dbdr/issues/13) | Security: releases are built with an unsupported Go (1.25.3) and outdated dependencies; 55 known vulnerabilities in the shipped binary | fixed (v0.10.1) | [research](0009-vulnerable-toolchain-and-dependencies-research.md) | [design](0009-vulnerable-toolchain-and-dependencies-design.md) |
-| 10 | [#14](https://github.com/littlebitlabs/dbdr/issues/14) | A retried native load stores the rows twice | fixed, not yet released | [research](0010-retried-native-load-doubles-rows-research.md) | [design](0010-retried-native-load-doubles-rows-design.md) |
-| 11 | [#15](https://github.com/littlebitlabs/dbdr/issues/15) | A native fetch trusts HTTP 200, and retries failures the server reported | fixed, not yet released | [research](0011-native-fetch-trusts-http-200-research.md) | [design](0011-native-fetch-trusts-http-200-design.md) |
-| 12 | [#16](https://github.com/littlebitlabs/dbdr/issues/16) | Chunked dumps skip rows whose leading key is NULL | fixed, not yet released | [research](0012-null-leading-key-rows-skipped-research.md) | [design](0012-null-leading-key-rows-skipped-design.md) |
-| 13 | [#17](https://github.com/littlebitlabs/dbdr/issues/17) | Materialized-view target tables restore short by default, and doubled with `--dump-mv-data` | fixed, not yet released | [research](0013-materialized-view-targets-lost-or-doubled-research.md) | [design](0013-materialized-view-targets-lost-or-doubled-design.md) |
-| 14 | [#18](https://github.com/littlebitlabs/dbdr/issues/18) | A native dump holds a whole range, or a whole table, in memory | fixed, not yet released | [research](0014-native-dump-memory-unbounded-research.md) | [design](0014-native-dump-memory-unbounded-design.md) |
-| 15 | [#19](https://github.com/littlebitlabs/dbdr/issues/19) | A same-engine restore ignores `--database` and appends to existing rows | fixed, not yet released | [research](0015-same-engine-restore-destination-research.md) | [design](0015-same-engine-restore-destination-design.md) |
-| 16 | [#20](https://github.com/littlebitlabs/dbdr/issues/20) | A partitioned Postgres table is dumped twice and restored unpartitioned | fixed, not yet released | [research](0016-postgres-partitioned-tables-research.md) | [design](0016-postgres-partitioned-tables-design.md) |
+| 10 | [#14](https://github.com/littlebitlabs/dbdr/issues/14) | A retried native load stores the rows twice | fixed (v0.11.1) | [research](0010-retried-native-load-doubles-rows-research.md) | [design](0010-retried-native-load-doubles-rows-design.md) |
+| 11 | [#15](https://github.com/littlebitlabs/dbdr/issues/15) | A native fetch trusts HTTP 200, and retries failures the server reported | fixed (v0.11.1) | [research](0011-native-fetch-trusts-http-200-research.md) | [design](0011-native-fetch-trusts-http-200-design.md) |
+| 12 | [#16](https://github.com/littlebitlabs/dbdr/issues/16) | Chunked dumps skip rows whose leading key is NULL | fixed (v0.11.1) | [research](0012-null-leading-key-rows-skipped-research.md) | [design](0012-null-leading-key-rows-skipped-design.md) |
+| 13 | [#17](https://github.com/littlebitlabs/dbdr/issues/17) | Materialized-view target tables restore short by default, and doubled with `--dump-mv-data` | fixed (v0.11.1) | [research](0013-materialized-view-targets-lost-or-doubled-research.md) | [design](0013-materialized-view-targets-lost-or-doubled-design.md) |
+| 14 | [#18](https://github.com/littlebitlabs/dbdr/issues/18) | A native dump holds a whole range, or a whole table, in memory | fixed (v0.11.1) | [research](0014-native-dump-memory-unbounded-research.md) | [design](0014-native-dump-memory-unbounded-design.md) |
+| 15 | [#19](https://github.com/littlebitlabs/dbdr/issues/19) | A same-engine restore ignores `--database` and appends to existing rows | fixed (v0.11.1) | [research](0015-same-engine-restore-destination-research.md) | [design](0015-same-engine-restore-destination-design.md) |
+| 16 | [#20](https://github.com/littlebitlabs/dbdr/issues/20) | A partitioned Postgres table is dumped twice and restored unpartitioned | fixed (v0.11.1) | [research](0016-postgres-partitioned-tables-research.md) | [design](0016-postgres-partitioned-tables-design.md) |
+| 17 | [#41](https://github.com/littlebitlabs/dbdr/issues/41) | A Postgres generated column is dumped as a `DEFAULT`, and its table cannot be restored | open, design awaiting approval | [research](0017-postgres-generated-columns-research.md) | [design](0017-postgres-generated-columns-design.md) |
+| 18 | [#42](https://github.com/littlebitlabs/dbdr/issues/42) | A Postgres schema with a foreign-key cycle cannot be restored | open, design awaiting approval | [research](0018-postgres-foreign-key-cycle-research.md) | [design](0018-postgres-foreign-key-cycle-design.md) |
 
 Bugs 1 to 4 were found on 2026-11-27, while every transcript in the
 `book/` was checked against real ClickHouse 26.6 and Postgres 16
@@ -45,3 +47,7 @@ implemented and checked on 2026-12-24 by `go test ./...` and by
 16 of its cases on the same two server versions. Each design note ends
 with an "As implemented" section that lists where the code differs from
 the design and what was not tested.
+
+Bugs 17 and 18 were found on 2026-12-25 by reading the code while a
+list of requested features was checked against it, and reproduced the
+same day against PostgreSQL 18.7.
