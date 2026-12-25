@@ -169,6 +169,9 @@ func (d *Dumper) Dump(ctx context.Context, w io.Writer, cfg *config.Config) erro
 	if err != nil {
 		return fmt.Errorf("clickhouse: introspect database %q: %w", cfg.Database, err)
 	}
+	if entities, err = applyTableFilter(entities, cfg, !cfg.DataOnly); err != nil {
+		return err
+	}
 	if len(entities) == 0 {
 		fmt.Fprintf(w, "-- dbdr: ClickHouse dump of database %q\n", cfg.Database)
 		fmt.Fprintf(w, "-- database %q has no tables, views, or dictionaries\n", cfg.Database)

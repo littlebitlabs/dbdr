@@ -7,6 +7,8 @@ import (
 	"os"
 	"strings"
 	"time"
+
+	"github.com/littlebitlabs/dbdr/internal/tablefilter"
 )
 
 // DatabaseType identifies which target database engine a dump run is for.
@@ -84,6 +86,10 @@ type Config struct {
 	DumpMVData       bool
 	AddDropStatement bool
 
+	// Tables is --include-table / --exclude-table: which tables a dump
+	// holds, or a restore loads. nil keeps every table.
+	Tables *tablefilter.Filter
+
 	// StrictSchema is --strict-schema: a schema dump fails, before it
 	// writes anything, if the source has objects it would leave out.
 	StrictSchema   bool
@@ -160,6 +166,8 @@ func Parse(args []string) (*Config, error) {
 	fs.IntVar(&fetchRetries, "fetch-retries", 0, "Retry attempts per chunk on a transient network/connection error before giving up (default 5)")
 
 	passwordFile := RegisterPasswordFileFlag(fs)
+
+	tableFilter := RegisterTableFilterFlags(fs)
 
 	var strictSchema bool
 	fs.BoolVar(&strictSchema, "strict-schema", false, "Postgres: fail, before writing anything, if the database has objects a schema dump leaves out (extensions, functions, triggers, types, policies, grants, owners, ...); by default they are listed and the dump goes on")
@@ -274,6 +282,9 @@ func Parse(args []string) (*Config, error) {
 	cfg.DumpMVData = dumpMVData && !rebuildMVData
 	cfg.AddDropStatement = addDropStatement
 	cfg.StrictSchema = strictSchema
+	if cfg.Tables, err = tableFilter(); err != nil {
+		return nil, err
+	}
 
 	cfg.FetchBatchSize = fetchBatchSize
 	if cfg.FetchBatchSize == 0 {
@@ -484,6 +495,13 @@ Advanced (long form only -- these have sensible defaults, most runs never
 need to touch them):
   --add-drop-statement     Precede each CREATE with DROP ... IF EXISTS (default false:
                            CREATE fails loudly on a conflict instead of silently replacing it)
+  --include-table          Dump only the tables (and views) whose name matches this
+                           shell pattern; repeatable, or comma-separated. On Postgres
+                           a pattern is matched against "schema.table" and "table".
+                           A pattern that matches nothing is an error
+  --exclude-table          Leave out the tables (and views) whose name matches; same
+                           patterns. What is left out is listed. A schema dump is
+                           refused if something kept depends on something left out
   --strict-schema          Postgres: fail, before writing anything, if the database has
                            objects a schema dump leaves out (extensions, functions,
                            triggers, standalone sequences, types, policies, foreign
@@ -552,4 +570,26 @@ Examples:
   dbdr restore -un=default -hn=10.0.0.6 \
     --schema=schema.sql --data=native_dump.zip
 `)
+}
+
+// stringList collects the values of a flag that may be given several
+// times.
+type stringList []string
+
+func (l *stringList) String() string { return strings.Join(*l, ",") }
+
+func (l *stringList) Set(v string) error {
+	*l = append(*l, v)
+	return nil
+}
+
+// RegisterTableFilterFlags adds --include-table and --exclude-table to
+// fs and returns a function that builds the filter once fs is parsed.
+func RegisterTableFilterFlags(fs *flag.FlagSet) func() (*tablefilter.Filter, error) {
+	var include, exclude stringList
+	fs.Var(&include, "include-table", "Keep only the tables whose name matches this shell pattern (repeatable, or comma-separated); a pattern that matches nothing is an error")
+	fs.Var(&exclude, "exclude-table", "Leave out the tables whose name matches this shell pattern (repeatable, or comma-separated)")
+	return func() (*tablefilter.Filter, error) {
+		return tablefilter.New(include, exclude)
+	}
 }

@@ -1,0 +1,75 @@
+package postgres
+
+import (
+	"fmt"
+	"os"
+	"sort"
+	"strings"
+
+	"github.com/littlebitlabs/dbdr/internal/config"
+)
+
+// applyTableFilter returns the entities --include-table and
+// --exclude-table keep, and says on the terminal which were left out
+// (issue #27). A pattern is matched against "schema.table" and "table".
+// A sequence a column owns is not named by itself: it stays or goes with
+// its table.
+//
+// An include pattern that matches nothing in this database is an error.
+// So is, when the run writes the schema, a kept object that depends on
+// one that was left out -- a view over it, a foreign key to it, a
+// partition of it: the schema file would not apply. A data-only run has
+// no such rule.
+func applyTableFilter(entities []*entity, cfg *config.Config, writesSchema bool) ([]*entity, error) {
+	f := cfg.Tables
+	if !f.Active() {
+		return entities, nil
+	}
+	f.Reset()
+
+	left := map[string]bool{}
+	for _, e := range entities {
+		if e.Kind != kindSequence && !f.Keep(e.key(), e.Name) {
+			left[e.key()] = true
+		}
+	}
+	if err := f.UnmatchedError(fmt.Sprintf("database %q", cfg.Database)); err != nil {
+		return nil, err
+	}
+
+	var kept []*entity
+	for _, e := range entities {
+		switch {
+		case left[e.key()]:
+		case e.Kind == kindSequence && left[e.SeqOwnerSchema+"."+e.SeqOwnerTable]:
+		default:
+			kept = append(kept, e)
+		}
+	}
+
+	if writesSchema {
+		var broken []string
+		for _, e := range kept {
+			for dep := range e.dependsOn {
+				if left[dep] {
+					broken = append(broken, fmt.Sprintf("%s %s depends on %s", strings.ToLower(entityLabel(e)), e.key(), dep))
+				}
+			}
+		}
+		if len(broken) > 0 {
+			sort.Strings(broken)
+			return nil, fmt.Errorf("--include-table/--exclude-table: in database %q, %s, which is left out. Leave out the dependent object as well, or keep what it depends on; nothing was written",
+				cfg.Database, strings.Join(broken, "; "))
+		}
+	}
+
+	if len(left) > 0 {
+		names := make([]string, 0, len(left))
+		for n := range left {
+			names = append(names, n)
+		}
+		sort.Strings(names)
+		fmt.Fprintf(os.Stderr, "left out by --include-table/--exclude-table (%d): %s\n", len(names), strings.Join(names, ", "))
+	}
+	return kept, nil
+}

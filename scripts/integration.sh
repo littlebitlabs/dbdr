@@ -28,6 +28,7 @@
 #        pg-password-file                              (issue #26)
 #        pg-left-out                                   (issue #39)
 #        ch-writes-during-dump                         (issue #25)
+#        table-filter                                  (issue #27)
 #        pg-vector   (needs pgvector in the Postgres image; issue #32)
 #
 # Environment overrides:
@@ -65,14 +66,14 @@ CASES=()
 for arg in "$@"; do
   case "$arg" in
     --keep) KEEP=1 ;;
-    -h|--help) sed -n '2,44p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,45p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) CASES+=("$arg") ;;
   esac
 done
 ALL_CASES=(ch-sql ch-native ch-portable-ch ch-portable-pg pg-native pg-portable-pg pg-portable-ch
   ch-native-memory ch-native-failed-read ch-null-key pg-null-key ch-native-faults
   ch-mv-history ch-restore-beside pg-restore-beside pg-partitions
-  pg-generated pg-fk-cycle pg-password-file pg-left-out ch-writes-during-dump pg-vector)
+  pg-generated pg-fk-cycle pg-password-file pg-left-out ch-writes-during-dump table-filter pg-vector)
 [ ${#CASES[@]} -eq 0 ] && CASES=("${ALL_CASES[@]}")
 for c in "${CASES[@]}"; do
   [[ " ${ALL_CASES[*]} " == *" $c "* ]] || { echo "unknown case: $c" >&2; exit 2; }
@@ -987,6 +988,106 @@ SQL
   expect_eq "ch-writes-during-dump (rows from before the dump: all, once; no row twice; total between before and after)" \
     "$before $before 1 1 1" "$got"
   echo "ok   ch-writes-during-dump ($before rows before, $after after, $(ch_q dbdr-it-ch-dst "SELECT count() FROM it_live.ev") in the dump)"
+}
+
+# Issue #27: --include-table and --exclude-table, on a dump and on a
+# restore, on both engines. What is left out is named; an include
+# pattern that matches nothing is an error; a schema dump that keeps a
+# view while leaving out a table it reads or writes is refused; one
+# table of an archive can be restored alone, and a materialized view
+# does not fire while it is.
+case_table-filter() {
+  ch_fresh it_filter
+  ch_multi dbdr-it-ch-src <<'SQL'
+CREATE TABLE it_filter.orders (id UInt32, day Date, qty UInt32) ENGINE = MergeTree ORDER BY id;
+CREATE TABLE it_filter.scratch (id UInt32) ENGINE = MergeTree ORDER BY id;
+CREATE TABLE it_filter.daily (day Date, qty UInt64) ENGINE = SummingMergeTree ORDER BY day;
+CREATE MATERIALIZED VIEW it_filter.daily_mv TO it_filter.daily AS SELECT day, sum(qty) AS qty FROM it_filter.orders GROUP BY day;
+INSERT INTO it_filter.orders SELECT number, toDate('2026-01-01') + number % 30, number % 9 FROM numbers(50000);
+INSERT INTO it_filter.scratch SELECT number FROM numbers(1000);
+SQL
+  local q="SELECT (SELECT count() FROM it_filter.orders), (SELECT sum(qty) FROM it_filter.orders), (SELECT sum(qty) FROM it_filter.daily)"
+  local want; want="$(ch_q dbdr-it-ch-src "$q")"
+
+  # A dump without the scratch table.
+  dbdr_ch_src -db=it_filter --only=schema --exclude-table=scratch -o="$WORK/f.sql" 2>"$WORK/f.err"
+  grep -qF "left out by --include-table/--exclude-table (1): it_filter.scratch" "$WORK/f.err" \
+    || { echo "FAIL table-filter: the dump did not name what it left out" >&2; cat "$WORK/f.err" >&2; return 1; }
+  dbdr_ch_src -db=it_filter --only=data -fmt=native --exclude-table='scr*' -o="$WORK/f.zip"
+  restore_ch_dst -s="$WORK/f.sql" -d="$WORK/f.zip"
+  compare "table-filter (clickhouse, dump without scratch)" "$want" "$(ch_q dbdr-it-ch-dst "$q")"
+  expect_eq "table-filter (clickhouse, scratch is not at the destination)" "0" \
+    "$(ch_q dbdr-it-ch-dst "SELECT count() FROM system.tables WHERE database = 'it_filter' AND name = 'scratch'")"
+
+  expect_fail "table-filter (include pattern that matches nothing)" 'no table in database "it_filter" matches nope' \
+    dbdr_ch_src -db=it_filter --only=schema --include-table=orders,nope -o="$WORK/f2.sql"
+  expect_fail "table-filter (a view kept, its target left out)" "daily_mv (MaterializedView) depends on daily" \
+    dbdr_ch_src -db=it_filter --only=schema --exclude-table=daily -o="$WORK/f2.sql"
+  expect_fail "table-filter (a view kept, its source left out)" "daily_mv (MaterializedView) depends on orders" \
+    dbdr_ch_src -db=it_filter --exclude-table=orders -o="$WORK/f2.sql"
+
+  # One table of a full archive, restored alone: the view must not fire.
+  dbdr_ch_src -db=it_filter --only=schema -o="$WORK/full.sql"
+  dbdr_ch_src -db=it_filter --only=data -fmt=native -o="$WORK/full.zip"
+  ch_q dbdr-it-ch-dst "DROP DATABASE it_filter SYNC"
+  restore_ch_dst -s="$WORK/full.sql"
+  restore_ch_dst -d="$WORK/full.zip" --include-table=orders 2>"$WORK/f.err"
+  grep -qF "it_filter.daily" "$WORK/f.err" && grep -qF "it_filter.scratch" "$WORK/f.err" \
+    || { echo "FAIL table-filter: the restore did not name what it left out" >&2; cat "$WORK/f.err" >&2; return 1; }
+  expect_eq "table-filter (clickhouse, one table restored alone; its view did not fire)" "50000 0 0" \
+    "$(ch_q dbdr-it-ch-dst "SELECT (SELECT count() FROM it_filter.orders), (SELECT count() FROM it_filter.daily), (SELECT count() FROM it_filter.scratch)" | tr '\t' ' ')"
+  # ...and the rest afterwards, without doubling.
+  restore_ch_dst -d="$WORK/full.zip" --exclude-table=orders
+  compare "table-filter (clickhouse, the rest restored afterwards)" "$want" "$(ch_q dbdr-it-ch-dst "$q")"
+  expect_fail "table-filter (restore: include pattern that matches nothing)" "matches nope" \
+    restore_ch_dst -d="$WORK/full.zip" --include-table=nope --append
+  expect_fail "table-filter (restore: filter with a same-engine schema file)" "cannot be applied to a same-engine schema file" \
+    restore_ch_dst -s="$WORK/full.sql" -d="$WORK/full.zip" --include-table=orders
+
+  # Postgres: schemas, a sequence that goes with its table, a foreign key.
+  pg_fresh it_filter
+  pg_load dbdr-it-pg-src it_filter <<'SQL'
+CREATE SCHEMA audit;
+CREATE TABLE orders (id int GENERATED ALWAYS AS IDENTITY PRIMARY KEY, qty int NOT NULL);
+CREATE TABLE items (id serial PRIMARY KEY, order_id int NOT NULL REFERENCES orders(id));
+CREATE TABLE scratch (id serial PRIMARY KEY, v text);
+CREATE TABLE audit.orders (id int PRIMARY KEY, note text);
+INSERT INTO orders (qty) SELECT g % 5 FROM generate_series(1, 3000) g;
+INSERT INTO items (order_id) SELECT 1 + g % 3000 FROM generate_series(1, 9000) g;
+INSERT INTO scratch (v) SELECT 'x' FROM generate_series(1, 100);
+INSERT INTO audit.orders SELECT g, 'n' FROM generate_series(1, 50) g;
+SQL
+  local pq="SELECT (SELECT count(*) || ' ' || sum(qty) FROM orders) || ' ' || (SELECT count(*) || ' ' || sum(order_id) FROM items) || ' ' || (SELECT count(*) FROM audit.orders)"
+  local pwant; pwant="$(pg_q dbdr-it-pg-src it_filter "$pq")"
+  dbdr_pg_src -db=it_filter --only=schema --exclude-table=scratch -o="$WORK/pf.sql" 2>"$WORK/pf.err"
+  grep -qF "left out by --include-table/--exclude-table (1): public.scratch" "$WORK/pf.err" \
+    || { echo "FAIL table-filter: the postgres dump did not name what it left out" >&2; cat "$WORK/pf.err" >&2; return 1; }
+  dbdr_pg_src -db=it_filter --only=data -fmt=native --exclude-table=scratch -o="$WORK/pf.zip"
+  restore_pg_dst -s="$WORK/pf.sql" -d="$WORK/pf.zip"
+  compare "table-filter (postgres, dump without scratch)" "$pwant" "$(pg_q dbdr-it-pg-dst it_filter "$pq")"
+  expect_eq "table-filter (postgres, neither scratch nor its sequence is at the destination)" "0" \
+    "$(pg_q dbdr-it-pg-dst it_filter "SELECT count(*) FROM pg_class WHERE relname LIKE 'scratch%'")"
+  expect_fail "table-filter (postgres, a foreign key to a table left out)" "table public.items depends on public.orders" \
+    dbdr_pg_src -db=it_filter --only=schema --exclude-table=public.orders -o="$WORK/pf2.sql"
+
+  # One schema's table out of a full archive; a bare name means every schema.
+  dbdr_pg_src -db=it_filter --only=schema -o="$WORK/pfull.sql"
+  dbdr_pg_src -db=it_filter --only=data -fmt=native -o="$WORK/pfull.zip"
+  pg_q dbdr-it-pg-dst postgres "DROP DATABASE it_filter WITH (FORCE)" >/dev/null
+  restore_pg_dst -s="$WORK/pfull.sql"
+  restore_pg_dst -d="$WORK/pfull.zip" --include-table='audit.*'
+  expect_eq "table-filter (postgres, one schema's table restored alone)" "0 0 50" \
+    "$(pg_q dbdr-it-pg-dst it_filter "SELECT (SELECT count(*) FROM orders) || ' ' || (SELECT count(*) FROM items) || ' ' || (SELECT count(*) FROM audit.orders)")"
+  restore_pg_dst -d="$WORK/pfull.zip" --include-table=orders,items --exclude-table='audit.*'
+  compare "table-filter (postgres, the rest restored afterwards)" "$pwant" "$(pg_q dbdr-it-pg-dst it_filter "$pq")"
+
+  # Portable, across engines: the scratch table is left out of the load.
+  dbdr_pg_src -db=it_filter --only=schema -fmt=portable --include-table=public.orders,scratch -o="$WORK/pf.dbschema" 2>/dev/null
+  dbdr_pg_src -db=it_filter --only=data -fmt=portable --include-table=public.orders,scratch -o="$WORK/pf.dbdata" 2>/dev/null
+  ch_q dbdr-it-ch-dst "DROP DATABASE IF EXISTS it_filter SYNC"
+  restore_ch_dst -s="$WORK/pf.dbschema" -d="$WORK/pf.dbdata" --exclude-table=scratch
+  expect_eq "table-filter (portable to clickhouse, scratch left out on restore)" "3000 1" \
+    "$(ch_q dbdr-it-ch-dst "SELECT (SELECT count() FROM it_filter.orders), (SELECT count() FROM system.tables WHERE database = 'it_filter')" | tr '\t' ' ')"
 }
 
 # Issue #32: a pgvector column, with an index on it. dbdr does not dump

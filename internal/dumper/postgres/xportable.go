@@ -34,10 +34,15 @@ const bufSize = 1 << 20 // 1 MiB
 // include -- same shared filtering entity.hasData() already does for
 // --format=native: views/matviews/sequences are skipped (with a warning
 // for views/matviews; sequences have no row data of their own).
-func portableTables(ctx context.Context, conn *pgx.Conn, database string) ([]*entity, error) {
+func portableTables(ctx context.Context, conn *pgx.Conn, cfg *config.Config) ([]*entity, error) {
 	entities, err := introspect(ctx, conn)
 	if err != nil {
-		return nil, fmt.Errorf("postgres: introspect database %q: %w", database, err)
+		return nil, fmt.Errorf("postgres: introspect database %q: %w", cfg.Database, err)
+	}
+	// The portable format carries tables only, so nothing kept can
+	// depend on something left out.
+	if entities, err = applyTableFilter(entities, cfg, false); err != nil {
+		return nil, err
 	}
 	var tables []*entity
 	for _, e := range entities {
@@ -107,7 +112,7 @@ func (d *Dumper) DumpPortableSchema(ctx context.Context, w io.Writer, cfg *confi
 	if err != nil {
 		return err
 	}
-	tables, err := portableTables(ctx, conn, cfg.Database)
+	tables, err := portableTables(ctx, conn, cfg)
 	if err != nil {
 		return err
 	}
@@ -132,7 +137,7 @@ func (d *Dumper) DumpPortableData(ctx context.Context, outputBase string, cfg *c
 	if err != nil {
 		return nil, err
 	}
-	tables, err := portableTables(ctx, conn, cfg.Database)
+	tables, err := portableTables(ctx, conn, cfg)
 	if err != nil {
 		return nil, err
 	}
@@ -502,6 +507,13 @@ func (d *Dumper) LoadPortableData(ctx context.Context, cfg *config.Config, r io.
 		schemaName, tableName, ok := strings.Cut(name, ".")
 		if !ok {
 			schemaName, tableName = "public", name
+		}
+		if !cfg.Tables.Keep(name, tableName) {
+			if err := pr.SkipTable(cols); err != nil {
+				return fmt.Errorf("postgres: skip table %q: %w", name, err)
+			}
+			fmt.Fprintf(os.Stderr, "  %s: left out by --include-table/--exclude-table\n", name)
+			continue
 		}
 		colNames := make([]string, len(cols))
 		for i, c := range cols {

@@ -22,6 +22,7 @@ import (
 	"github.com/littlebitlabs/dbdr/internal/formatver"
 	"github.com/littlebitlabs/dbdr/internal/portable"
 	"github.com/littlebitlabs/dbdr/internal/schema"
+	"github.com/littlebitlabs/dbdr/internal/tablefilter"
 )
 
 // restoreArgs holds the parsed flags for the `dbdr restore` subcommand.
@@ -45,6 +46,10 @@ type restoreArgs struct {
 	// Append allows loading a native archive into tables that already
 	// hold rows. Without it such a restore is refused (bug 0015).
 	Append bool
+
+	// Tables is --include-table / --exclude-table: which of the
+	// archive's tables are loaded.
+	Tables *tablefilter.Filter
 }
 
 func runRestore(args []string) error {
@@ -73,6 +78,7 @@ func runRestore(args []string) error {
 		DatabaseType: rargs.DatabaseType,
 		FetchRetries: rargs.FetchRetries,
 		Database:     rargs.Database,
+		Tables:       rargs.Tables,
 	}
 
 	// An interrupt cancels the context rather than killing the process, so
@@ -103,6 +109,12 @@ func runRestore(args []string) error {
 		}
 	}
 
+	// A same-engine schema file is SQL text; dbdr applies it statement
+	// by statement and cannot leave a table out of it.
+	if rargs.Tables.Active() && rargs.SchemaPath != "" && !portableSchema {
+		return fmt.Errorf("--include-table/--exclude-table cannot be applied to a same-engine schema file (%s is SQL text, applied whole). Restore the schema without them, or dump it with them, and use them on --data", rargs.SchemaPath)
+	}
+
 	// Every file is asked for its format version before the server is
 	// connected to: a file from a newer dbdr is refused while nothing
 	// has been changed yet (issue #33).
@@ -131,6 +143,9 @@ func runRestore(args []string) error {
 			if err != nil {
 				return err
 			}
+			if err := filterPortableSchema(db, rargs.Tables, rargs.SchemaPath); err != nil {
+				return err
+			}
 			portableDB = db
 			if connCfg.Database == "" {
 				connCfg.Database = db.Name
@@ -157,7 +172,14 @@ func runRestore(args []string) error {
 			if portableDB != nil {
 				tables = portableDB.Tables
 			}
+			rargs.Tables.Reset()
 			if err := restorePortableData(ctx, d, connCfg, rargs.DataPath, tables); err != nil {
+				return err
+			}
+			// With a schema file the patterns were checked against it
+			// before anything changed; without one, only the data can
+			// say whether each pattern found its table.
+			if err := rargs.Tables.UnmatchedError(rargs.DataPath); err != nil {
 				return err
 			}
 		} else {
@@ -307,6 +329,17 @@ func restoreData(ctx context.Context, d dumper.Dumper, cfg *config.Config, zipPa
 	if err := retargetEntries(entries, database, zipPath); err != nil {
 		return err
 	}
+	// The whole archive, before --include-table/--exclude-table: the
+	// load guard below goes by what the archive holds, not by what this
+	// run loads. A view whose target's rows are in the archive stays
+	// detached while its source is loaded, also when the target itself
+	// is left out of this run -- so loading one table changes that table
+	// only, and the target can be loaded from the archive later without
+	// doubling.
+	archive := entries
+	if entries, err = filterNativeEntries(entries, cfg.Tables, cfg.DatabaseType, zipPath); err != nil {
+		return err
+	}
 
 	if rc, ok := d.(dumper.RowChecker); ok && !appendRows {
 		if err := checkTablesEmpty(ctx, rc, cfg, entries); err != nil {
@@ -315,8 +348,8 @@ func restoreData(ctx context.Context, d dumper.Dumper, cfg *config.Config, zipPa
 	}
 
 	if guard, ok := d.(dumper.LoadGuard); ok {
-		refs := make([]dumper.TableRef, len(entries))
-		for i, e := range entries {
+		refs := make([]dumper.TableRef, len(archive))
+		for i, e := range archive {
 			refs[i] = dumper.TableRef{Database: e.Database, Table: e.Table}
 		}
 		after, gerr := guard.BeforeLoad(ctx, cfg, refs)
@@ -352,6 +385,82 @@ func restoreData(ctx context.Context, d dumper.Dumper, cfg *config.Config, zipPa
 		fmt.Fprintf(os.Stderr, " done in %s\n", time.Since(fStart).Round(time.Millisecond))
 	}
 	fmt.Fprintf(os.Stderr, "done in %s\n", time.Since(start).Round(time.Millisecond))
+	return nil
+}
+
+// tableNames is the spellings of a table's name that --include-table and
+// --exclude-table are matched against. A Postgres table is known as
+// "schema.table" and can also be named by "table" alone.
+func tableNames(schemaName, table string, engine config.DatabaseType) []string {
+	if engine == config.Postgres {
+		if schemaName == "" {
+			if s, t, ok := strings.Cut(table, "."); ok {
+				schemaName, table = s, t
+			}
+		}
+		if schemaName != "" {
+			return []string{schemaName + "." + table, table}
+		}
+	}
+	return []string{table}
+}
+
+// filterNativeEntries returns the archive entries --include-table and
+// --exclude-table keep, and says which were left out. An include pattern
+// that matches no entry is an error, before anything is loaded.
+func filterNativeEntries(entries []nativeEntry, f *tablefilter.Filter, engine config.DatabaseType, zipPath string) ([]nativeEntry, error) {
+	if !f.Active() {
+		return entries, nil
+	}
+	f.Reset()
+	var kept []nativeEntry
+	var left []string
+	for _, e := range entries {
+		if f.Keep(tableNames("", e.Table, engine)...) {
+			kept = append(kept, e)
+		} else {
+			left = append(left, e.Database+"."+e.Table)
+		}
+	}
+	if err := f.UnmatchedError(zipPath); err != nil {
+		return nil, err
+	}
+	if len(left) > 0 {
+		fmt.Fprintf(os.Stderr, "left out by --include-table/--exclude-table (%d): %s\n", len(left), strings.Join(left, ", "))
+	}
+	if len(kept) == 0 {
+		return nil, fmt.Errorf("--exclude-table leaves nothing of %s to load", zipPath)
+	}
+	return kept, nil
+}
+
+// filterPortableSchema removes from db the tables --include-table and
+// --exclude-table leave out, and says which they were.
+func filterPortableSchema(db *schema.Database, f *tablefilter.Filter, path string) error {
+	if !f.Active() {
+		return nil
+	}
+	f.Reset()
+	var kept []schema.Table
+	var left []string
+	for _, t := range db.Tables {
+		names := []string{t.Name}
+		if t.Schema != "" {
+			names = []string{t.Schema + "." + t.Name, t.Name}
+		}
+		if f.Keep(names...) {
+			kept = append(kept, t)
+		} else {
+			left = append(left, t.Name)
+		}
+	}
+	if err := f.UnmatchedError(path); err != nil {
+		return err
+	}
+	if len(left) > 0 {
+		fmt.Fprintf(os.Stderr, "left out by --include-table/--exclude-table (%d): %s\n", len(left), strings.Join(left, ", "))
+	}
+	db.Tables = kept
 	return nil
 }
 
@@ -605,6 +714,8 @@ func parseRestoreArgs(args []string) (*restoreArgs, error) {
 	var fetchRetries int
 	fs.IntVar(&fetchRetries, "fetch-retries", 5, "Retry attempts per table/statement on a transient network error")
 
+	tableFilter := config.RegisterTableFilterFlags(fs)
+
 	var appendRows bool
 	fs.BoolVar(&appendRows, "append", false, "Load a native --data archive into tables that already hold rows (refused without this)")
 
@@ -626,6 +737,11 @@ func parseRestoreArgs(args []string) (*restoreArgs, error) {
 		FetchRetries: fetchRetries,
 		Append:       appendRows,
 	}
+	tables, terr := tableFilter()
+	if terr != nil {
+		return nil, terr
+	}
+	ra.Tables = tables
 	ra.Port = port
 	if port2 != 0 {
 		ra.Port = port2
@@ -716,6 +832,13 @@ Flags:
                            the tables must exist there). A same-engine schema.sql
                            names its own database: --database must match it or be
                            left out
+  --include-table          Load only the tables whose name matches this shell pattern;
+                           repeatable, or comma-separated. On Postgres a pattern is
+                           matched against "schema.table" and "table". A pattern that
+                           matches nothing in the archive is an error. For --data, and
+                           for a portable .dbschema; not for a same-engine schema.sql
+  --exclude-table          Leave out the tables whose name matches; same patterns.
+                           What is left out is listed
   --append                 Load a native .zip into tables that already hold rows.
                            Without it the restore stops before loading anything if
                            any destination table is not empty. With it, a table that

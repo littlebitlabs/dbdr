@@ -239,6 +239,20 @@ func (r *Reader) NextRow(columns []schema.Column) (values []any, ok bool, err er
 	return values, true, nil
 }
 
+// SkipTable reads past the rest of the current table's rows without
+// keeping them, for a load that leaves the table out.
+func (r *Reader) SkipTable(columns []schema.Column) error {
+	for {
+		_, ok, err := r.NextRow(columns)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return nil
+		}
+	}
+}
+
 // --- column-type framing ---
 
 func writeColumn(w io.Writer, c schema.Column) error {

@@ -177,3 +177,28 @@ func TestHeader_NewerVersionIsRefused(t *testing.T) {
 		t.Fatalf("got %v, want a refusal naming version 99", err)
 	}
 }
+
+func TestSkipTable(t *testing.T) {
+	var buf bytes.Buffer
+	w := NewWriter(&buf)
+	cols := []schema.Column{{Name: "id", Type: schema.Type{Kind: schema.KindInt}}}
+	for _, name := range []string{"skipped", "kept"} {
+		_ = w.WriteTable(name, cols)
+		_ = w.WriteRow(cols, []any{int64(1)})
+		_ = w.WriteRow(cols, []any{nil})
+		_ = w.EndTable()
+	}
+	_ = w.Close()
+
+	r := NewReader(bytes.NewReader(buf.Bytes()))
+	if _, c, _, err := r.NextTable(); err != nil || r.SkipTable(c) != nil {
+		t.Fatalf("skip: %v", err)
+	}
+	name, c, ok, err := r.NextTable()
+	if err != nil || !ok || name != "kept" {
+		t.Fatalf("after the skipped table: %q, %v, %v", name, ok, err)
+	}
+	if v, ok, err := r.NextRow(c); err != nil || !ok || v[0] != int64(1) {
+		t.Fatalf("first row of the kept table: %v, %v, %v", v, ok, err)
+	}
+}

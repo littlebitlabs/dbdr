@@ -100,6 +100,7 @@ need to touch them):
 |---|---|
 | `--http-port` | HTTP(S) port for ClickHouse's `--format=native` raw data streaming (default `8443` with TLS, `8123` with `--tls=disable`); unused for Postgres, which streams over the same connection as everything else |
 | `--add-drop-statement` | Precede each `CREATE` with `DROP ... IF EXISTS` (default `false` -- see below) |
+| `--include-table`, `--exclude-table` | Dump only, or leave out, the tables whose name matches a shell pattern; also on `restore` -- see [Choosing tables](#choosing-tables---include-table-and---exclude-table) |
 | `--strict-schema` | Postgres: fail, before writing anything, if the database has objects a schema dump leaves out (see [Known limitations](#known-limitations)); by default they are listed by name and the dump goes on |
 | `--password-file` | Read the password from this file; see **Password** above |
 | `--split-insert-size` | Rows per multi-row `INSERT` statement; unset (or `0`) means single-row `INSERT`s, any positive value groups that many rows per statement |
@@ -198,6 +199,49 @@ before the extension of `--output` (or the computed default).
 excluded there too). Since the list isn't known until after connecting,
 `dbdr` prints what it resolved to before dumping anything. `all` can't
 be combined with other database names (`-db=all,analytics` is rejected).
+
+## Choosing tables: `--include-table` and `--exclude-table`
+
+`--database` chooses databases; these two choose tables inside them, on
+a dump and on a `restore`.
+
+```sh
+# a dump without a scratch table
+dbdr -db=shop -un=dumper --only=data -fmt=native --exclude-table=scratch -o=shop.zip
+# one table out of a 40-table archive
+dbdr restore -un=loader -d=shop.zip --include-table=orders
+```
+
+- **Patterns.** A value is a shell pattern: `*` any run of characters,
+  `?` one character, `[abc]` one of a set. Give a flag several times, or
+  separate patterns with commas. On Postgres a pattern is matched against
+  `schema.table` and against `table`, so `orders` means that table in
+  any schema and `audit.*` every table of one schema. Views and
+  materialized views are chosen by name like tables; a sequence a column
+  owns goes with its table.
+- **Which wins.** A table is kept if it matches an include pattern (or
+  none was given) and matches no exclude pattern.
+- **What is left out is said.** Every run prints `left out by
+  --include-table/--exclude-table (N): ...` with each name.
+- **A pattern that matches nothing is an error.** An `--include-table`
+  pattern that no table of the database (on a dump) or of the archive
+  (on a restore) matches stops the run before anything is written or
+  loaded. When several databases are dumped at once, each pattern must
+  match in every one of them.
+- **Dependencies.** A dump that writes the schema is refused if
+  something it keeps depends on something it leaves out: a materialized
+  view whose source or target table is left out, a view over a missing
+  table, a Postgres foreign key to one, a partition without its parent.
+  The message names both; leave out the dependent object too, or keep
+  what it needs. A data-only dump has no such rule.
+- **On restore.** The flags apply to `--data` (a native `.zip` or a
+  portable `.dbdata`) and to a portable `.dbschema`. A same-engine
+  `schema.sql` is applied whole, and combining it with these flags is
+  refused. While one table of a ClickHouse archive is loaded, a
+  materialized view whose target's rows are also in the archive stays
+  detached, so loading `orders` alone changes `orders` only, and the
+  view's target can be loaded from the archive afterwards without being
+  doubled.
 
 ## `dbdr list-databases`
 

@@ -58,6 +58,9 @@ func (d *Dumper) DumpNative(ctx context.Context, zipPath string, cfg *config.Con
 	if err != nil {
 		return nil, fmt.Errorf("clickhouse: introspect database %q: %w", cfg.Database, err)
 	}
+	if entities, err = applyTableFilter(entities, cfg, false); err != nil {
+		return nil, err
+	}
 	if len(entities) == 0 {
 		return nil, nil
 	}

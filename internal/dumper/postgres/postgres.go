@@ -270,6 +270,9 @@ func (d *Dumper) dumpSchema(ctx context.Context, w io.Writer, cfg *config.Config
 	if err != nil {
 		return fmt.Errorf("postgres: introspect database %q: %w", cfg.Database, err)
 	}
+	if entities, err = applyTableFilter(entities, cfg, true); err != nil {
+		return err
+	}
 
 	// What the database has and this file will not: said on the
 	// terminal and in the file's header, by name, and with
@@ -401,6 +404,21 @@ func (d *Dumper) dumpSchema(ctx context.Context, w io.Writer, cfg *config.Config
 	if err != nil {
 		return fmt.Errorf("postgres: introspect identity sequences: %w", err)
 	}
+	// Only for the tables this file creates: with --include-table or
+	// --exclude-table, a setval() for a table that was left out would
+	// name a sequence the restore never made.
+	inFile := make(map[string]bool, len(ordered))
+	for _, e := range ordered {
+		inFile[e.key()] = true
+	}
+	n := 0
+	for _, s := range idSeqs {
+		if inFile[s.TableKey] {
+			idSeqs[n] = s
+			n++
+		}
+	}
+	idSeqs = idSeqs[:n]
 	if len(idSeqs) > 0 {
 		fmt.Fprintf(w, "-- ----------------------------\n")
 		fmt.Fprintf(w, "-- Restore identity column sequence counters (COPY doesn't advance them)\n")

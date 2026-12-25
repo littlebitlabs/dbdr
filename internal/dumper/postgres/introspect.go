@@ -467,6 +467,7 @@ func introspectDependencies(ctx context.Context, conn *pgx.Conn, entities []*ent
 // and its current value at dump time.
 type identitySeq struct {
 	SeqName   string // schema-qualified, quoted -- e.g. `"shop"."products_id_seq"`
+	TableKey  string // the owning table, as entity.key() spells it
 	LastValue int64
 }
 
@@ -483,7 +484,7 @@ func introspectIdentitySequences(ctx context.Context, conn *pgx.Conn) ([]identit
 	// pg_get_serial_sequence()'s text output, so there's no need to
 	// hand-parse its schema-qualified, sometimes-quoted result.
 	rows, err := conn.Query(ctx, `
-		SELECT sn.nspname, sc.relname, ps.last_value
+		SELECT sn.nspname, sc.relname, ps.last_value, n.nspname || '.' || c.relname
 		FROM pg_attribute a
 		JOIN pg_class c ON c.oid = a.attrelid
 		JOIN pg_namespace n ON n.oid = c.relnamespace
@@ -502,10 +503,11 @@ func introspectIdentitySequences(ctx context.Context, conn *pgx.Conn) ([]identit
 	for rows.Next() {
 		var schema, name string
 		var lastValue *int64
-		if err := rows.Scan(&schema, &name, &lastValue); err != nil {
+		var tableKey string
+		if err := rows.Scan(&schema, &name, &lastValue, &tableKey); err != nil {
 			return nil, fmt.Errorf("scan identity sequence row: %w", err)
 		}
-		s := identitySeq{SeqName: quoteIdent(schema) + "." + quoteIdent(name)}
+		s := identitySeq{SeqName: quoteIdent(schema) + "." + quoteIdent(name), TableKey: tableKey}
 		if lastValue != nil {
 			s.LastValue = *lastValue
 		} else {

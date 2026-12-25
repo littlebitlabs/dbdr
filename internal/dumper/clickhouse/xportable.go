@@ -84,6 +84,11 @@ func portableTables(ctx context.Context, d *Dumper, cfg *config.Config) ([]*enti
 	if err != nil {
 		return nil, fmt.Errorf("clickhouse: introspect database %q: %w", cfg.Database, err)
 	}
+	// The portable format carries tables only, so nothing kept can
+	// depend on something left out.
+	if entities, err = applyTableFilter(entities, cfg, false); err != nil {
+		return nil, err
+	}
 	var tables []*entity
 	for _, e := range entities {
 		if e.isInternal() {
@@ -595,6 +600,13 @@ func (d *Dumper) LoadPortableData(ctx context.Context, cfg *config.Config, r io.
 		}
 		if !ok {
 			return nil
+		}
+		if !cfg.Tables.Keep(name) {
+			if err := pr.SkipTable(cols); err != nil {
+				return fmt.Errorf("clickhouse: skip table %q: %w", name, err)
+			}
+			fmt.Fprintf(os.Stderr, "  %s: left out by --include-table/--exclude-table\n", name)
+			continue
 		}
 
 		colNames := make([]string, len(cols))
