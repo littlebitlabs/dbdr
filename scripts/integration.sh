@@ -1194,7 +1194,7 @@ SQL
     --schema-output="$m/pg.sql" -o="$m/pg.zip" 2>"$m/pg.err"
   local mf="$m/pg.zip.manifest.json"
   [ -f "$mf" ] || { echo "FAIL manifest-verify: no manifest was written" >&2; cat "$m/pg.err" >&2; return 1; }
-  expect_eq "manifest-verify (manifest is private to its owner)" "600" "$(stat -f %Lp "$mf" 2>/dev/null || stat -c %a "$mf")"
+  expect_eq "manifest-verify (manifest is private to its owner)" "600" "$(python3 -c 'import os, sys; print(oct(os.stat(sys.argv[1]).st_mode & 0o777)[2:])' "$mf")"
   expect_eq "manifest-verify (postgres manifest: tables, rows, checksums, files)" "empty_one=0 ev_1=1528 ev_2=1472 orders=50000 | exact=True sums=4 | pg.sql pg.zip | postgres native" \
     "$(python3 - "$mf" <<'PY'
 import json, sys
