@@ -145,24 +145,39 @@ warning: --tls=disable: the password and all data cross the network in plain tex
 connecting to clickhouse at localhost:9000 as "default"...
 dumping database "shop" -> shop.sql... done in 266ms
 $ grep -c '^INSERT' shop.sql
-26
+27
 ```
 
-Twenty-five statements of up to 10,000 rows each cover `orders`, and
-one covers `products`. Nothing was written for `daily_units`. That is
-deliberate, and it's the most important idea in this chapter. When the
-file is replayed, every `CREATE` runs before any `INSERT`, so the
-materialized view already exists by the time the orders arrive, and it
-rebuilds `daily_units` exactly as it built it the first time. Replay
-the file into a copy of the database and count:
+Twenty-five statements of up to 10,000 rows each cover `orders`, one
+covers `products`, and one covers `daily_units`. That last one is the
+most important idea in this chapter. `daily_units` is filled by a
+materialized view, so its rows could also be rebuilt on replay: create
+the view first, load `orders`, and the view fills the table again. But
+the two must never both happen. If the file carried `daily_units` *and*
+the view fired while `orders` loaded, every unit would be counted
+twice.
+
+`dbdr` carries the rows, and keeps the view from firing by the order of
+the file: each table's `CREATE` is followed at once by its own rows, and
+`daily_units_mv` is created only after `orders` and `daily_units` are
+both loaded. Replay the file into a copy of the database and count:
 
 ```
 orders    250000
 units     1749985
 ```
 
-which matches the source exactly. Had `dbdr` dumped `daily_units` as
-well, every unit would have been counted twice.
+which matches the source exactly.
+
+Why carry the rows instead of rebuilding them? Because a rollup usually
+outlives its source. Give `orders` a TTL of a week and `daily_units`
+still holds every day there ever was; rebuilt from `orders`, it would
+hold seven. `--rebuild-mv-data` asks for the rebuild anyway. `dbdr` then
+writes every `CREATE` first, leaves `daily_units` out, and says so:
+
+```
+  shop.daily_units: data not dumped (--rebuild-mv-data: filled on restore by materialized view daily_units_mv)
+```
 
 `--split-insert-size` matters more than it looks. Without it every row
 becomes its own `INSERT`, and ClickHouse turns each `INSERT` into a new
@@ -307,10 +322,10 @@ The rest of the book takes these paths one at a time.
 
 ## Exercises
 
-**Exercise 1-1.** Dump `shop` with `--dump-mv-data` and compare the
-data section with the default dump. Which tables gained `INSERT`s? In
-what order do `CREATE` and `INSERT` now appear, and why does that order
-matter only in this mode?
+**Exercise 1-1.** Dump `shop` with `--rebuild-mv-data` and compare the
+data section with the default dump. Which tables lost their `INSERT`s,
+and what does `dbdr` print about them? In what order do `CREATE` and
+`INSERT` appear in each file, and why does that order matter?
 
 **Exercise 1-2.** Dump with `--split-insert-size=2 --data-compact=false`
 and read the output. Then find the code that decides between the two

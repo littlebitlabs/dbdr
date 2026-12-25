@@ -58,7 +58,8 @@ Every output file is created with mode `0600`.
 | `--compress` | | `none` | `none`, `gzip` (also `gz`), or `zip` |
 | `--split-insert-size` | | single-row | rows per `INSERT` |
 | `--data-compact` | | `true` | `false` puts one row per line, indented |
-| `--dump-mv-data` | | `false` | dump materialized view data as a snapshot (A.8) |
+| `--rebuild-mv-data` | | `false` | leave out the rows of materialized views and their target tables; the views rebuild them on restore (A.8) |
+| `--dump-mv-data` | | `true` | the default since v0.11, kept for older scripts; `=false` means `--rebuild-mv-data` |
 | `--add-drop-statement` | | `false` | put `DROP ... IF EXISTS` before each `CREATE` |
 | `--fetch-batch-size` | | `100000` | rows per piece or range for large tables |
 | `--fetch-retries` | | `5` | retries per piece on a network error; `0` means none |
@@ -120,7 +121,8 @@ file.
 | Tables | yes | yes | data only | yes |
 | Views | yes | yes | no data | **omitted** |
 | Materialized views | yes | `WITH NO DATA` | no data | **omitted** |
-| MV target tables' rows | only with `--dump-mv-data` | n/a | yes | yes |
+| MV target tables' rows | yes, unless `--rebuild-mv-data` | n/a | yes, unless `--rebuild-mv-data` | yes |
+| Partitioned tables (PG) | n/a | parent with `PARTITION BY`, partitions attached | rows under the partitions only | one table, every row; partitions omitted |
 | Sequences | n/a | `CREATE` + `setval` | n/a | omitted |
 | Constraints, indexes | in DDL | yes | n/a | `OrderKey` only, as a plain index |
 | Column comments | in DDL | not written | n/a | yes, plus origin marker |
@@ -132,8 +134,8 @@ file.
 |---|---|
 | `--only=schema` | `CREATE DATABASE`, then every `CREATE` in dependency order |
 | `--only=data` | every `INSERT` in dependency order; no DDL |
-| `--dump-mv-data` | for each entity in order: its `CREATE`, then its `INSERT`s |
-| default | `CREATE DATABASE`, every `CREATE`, a `-- Data` banner, every `INSERT`; MVs and their targets have no rows |
+| default | for each entity in order: its `CREATE`, then its `INSERT`s |
+| `--rebuild-mv-data` | `CREATE DATABASE`, every `CREATE`, a `-- Data` banner, every `INSERT`; MVs and their targets have no rows |
 
 With `--add-drop-statement`, a full dump also begins with a block that
 drops the views first, and each `CREATE` is preceded by its `DROP`.

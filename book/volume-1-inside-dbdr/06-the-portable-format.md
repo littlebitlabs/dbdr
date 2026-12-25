@@ -59,6 +59,11 @@ $ jq -c '.Tables[] | {Name, OrderKey, cols: [...]}' shop.dbschema
 check what the program inferred, and if you must, you can edit it
 before restoring.
 
+A Postgres partitioned table is carried as one table. The portable
+schema has no notion of partitioning, so the parent is read whole and
+its partitions are left out of both the schema and the data. Restored,
+it is an ordinary table on either engine.
+
 ## Mapping types
 
 Each engine has one function for each direction:

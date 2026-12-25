@@ -1,8 +1,12 @@
 package clickhouse
 
 import (
+	"bytes"
+	"regexp"
 	"strings"
 	"testing"
+
+	"github.com/littlebitlabs/dbdr/internal/config"
 )
 
 // TestWriteDropViewsPreamble guards against a bug found by a live replay
@@ -93,5 +97,52 @@ func TestWriteSchema_AddDropTrue_ViewSkipsOwnDrop(t *testing.T) {
 				t.Errorf("expected no DROP statement for %s (already covered by the preamble), got:\n%s", e.Engine, buf.String())
 			}
 		})
+	}
+}
+
+// Bug 0015: a schema-only dump with --add-drop-statement must drop the
+// views too. writeSchema leaves a view's DROP to the preamble, and the
+// preamble used to be written for a combined dump only.
+func TestDropsViewsFirst(t *testing.T) {
+	cases := []struct {
+		name string
+		cfg  config.Config
+		want bool
+	}{
+		{"combined dump with drops", config.Config{AddDropStatement: true}, true},
+		{"schema-only dump with drops", config.Config{AddDropStatement: true, SchemaOnly: true}, true},
+		{"data-only dump with drops", config.Config{AddDropStatement: true, DataOnly: true}, false},
+		{"schema-only dump without drops", config.Config{SchemaOnly: true}, false},
+		{"combined dump without drops", config.Config{}, false},
+	}
+	for _, c := range cases {
+		if got := dropsViewsFirst(&c.cfg); got != c.want {
+			t.Errorf("%s: got %v, want %v", c.name, got, c.want)
+		}
+	}
+}
+
+func TestSchemaOnlyWithDrops_EveryObjectIsDropped(t *testing.T) {
+	entities := []*entity{
+		{Database: "d1", Name: "src", Engine: "MergeTree", CreateQuery: "CREATE TABLE d1.src (a Int8) ENGINE = MergeTree ORDER BY a"},
+		{Database: "d1", Name: "mv", Engine: "MaterializedView", MVTarget: "hourly", CreateQuery: "CREATE MATERIALIZED VIEW d1.mv TO d1.hourly AS SELECT a FROM d1.src"},
+	}
+	var with, without bytes.Buffer
+	writeDropViewsPreamble(&with, "d1", entities)
+	for _, e := range entities {
+		if err := writeSchema(&with, e, true); err != nil {
+			t.Fatal(err)
+		}
+		if err := writeSchema(&without, e, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, name := range []string{"src", "mv"} {
+		if !regexp.MustCompile("(?m)^DROP [A-Z ]*IF EXISTS [`d1.]*`?" + name + "`?").MatchString(with.String()) {
+			t.Errorf("no DROP for %s in:\n%s", name, with.String())
+		}
+	}
+	if strings.Contains(without.String(), "DROP") {
+		t.Errorf("a dump without --add-drop-statement contains a DROP:\n%s", without.String())
 	}
 }

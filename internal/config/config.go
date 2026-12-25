@@ -142,8 +142,9 @@ func Parse(args []string) (*Config, error) {
 	fs.StringVar(&output, "output", "", "Path to the output .sql file (default: <database>_<timestamp>.sql)")
 	fs.StringVar(&output2, "o", "", "Alias for --output")
 
-	var dumpMVData bool
-	fs.BoolVar(&dumpMVData, "dump-mv-data", false, "Dump an explicit data snapshot for materialized views (see README for the tradeoffs)")
+	var dumpMVData, rebuildMVData bool
+	fs.BoolVar(&dumpMVData, "dump-mv-data", true, "Dump the data of materialized views and of the tables they write to (the default; kept for older scripts)")
+	fs.BoolVar(&rebuildMVData, "rebuild-mv-data", false, "Leave out the data of materialized views and of the tables they write to; the views rebuild it from their source tables on restore")
 
 	var addDropStatement bool
 	fs.BoolVar(&addDropStatement, "add-drop-statement", false, "Precede each CREATE with DROP ... IF EXISTS (default false: CREATE fails loudly on a conflict instead of silently replacing it)")
@@ -247,7 +248,21 @@ func Parse(args []string) (*Config, error) {
 		cfg.SplitInsertSize = 100
 	}
 
-	cfg.DumpMVData = dumpMVData
+	// A dump holds the data of materialized views and their target tables
+	// unless the operator asks for it to be rebuilt on restore. The
+	// default used to be the other way round, and a default dump then
+	// silently left out every row a target held that its source no
+	// longer did (bug 0013).
+	dumpMVDataSet := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "dump-mv-data" {
+			dumpMVDataSet = true
+		}
+	})
+	if rebuildMVData && dumpMVDataSet && dumpMVData {
+		return nil, fmt.Errorf("--rebuild-mv-data and --dump-mv-data contradict each other; pass one")
+	}
+	cfg.DumpMVData = dumpMVData && !rebuildMVData
 	cfg.AddDropStatement = addDropStatement
 
 	cfg.FetchBatchSize = fetchBatchSize
@@ -459,8 +474,12 @@ need to touch them):
                            per statement
   --data-compact           Compact/machine-friendly data (default); false for
                            pretty/human-readable
-  --dump-mv-data           Dump an explicit data snapshot for materialized views (default
-                           false; see README for why the default skips this)
+  --rebuild-mv-data        Leave out the data of materialized views and of the tables
+                           they write to. The views rebuild it on restore from their
+                           source tables, so rows the sources no longer hold are lost
+                           (default false: that data is dumped like any other table's)
+  --dump-mv-data           The default since v0.11; accepted so older scripts keep
+                           working. --dump-mv-data=false means --rebuild-mv-data
   --fetch-batch-size       Rows fetched per query for tables with a usable sorting key
                            (default 100000); large tables are paginated by key range
                            instead of read in one unbounded query
@@ -496,8 +515,9 @@ Examples:
   # Every database on the server, one file each
   dbdr -db=all -un=default
 
-  # Exact snapshot including materialized view data (see README for when this matters)
-  dbdr -db=analytics -un=default --dump-mv-data
+  # Leave materialized view data out and let the views rebuild it on restore
+  # (loses whatever a view's target holds that its source tables no longer do)
+  dbdr -db=analytics -un=default --rebuild-mv-data
 
   # Full recreate-from-scratch: drop-and-replace every object before its CREATE
   dbdr -db=analytics -un=default --add-drop-statement

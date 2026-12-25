@@ -136,7 +136,21 @@ variable in scheduled jobs.
   away by trying again. Fix the cause.
 - A restore that failed partway has *already written* some objects and
   rows. Drop the destination database and restore again. Don't try to
-  carry on from where it stopped.
+  carry on from where it stopped. `dbdr` will refuse to anyway: it does
+  not load a native archive into tables that already hold rows unless
+  you pass `--append`.
+- If a restore's last lines say a materialized view is *still detached*,
+  run the `ATTACH TABLE` statements it prints before anything else. A
+  detached view does not see new rows.
+
+## One failure dbdr cannot see
+
+A proxy between `dbdr` and ClickHouse that cuts a response short on its
+own, for example on its own timeout, and then ends the response cleanly,
+leaves nothing for `dbdr` to detect: there is no error from the server
+and the HTTP exchange looks complete. The archive is short and looks
+whole. Dump over a direct connection where you can, and always compare
+row counts after a restore ([Chapter 6](06-proving-a-restore.md)).
 
 ## Exercises
 

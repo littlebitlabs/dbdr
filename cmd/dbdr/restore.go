@@ -7,8 +7,12 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"os/signal"
 	"path/filepath"
+	"regexp"
+	"sort"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/littlebitlabs/dbdr/internal/compress"
@@ -31,6 +35,10 @@ type restoreArgs struct {
 	Database   string // destination database name; required for a .dbdata-only restore (no --schema given)
 
 	FetchRetries int
+
+	// Append allows loading a native archive into tables that already
+	// hold rows. Without it such a restore is refused (bug 0015).
+	Append bool
 }
 
 func runRestore(args []string) error {
@@ -61,8 +69,33 @@ func runRestore(args []string) error {
 		Database:     rargs.Database,
 	}
 
-	ctx, cancel := context.WithCancel(context.Background())
+	// An interrupt cancels the context rather than killing the process, so
+	// that what a load changed at the destination for its own duration (a
+	// detached materialized view) is put back on the way out.
+	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
+
+	portableSchema := strings.HasSuffix(rargs.SchemaPath, ".dbschema")
+	portableData := strings.HasSuffix(rargs.DataPath, ".dbdata")
+	if rargs.SchemaPath != "" && rargs.DataPath != "" && portableSchema != portableData {
+		return fmt.Errorf("--schema and --data must both be portable (.dbschema/.dbdata) or both same-engine (schema.sql/.zip), not a mix")
+	}
+
+	// A same-engine schema file names its database in its own text, and
+	// --database cannot change that. It used to be ignored without a
+	// word, and the restore went into the database the file names -- the
+	// live one, when the operator had asked for a copy beside it
+	// (bug 0015). Checked before anything is connected to or changed.
+	var schemaStmts []string
+	if rargs.SchemaPath != "" && !portableSchema {
+		schemaStmts, err = readSQLStatements(rargs.SchemaPath)
+		if err != nil {
+			return fmt.Errorf("read %s: %w", rargs.SchemaPath, err)
+		}
+		if err := checkSchemaDatabase(rargs.Database, rargs.SchemaPath, schemaStmts); err != nil {
+			return err
+		}
+	}
 
 	fmt.Fprintf(os.Stderr, "connecting to %s at %s:%d as %q...\n", rargs.DatabaseType, rargs.Hostname, rargs.Port, rargs.Username)
 	// Connect only has to prove the server is reachable with these
@@ -77,12 +110,6 @@ func runRestore(args []string) error {
 		return err
 	}
 	defer d.Close()
-
-	portableSchema := strings.HasSuffix(rargs.SchemaPath, ".dbschema")
-	portableData := strings.HasSuffix(rargs.DataPath, ".dbdata")
-	if rargs.SchemaPath != "" && rargs.DataPath != "" && portableSchema != portableData {
-		return fmt.Errorf("--schema and --data must both be portable (.dbschema/.dbdata) or both same-engine (schema.sql/.zip), not a mix")
-	}
 
 	var portableDB *schema.Database // set when --schema is a .dbschema; used to locate --data's per-table files below
 	if rargs.SchemaPath != "" {
@@ -102,7 +129,7 @@ func runRestore(args []string) error {
 			}
 			fmt.Fprintf(os.Stderr, "schema applied in %s\n", time.Since(start).Round(time.Millisecond))
 		} else {
-			if err := restoreSchema(ctx, d, rargs.SchemaPath); err != nil {
+			if err := restoreSchema(ctx, d, rargs.SchemaPath, schemaStmts); err != nil {
 				return err
 			}
 		}
@@ -121,7 +148,7 @@ func runRestore(args []string) error {
 				return err
 			}
 		} else {
-			if err := restoreData(ctx, d, connCfg, rargs.DataPath); err != nil {
+			if err := restoreData(ctx, d, connCfg, rargs.DataPath, rargs.Database, rargs.Append); err != nil {
 				return err
 			}
 		}
@@ -147,12 +174,47 @@ func runRestore(args []string) error {
 	return nil
 }
 
-func restoreSchema(ctx context.Context, d dumper.Dumper, schemaPath string) error {
-	stmts, err := readSQLStatements(schemaPath)
-	if err != nil {
-		return fmt.Errorf("read %s: %w", schemaPath, err)
-	}
+// createDatabaseRE matches the CREATE DATABASE statement a dbdr schema
+// file starts with: the name in backticks (ClickHouse), double quotes
+// (Postgres) or bare.
+var createDatabaseRE = regexp.MustCompile("(?is)^CREATE\\s+DATABASE\\s+(?:IF\\s+NOT\\s+EXISTS\\s+)?(?:`((?:[^`]|``)+)`|\"((?:[^\"]|\"\")+)\"|([^\\s;]+))")
 
+// schemaDatabase returns the database a same-engine schema file creates.
+func schemaDatabase(stmts []string) (string, bool) {
+	for _, stmt := range stmts {
+		m := createDatabaseRE.FindStringSubmatch(stmt)
+		if m == nil {
+			continue
+		}
+		switch {
+		case m[1] != "":
+			return strings.ReplaceAll(m[1], "``", "`"), true
+		case m[2] != "":
+			return strings.ReplaceAll(m[2], `""`, `"`), true
+		default:
+			return m[3], true
+		}
+	}
+	return "", false
+}
+
+// checkSchemaDatabase refuses a --database that a same-engine schema file
+// cannot honour.
+func checkSchemaDatabase(database, schemaPath string, stmts []string) error {
+	if database == "" {
+		return nil
+	}
+	name, ok := schemaDatabase(stmts)
+	if !ok {
+		return fmt.Errorf("--database=%s cannot be applied to a same-engine schema: %s has no CREATE DATABASE statement to check it against, and its statements name their database themselves", database, schemaPath)
+	}
+	if name != database {
+		return fmt.Errorf("--database=%s cannot rename a same-engine schema; %s creates %s. Leave --database out to restore into %s", database, schemaPath, name, name)
+	}
+	return nil
+}
+
+func restoreSchema(ctx context.Context, d dumper.Dumper, schemaPath string, stmts []string) error {
 	fmt.Fprintf(os.Stderr, "applying schema from %s (%d statement(s))...\n", schemaPath, len(stmts))
 	start := time.Now()
 	for i, stmt := range stmts {
@@ -164,7 +226,61 @@ func restoreSchema(ctx context.Context, d dumper.Dumper, schemaPath string) erro
 	return nil
 }
 
-func restoreData(ctx context.Context, d dumper.Dumper, cfg *config.Config, zipPath string) error {
+// retargetEntries points every entry of a native archive at database, the
+// --database the operator gave. An archive that holds more than one
+// database cannot go into one.
+func retargetEntries(entries []nativeEntry, database, zipPath string) error {
+	if database == "" {
+		return nil
+	}
+	seen := map[string]bool{}
+	for _, e := range entries {
+		seen[e.Database] = true
+	}
+	if len(seen) > 1 {
+		names := make([]string, 0, len(seen))
+		for n := range seen {
+			names = append(names, n)
+		}
+		sort.Strings(names)
+		return fmt.Errorf("--database=%s cannot be used with %s: the archive holds %d databases (%s), which cannot be loaded into one",
+			database, zipPath, len(names), strings.Join(names, ", "))
+	}
+	for i := range entries {
+		entries[i].Database = database
+	}
+	return nil
+}
+
+// checkTablesEmpty refuses a load into tables that already hold rows. A
+// native load adds to what is there, so a restore run twice, or run
+// against the wrong database, doubles the data and reports success. It
+// looks at every table before any is loaded, so a refusal changes
+// nothing at the destination.
+func checkTablesEmpty(ctx context.Context, rc dumper.RowChecker, cfg *config.Config, entries []nativeEntry) error {
+	var nonEmpty []string
+	for _, e := range entries {
+		has, err := rc.HasRows(ctx, cfg, e.Database, e.Table)
+		if err != nil {
+			return fmt.Errorf("check %s.%s for existing rows: %w", e.Database, e.Table, err)
+		}
+		if has {
+			nonEmpty = append(nonEmpty, e.Database+"."+e.Table)
+		}
+	}
+	if len(nonEmpty) == 0 {
+		return nil
+	}
+	return fmt.Errorf("%d destination table(s) already hold rows: %s. Nothing was loaded. "+
+		"Loading would add the archive's rows to them; pass --append if that is what you want",
+		len(nonEmpty), strings.Join(nonEmpty, ", "))
+}
+
+// afterLoadTimeout bounds the work that puts the destination back after a
+// load, which must also run when the load itself was interrupted.
+const afterLoadTimeout = 2 * time.Minute
+
+func restoreData(ctx context.Context, d dumper.Dumper, cfg *config.Config, zipPath, database string, appendRows bool) (err error) {
 	zr, err := zip.OpenReader(zipPath)
 	if err != nil {
 		return fmt.Errorf("open %s: %w", zipPath, err)
@@ -175,6 +291,41 @@ func restoreData(ctx context.Context, d dumper.Dumper, cfg *config.Config, zipPa
 	if len(entries) == 0 {
 		return fmt.Errorf("no <database>/<table>.native entries found in %s", zipPath)
 	}
+	if err := retargetEntries(entries, database, zipPath); err != nil {
+		return err
+	}
+
+	if rc, ok := d.(dumper.RowChecker); ok && !appendRows {
+		if err := checkTablesEmpty(ctx, rc, cfg, entries); err != nil {
+			return err
+		}
+	}
+
+	if guard, ok := d.(dumper.LoadGuard); ok {
+		refs := make([]dumper.TableRef, len(entries))
+		for i, e := range entries {
+			refs[i] = dumper.TableRef{Database: e.Database, Table: e.Table}
+		}
+		after, gerr := guard.BeforeLoad(ctx, cfg, refs)
+		if gerr != nil {
+			return fmt.Errorf("prepare the destination for loading: %w", gerr)
+		}
+		if after != nil {
+			// Runs however the load ends. The load's own context may be
+			// cancelled by then (an interrupt), so this gets its own.
+			defer func() {
+				actx, cancel := context.WithTimeout(context.WithoutCancel(ctx), afterLoadTimeout)
+				defer cancel()
+				if aerr := after(actx); aerr != nil {
+					if err != nil {
+						err = fmt.Errorf("%w\nalso: %v", err, aerr)
+					} else {
+						err = aerr
+					}
+				}
+			}()
+		}
+	}
 
 	fmt.Fprintf(os.Stderr, "loading %d table(s) from %s...\n", len(entries), zipPath)
 	start := time.Now()
@@ -183,7 +334,7 @@ func restoreData(ctx context.Context, d dumper.Dumper, cfg *config.Config, zipPa
 		fStart := time.Now()
 		if err := d.RestoreNative(ctx, cfg, e.Database, e.Table, e.file.Open); err != nil {
 			fmt.Fprintln(os.Stderr)
-			return fmt.Errorf("load %s.%s: %w", e.Database, e.Table, err)
+			return err // the backend's error already names the table
 		}
 		fmt.Fprintf(os.Stderr, " done in %s\n", time.Since(fStart).Round(time.Millisecond))
 	}
@@ -383,6 +534,9 @@ func parseRestoreArgs(args []string) (*restoreArgs, error) {
 	var fetchRetries int
 	fs.IntVar(&fetchRetries, "fetch-retries", 5, "Retry attempts per table/statement on a transient network error")
 
+	var appendRows bool
+	fs.BoolVar(&appendRows, "append", false, "Load a native --data archive into tables that already hold rows (refused without this)")
+
 	if len(args) == 0 {
 		fs.Usage()
 		return nil, flag.ErrHelp
@@ -399,6 +553,7 @@ func parseRestoreArgs(args []string) (*restoreArgs, error) {
 		DataPath:     firstNonEmptyString(dataPath2, dataPath),
 		Database:     firstNonEmptyString(database2, database),
 		FetchRetries: fetchRetries,
+		Append:       appendRows,
 	}
 	ra.Port = port
 	if port2 != 0 {
@@ -480,11 +635,20 @@ Flags:
                            <database>/<table>.native entry per table) or .dbdata
                            ("dbdr --only=data -fmt=portable"; see above for how a
                            large table's own file is found alongside it)
-  --database, -db          Destination database name; required for a .dbdata --data
-                           given without a --schema (the .dbschema is otherwise the
-                           only place the database name comes from)
-  --fetch-retries          Retry attempts per table/statement/chunk on a transient
-                           network error (default 5)
+  --database, -db          Destination database name. Required for a .dbdata --data
+                           given without a --schema. With a native .zip, every table
+                           is loaded into this database instead of the one the dump
+                           was taken from (the archive must hold one database, and
+                           the tables must exist there). A same-engine schema.sql
+                           names its own database: --database must match it or be
+                           left out
+  --append                 Load a native .zip into tables that already hold rows.
+                           Without it the restore stops before loading anything if
+                           any destination table is not empty. With it, a table that
+                           held rows is never retried after a network error
+  --fetch-retries          Retry attempts per table on a network error (default 5).
+                           A native load is retried only when the table was empty
+                           before it, and is emptied again first
 
 At least one of --schema/--data is required; both may be given together. When
 both are given, they must both be same-engine (schema.sql/.zip) or both
@@ -504,6 +668,9 @@ Examples:
   # (loads talk.dbdata plus any talk_<table>.dbdata split out alongside it)
   dbdr restore -e=postgres -un=postgres \
     --schema=talk.dbschema --data=talk.dbdata
+
+  # A copy beside the live database: the schema must already exist in shop_test
+  dbdr restore -un=default -db=shop_test --data=native_dump.zip
 
   # Portable data-only restore (--database required, no --schema given)
   dbdr restore -e=postgres -un=postgres -db=analytics --data=talk.dbdata

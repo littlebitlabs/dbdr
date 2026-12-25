@@ -1,0 +1,236 @@
+package main
+
+import (
+	"archive/zip"
+	"errors"
+	"os"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"testing"
+
+	"github.com/littlebitlabs/dbdr/internal/dumper"
+)
+
+// Bugs 0013 and 0015: what `dbdr restore` does around a native load.
+
+func nativeZip(t *testing.T, entries ...string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "dump.zip")
+	f, err := os.Create(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	zw := zip.NewWriter(f)
+	for _, name := range entries {
+		w, err := zw.Create(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = w.Write([]byte("rows"))
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	_ = f.Close()
+	return path
+}
+
+func schemaFile(t *testing.T, content string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "schema.sql")
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func resetFake(t *testing.T) {
+	t.Helper()
+	t.Setenv("DBDR_PASSWORD", "x")
+	lastFake = nil
+	fakeNonEmpty, fakeLoadErr, fakeLoadFailTable, fakeAfterErr = nil, nil, "", nil
+	t.Cleanup(func() { fakeNonEmpty, fakeLoadErr, fakeLoadFailTable, fakeAfterErr = nil, nil, "", nil })
+}
+
+func loads(events []string) []string {
+	var out []string
+	for _, e := range events {
+		if strings.HasPrefix(e, "load ") {
+			out = append(out, strings.TrimPrefix(e, "load "))
+		}
+	}
+	return out
+}
+
+// -db with a native archive and no schema file: every table goes into the
+// database that was asked for, not the one the dump was taken from.
+func TestRestore_DatabaseIsHonouredForNativeArchive(t *testing.T) {
+	resetFake(t)
+	zipPath := nativeZip(t, "shop/orders.native", "shop/items.native")
+	if err := runRestore([]string{"-e=mysql", "-un=u", "-db=shop_test", "--data=" + zipPath}); err != nil {
+		t.Fatalf("runRestore: %v", err)
+	}
+	want := []string{"shop_test.orders", "shop_test.items"}
+	if got := loads(lastFake.events); !reflect.DeepEqual(got, want) {
+		t.Errorf("loaded %v, want %v", got, want)
+	}
+	for _, e := range lastFake.events {
+		if strings.Contains(e, " shop.") {
+			t.Errorf("the source database was touched: %q", e)
+		}
+	}
+	wantRefs := []dumper.TableRef{{Database: "shop_test", Table: "orders"}, {Database: "shop_test", Table: "items"}}
+	if !reflect.DeepEqual(lastFake.guardTables, wantRefs) {
+		t.Errorf("BeforeLoad got %v, want %v", lastFake.guardTables, wantRefs)
+	}
+}
+
+func TestRestore_WithoutDatabaseUsesTheArchiveNames(t *testing.T) {
+	resetFake(t)
+	zipPath := nativeZip(t, "shop/orders.native", "logs/events.native")
+	if err := runRestore([]string{"-e=mysql", "-un=u", "--data=" + zipPath}); err != nil {
+		t.Fatalf("runRestore: %v", err)
+	}
+	if got, want := loads(lastFake.events), []string{"shop.orders", "logs.events"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("loaded %v, want %v", got, want)
+	}
+}
+
+func TestRestore_DatabaseRefusedForArchiveOfTwoDatabases(t *testing.T) {
+	resetFake(t)
+	zipPath := nativeZip(t, "shop/orders.native", "logs/events.native")
+	err := runRestore([]string{"-e=mysql", "-un=u", "-db=x", "--data=" + zipPath})
+	if err == nil || !strings.Contains(err.Error(), "2 databases (logs, shop)") {
+		t.Fatalf("want a refusal naming both databases, got %v", err)
+	}
+	if len(lastFake.events) != 0 {
+		t.Errorf("something ran before the refusal: %v", lastFake.events)
+	}
+}
+
+// A same-engine schema file names its own database. A different
+// --database is refused before the server is even connected to.
+func TestRestore_DatabaseCannotRenameASameEngineSchema(t *testing.T) {
+	for name, content := range map[string]string{
+		"clickhouse": "-- dbdr\nCREATE DATABASE IF NOT EXISTS `shop`;\n\nCREATE TABLE `shop`.`t` (a Int8) ENGINE = Memory;\n",
+		"postgres":   "-- dbdr\nCREATE DATABASE \"shop\";\n\nCREATE TABLE \"public\".\"t\" (a int);\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			resetFake(t)
+			path := schemaFile(t, content)
+			err := runRestore([]string{"-e=mysql", "-un=u", "-db=shop_test", "--schema=" + path})
+			if err == nil || !strings.Contains(err.Error(), "cannot rename a same-engine schema") || !strings.Contains(err.Error(), "creates shop") {
+				t.Fatalf("want a refusal naming the file's database, got %v", err)
+			}
+			if lastFake != nil && lastFake.connected {
+				t.Error("the server was connected to before the refusal")
+			}
+
+			resetFake(t)
+			if err := runRestore([]string{"-e=mysql", "-un=u", "-db=shop", "--schema=" + path}); err != nil {
+				t.Errorf("a matching --database must be accepted: %v", err)
+			}
+			resetFake(t)
+			if err := runRestore([]string{"-e=mysql", "-un=u", "--schema=" + path}); err != nil {
+				t.Errorf("no --database must be accepted: %v", err)
+			}
+		})
+	}
+}
+
+func TestSchemaDatabase(t *testing.T) {
+	cases := map[string]string{
+		"CREATE DATABASE IF NOT EXISTS `my``db`": "my`db",
+		`CREATE DATABASE "My ""DB"""`:            `My "DB"`,
+		"create database plain":                  "plain",
+		"CREATE DATABASE IF NOT EXISTS `a.b`":    "a.b",
+	}
+	for stmt, want := range cases {
+		if got, ok := schemaDatabase([]string{"CREATE TABLE x (a Int8)", stmt}); !ok || got != want {
+			t.Errorf("%s: got %q, %v; want %q", stmt, got, ok, want)
+		}
+	}
+	if _, ok := schemaDatabase([]string{"CREATE TABLE x (a Int8)"}); ok {
+		t.Error("no CREATE DATABASE statement must report not found")
+	}
+}
+
+// A table that already holds rows stops the restore before anything is
+// loaded, and every table is checked first.
+func TestRestore_NonEmptyTableIsRefused(t *testing.T) {
+	resetFake(t)
+	fakeNonEmpty = map[string]bool{"shop.items": true}
+	zipPath := nativeZip(t, "shop/orders.native", "shop/items.native", "shop/users.native")
+	err := runRestore([]string{"-e=mysql", "-un=u", "--data=" + zipPath})
+	if err == nil || !strings.Contains(err.Error(), "shop.items") || !strings.Contains(err.Error(), "--append") {
+		t.Fatalf("want a refusal naming shop.items and --append, got %v", err)
+	}
+	want := []string{"check shop.orders", "check shop.items", "check shop.users"}
+	if !reflect.DeepEqual(lastFake.events, want) {
+		t.Errorf("events %v, want only the three checks %v", lastFake.events, want)
+	}
+}
+
+func TestRestore_AppendLoadsIntoNonEmptyTables(t *testing.T) {
+	resetFake(t)
+	fakeNonEmpty = map[string]bool{"shop.items": true}
+	zipPath := nativeZip(t, "shop/orders.native", "shop/items.native")
+	if err := runRestore([]string{"-e=mysql", "-un=u", "--append", "--data=" + zipPath}); err != nil {
+		t.Fatalf("runRestore --append: %v", err)
+	}
+	want := []string{"before", "load shop.orders", "load shop.items", "after"}
+	if !reflect.DeepEqual(lastFake.events, want) {
+		t.Errorf("events %v, want %v (no checks with --append)", lastFake.events, want)
+	}
+}
+
+// The guard brackets the whole load, and its undo runs when a table fails.
+func TestRestore_LoadGuardBracketsTheLoad(t *testing.T) {
+	resetFake(t)
+	zipPath := nativeZip(t, "shop/a.native", "shop/b.native")
+	if err := runRestore([]string{"-e=mysql", "-un=u", "--data=" + zipPath}); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"check shop.a", "check shop.b", "before", "load shop.a", "load shop.b", "after"}
+	if !reflect.DeepEqual(lastFake.events, want) {
+		t.Errorf("events %v, want %v", lastFake.events, want)
+	}
+}
+
+func TestRestore_LoadGuardUndoRunsWhenATableFails(t *testing.T) {
+	resetFake(t)
+	fakeLoadErr, fakeLoadFailTable = errors.New("disk full"), "a"
+	zipPath := nativeZip(t, "shop/a.native", "shop/b.native")
+	err := runRestore([]string{"-e=mysql", "-un=u", "--data=" + zipPath})
+	if err == nil || !strings.Contains(err.Error(), "disk full") {
+		t.Fatalf("want the load error, got %v", err)
+	}
+	want := []string{"check shop.a", "check shop.b", "before", "load shop.a", "after"}
+	if !reflect.DeepEqual(lastFake.events, want) {
+		t.Errorf("events %v, want %v", lastFake.events, want)
+	}
+	if lastFake.afterCtxErr != nil {
+		t.Errorf("the undo ran with a dead context: %v", lastFake.afterCtxErr)
+	}
+}
+
+// A failed undo is an error even when every table loaded, and it does not
+// hide a load error.
+func TestRestore_LoadGuardUndoFailureIsReported(t *testing.T) {
+	resetFake(t)
+	fakeAfterErr = errors.New("1 materialized view(s) are still detached")
+	zipPath := nativeZip(t, "shop/a.native")
+	err := runRestore([]string{"-e=mysql", "-un=u", "--data=" + zipPath})
+	if err == nil || !strings.Contains(err.Error(), "still detached") {
+		t.Fatalf("want the undo error, got %v", err)
+	}
+
+	resetFake(t)
+	fakeAfterErr = errors.New("1 materialized view(s) are still detached")
+	fakeLoadErr, fakeLoadFailTable = errors.New("disk full"), "a"
+	err = runRestore([]string{"-e=mysql", "-un=u", "--data=" + zipPath})
+	if err == nil || !strings.Contains(err.Error(), "disk full") || !strings.Contains(err.Error(), "still detached") {
+		t.Fatalf("want both errors, got %v", err)
+	}
+}

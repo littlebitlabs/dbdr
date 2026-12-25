@@ -15,7 +15,14 @@ tested). Each bug also has a GitHub issue.
 | 6 | [#6](https://github.com/littlebitlabs/dbdr/issues/6) | Security: ClickHouse connections are never encrypted; native data sends the password in plain text | fixed | [research](0006-clickhouse-no-tls-research.md) | [design](0006-clickhouse-no-tls-design.md) |
 | 7 | [#7](https://github.com/littlebitlabs/dbdr/issues/7) | Security: Postgres TLS silently falls back to plain text and never verifies the certificate | fixed | [research](0007-postgres-sslmode-prefer-research.md) | [design](0007-postgres-sslmode-prefer-design.md) |
 | 8 | [#8](https://github.com/littlebitlabs/dbdr/issues/8) | Security: dump files are created readable by every local user (0644) | fixed | [research](0008-dump-files-world-readable-research.md) | [design](0008-dump-files-world-readable-design.md) |
-| 9 | not filed yet | Security: releases are built with an unsupported Go (1.25.3) and outdated dependencies; 55 known vulnerabilities in the shipped binary | open, design awaiting approval | [research](0009-vulnerable-toolchain-and-dependencies-research.md) | [design](0009-vulnerable-toolchain-and-dependencies-design.md) |
+| 9 | not filed yet | Security: releases are built with an unsupported Go (1.25.3) and outdated dependencies; 55 known vulnerabilities in the shipped binary | fixed (v0.10.1) | [research](0009-vulnerable-toolchain-and-dependencies-research.md) | [design](0009-vulnerable-toolchain-and-dependencies-design.md) |
+| 10 | not filed yet | A retried native load stores the rows twice | fixed, not yet released | [research](0010-retried-native-load-doubles-rows-research.md) | [design](0010-retried-native-load-doubles-rows-design.md) |
+| 11 | not filed yet | A native fetch trusts HTTP 200, and retries failures the server reported | fixed, not yet released | [research](0011-native-fetch-trusts-http-200-research.md) | [design](0011-native-fetch-trusts-http-200-design.md) |
+| 12 | not filed yet | Chunked dumps skip rows whose leading key is NULL | fixed, not yet released | [research](0012-null-leading-key-rows-skipped-research.md) | [design](0012-null-leading-key-rows-skipped-design.md) |
+| 13 | not filed yet | Materialized-view target tables restore short by default, and doubled with `--dump-mv-data` | fixed, not yet released | [research](0013-materialized-view-targets-lost-or-doubled-research.md) | [design](0013-materialized-view-targets-lost-or-doubled-design.md) |
+| 14 | not filed yet | A native dump holds a whole range, or a whole table, in memory | fixed, not yet released | [research](0014-native-dump-memory-unbounded-research.md) | [design](0014-native-dump-memory-unbounded-design.md) |
+| 15 | not filed yet | A same-engine restore ignores `--database` and appends to existing rows | fixed, not yet released | [research](0015-same-engine-restore-destination-research.md) | [design](0015-same-engine-restore-destination-design.md) |
+| 16 | not filed yet | A partitioned Postgres table is dumped twice and restored unpartitioned | fixed, not yet released | [research](0016-postgres-partitioned-tables-research.md) | [design](0016-postgres-partitioned-tables-design.md) |
 
 Bugs 1 to 4 were found on 2026-11-27, while every transcript in the
 `book/` was checked against real ClickHouse 26.6 and Postgres 16
@@ -23,3 +30,18 @@ servers loaded with `book/volume-1-inside-dbdr/shop-database.sql`. Bug
 5 was found on 2026-11-28, while checking the fix for bug 1. Bugs 6
 to 8 were found the same day, while writing Volume II of the book. Bug
 9 was found on 2026-12-03, while adding a `govulncheck` job to CI.
+Bugs 10 to 16 were reported by Commotion on 2026-12-24, from runs of
+v0.10.1 against ClickHouse 26.10.4 and PostgreSQL 18. All seven were
+reproduced the same day against ClickHouse 26.10.39.10 and PostgreSQL
+18.7.
+
+
+The seven designs were approved the same day, with the recommended
+option for each open decision: dump materialized-view data by default,
+refuse to load into tables that hold rows unless `--append` is given,
+and honour `--database` for a native archive. The fixes were
+implemented and checked on 2026-12-24 by `go test ./...` and by
+`scripts/integration.sh`, which gained one case per bug and passes all
+16 of its cases on the same two server versions. Each design note ends
+with an "As implemented" section that lists where the code differs from
+the design and what was not tested.

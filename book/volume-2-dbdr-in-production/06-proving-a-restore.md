@@ -138,7 +138,8 @@ something is wrong.
 6. **Sequences** on Postgres: an `INSERT` that uses each sequence
    should get the next id, not collide with a restored row.
 7. **Materialized views:** their totals against the source.
-   ClickHouse rebuilds them by trigger, and Postgres refreshes them after
+   ClickHouse restores their rows from the dump (or rebuilds them by
+   trigger, with `--rebuild-mv-data`), and Postgres refreshes them after
    loading.
 
 Write these down once, as a script, and run it after every restore.

@@ -21,6 +21,7 @@ func TestBuildRangePredicates_SingleColumnKey(t *testing.T) {
 		"id <= 100",
 		"id > 100 AND id <= 200",
 		"id > 200",
+		"NOT ifNull((id) = (id), 0)", // bug 0012: NULL and NaN keys match no range
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("got %v, want %v", got, want)
@@ -30,8 +31,8 @@ func TestBuildRangePredicates_SingleColumnKey(t *testing.T) {
 func TestBuildRangePredicates_RangeCount(t *testing.T) {
 	boundaries := []string{"1", "2", "3"}
 	got := buildRangePredicates("id", boundaries)
-	if len(got) != len(boundaries)+1 {
-		t.Errorf("expected %d predicates for %d boundaries, got %d", len(boundaries)+1, len(boundaries), len(got))
+	if len(got) != len(boundaries)+2 {
+		t.Errorf("expected %d predicates for %d boundaries, got %d", len(boundaries)+2, len(boundaries), len(got))
 	}
 }
 

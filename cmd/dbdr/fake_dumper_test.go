@@ -28,6 +28,11 @@ type fakeDumper struct {
 	connectDatabase string // cfg.Database seen by Connect
 	applyDatabase   string // cfg.Database seen by ApplyPortableSchema
 	dumpErr         error  // returned by Dump/DumpPortableSchema after writing some bytes
+
+	connected   bool
+	events      []string // restore calls, in order: "check db.t", "before", "load db.t", "after"
+	guardTables []dumper.TableRef
+	afterCtxErr error
 }
 
 var lastFake *fakeDumper
@@ -45,6 +50,7 @@ func (f *fakeDumper) Connect(ctx context.Context, cfg *config.Config) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.connectDatabase = cfg.Database
+	f.connected = true
 	return nil
 }
 func (f *fakeDumper) Close() error { return nil }
@@ -74,8 +80,45 @@ func (f *fakeDumper) DumpNative(ctx context.Context, zipPath string, cfg *config
 }
 func (f *fakeDumper) Exec(ctx context.Context, statement string) error { return nil }
 func (f *fakeDumper) RestoreNative(ctx context.Context, cfg *config.Config, database, table string, open func() (io.ReadCloser, error)) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.events = append(f.events, "load "+database+"."+table)
+	if fakeLoadErr != nil && table == fakeLoadFailTable {
+		return fakeLoadErr
+	}
 	return nil
 }
+
+// HasRows makes the fake a dumper.RowChecker.
+func (f *fakeDumper) HasRows(ctx context.Context, cfg *config.Config, database, table string) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.events = append(f.events, "check "+database+"."+table)
+	return fakeNonEmpty[database+"."+table], nil
+}
+
+// BeforeLoad makes the fake a dumper.LoadGuard.
+func (f *fakeDumper) BeforeLoad(ctx context.Context, cfg *config.Config, tables []dumper.TableRef) (func(context.Context) error, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.events = append(f.events, "before")
+	f.guardTables = tables
+	return func(ctx context.Context) error {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		f.events = append(f.events, "after")
+		f.afterCtxErr = ctx.Err()
+		return fakeAfterErr
+	}, nil
+}
+
+var (
+	fakeNonEmpty      map[string]bool // "db.table" -> already holds rows
+	fakeLoadErr       error           // returned by RestoreNative for fakeLoadFailTable
+	fakeLoadFailTable string
+	fakeAfterErr      error // returned by the function BeforeLoad hands back
+)
+
 func (f *fakeDumper) Finalize(ctx context.Context, cfg *config.Config) error { return nil }
 
 // Bug 0001: a failed SQL dump must not leave a complete-looking file.

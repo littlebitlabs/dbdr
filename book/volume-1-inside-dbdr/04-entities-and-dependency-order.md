@@ -188,20 +188,21 @@ func shouldDumpData(e *entity, dumpMVData bool, mvTargets map[string]bool) bool 
 }
 ```
 
-With the default settings, neither a materialized view nor the table it
-writes to gets its rows dumped. They will be rebuilt by the view's
-trigger when the source rows are loaded again. That is why
-`daily_units` was missing from the SQL dump in Chapter 1, and why
-replaying it still gave the right totals.
+With the default settings `dumpMVData` is true, and a materialized view
+and the table it writes to are dumped like any other table. With
+`--rebuild-mv-data` it is false: neither gets its rows dumped, and they
+are rebuilt by the view's trigger when the source rows are loaded again.
 
-That only works if every `CREATE` runs before any `INSERT`, so `Dump`
-has three layouts, chosen by flags:
+Each choice needs its own order of statements. Dumped rows must be
+loaded while the view does not yet exist, or it fires and the target
+holds them twice. Rebuilt rows need the view to exist before any source
+row arrives. So `Dump` has three layouts, chosen by flags:
 
 | Flags | Layout |
 |---|---|
 | `--only=schema` or `--only=data` | a single pass of whichever was asked for |
-| `--dump-mv-data` | each entity's `CREATE` followed at once by its own rows: an exact snapshot, with no trigger involved |
-| (default) | every `CREATE`, then a `-- Data` banner, then every `INSERT` |
+| (default) | each entity's `CREATE` followed at once by its own rows: an exact snapshot, with no trigger involved |
+| `--rebuild-mv-data` | every `CREATE`, then a `-- Data` banner, then every `INSERT`; materialized views and their targets have no rows and are rebuilt by the views |
 
 If you change either predicate, think through all three layouts, and
 run `entity_shoulddumpdata_test.go`.

@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"reflect"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -62,6 +63,7 @@ func (d *Dumper) DumpNative(ctx context.Context, zipPath string, cfg *config.Con
 
 	ordered, _ := topoSort(entities)
 	mvTargets := mvTargetSet(ordered)
+	warnRebuiltByViews(os.Stderr, ordered, cfg.DumpMVData)
 
 	f, err := compress.CreatePrivate(zipPath)
 	if err != nil {
@@ -93,6 +95,21 @@ func (d *Dumper) DumpNative(ctx context.Context, zipPath string, cfg *config.Con
 		return nil, err
 	}
 
+	// Each range is written to this file before it goes into the archive,
+	// so a failed attempt leaves nothing in a zip entry and dbdr's memory
+	// does not grow with the range (bug 0014). It is removed on every
+	// path out of this function.
+	spool, err := compress.NewSpool(zipPath)
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		if cerr := spool.Close(); err == nil && cerr != nil {
+			err = fmt.Errorf("remove spool file: %w", cerr)
+		}
+	}()
+	fetcher := &nativeFetcher{client: client, cfg: cfg, spool: spool}
+
 	for _, e := range ordered {
 		if !shouldDumpData(e, cfg.DumpMVData, mvTargets) {
 			continue
@@ -109,7 +126,7 @@ func (d *Dumper) DumpNative(ctx context.Context, zipPath string, cfg *config.Con
 			return written, fmt.Errorf("create zip entry %q: %w", entryName, err)
 		}
 
-		if err := dumpEntityNative(ctx, d, client, e, cfg, entryWriter); err != nil {
+		if err := dumpEntityNative(ctx, d, fetcher, e, cfg, entryWriter); err != nil {
 			_ = zw.Close()
 			return written, fmt.Errorf("%s.%s: %w", e.Database, e.Name, err)
 		}
@@ -122,10 +139,10 @@ func (d *Dumper) DumpNative(ctx context.Context, zipPath string, cfg *config.Con
 	return written, nil
 }
 
-func dumpEntityNative(ctx context.Context, d *Dumper, client *http.Client, e *entity, cfg *config.Config, dst io.Writer) error {
+func dumpEntityNative(ctx context.Context, d *Dumper, f *nativeFetcher, e *entity, cfg *config.Config, dst io.Writer) error {
 	keyExprs := splitTopLevelExpressions(e.SortingKey)
 	if len(keyExprs) == 0 {
-		return fetchRangeNative(ctx, client, cfg, e, "", dst)
+		return fetchRangeNative(ctx, f, e, "", dst)
 	}
 	splitExpr := keyExprs[0] // quantile aggregates take one expression; splitting on the leading key column is enough to partition every row into exactly one range
 
@@ -148,7 +165,7 @@ func dumpEntityNative(ctx context.Context, d *Dumper, client *http.Client, e *en
 		numRanges = maxNativeRanges
 	}
 	if numRanges == 1 {
-		return fetchRangeNative(ctx, client, cfg, e, "", dst)
+		return fetchRangeNative(ctx, f, e, "", dst)
 	}
 
 	fmt.Fprintf(os.Stderr, "\n  %s.%s: computing %d range boundaries on %s...", e.Database, e.Name, numRanges-1, splitExpr)
@@ -162,7 +179,7 @@ func dumpEntityNative(ctx context.Context, d *Dumper, client *http.Client, e *en
 			// alternative (offset-sampling a huge table one row position
 			// at a time) is what caused the regression this replaced.
 			fmt.Fprintf(os.Stderr, " unsupported key type, falling back to a single unchunked fetch\n")
-			return fetchRangeNative(ctx, client, cfg, e, "", dst)
+			return fetchRangeNative(ctx, f, e, "", dst)
 		}
 		fmt.Fprintln(os.Stderr)
 		return fmt.Errorf("compute range boundaries: %w", err)
@@ -173,7 +190,7 @@ func dumpEntityNative(ctx context.Context, d *Dumper, client *http.Client, e *en
 	for i, predicate := range predicates {
 		fmt.Fprintf(os.Stderr, "  %s.%s: range %d/%d...", e.Database, e.Name, i+1, len(predicates))
 		rangeStart := time.Now()
-		if err := fetchRangeNative(ctx, client, cfg, e, predicate, dst); err != nil {
+		if err := fetchRangeNative(ctx, f, e, predicate, dst); err != nil {
 			fmt.Fprintln(os.Stderr)
 			return err
 		}
@@ -286,47 +303,87 @@ func formatRangeBoundary(v any, chType string) string {
 // first, > prev AND <= next for each middle range, > last for the tail.
 // A single unbounded range (empty predicate) is returned if there are no
 // boundaries at all.
+//
+// One more predicate follows the ranges: the rows whose key compares with
+// no boundary at all, because it is NULL or NaN. Those are the rows whose
+// key is not equal to itself, and without this fetch they were in no
+// range and silently left out of the dump (bug 0012). The ranges
+// themselves are unchanged, so they still use the primary index.
 func buildRangePredicates(splitExpr string, boundaries []string) []string {
 	if len(boundaries) == 0 {
 		return []string{""}
 	}
 
-	predicates := make([]string, 0, len(boundaries)+1)
+	predicates := make([]string, 0, len(boundaries)+2)
 	predicates = append(predicates, fmt.Sprintf("%s <= %s", splitExpr, boundaries[0]))
 	for i := 1; i < len(boundaries); i++ {
 		predicates = append(predicates, fmt.Sprintf("%s > %s AND %s <= %s", splitExpr, boundaries[i-1], splitExpr, boundaries[i]))
 	}
 	predicates = append(predicates, fmt.Sprintf("%s > %s", splitExpr, boundaries[len(boundaries)-1]))
+	predicates = append(predicates, incomparableKeyPredicate(splitExpr))
 	return predicates
 }
 
+// incomparableKeyPredicate matches the rows whose key expression is NULL
+// or NaN: the comparison of such a key with itself is NULL or false.
+func incomparableKeyPredicate(keyExpr string) string {
+	return fmt.Sprintf("NOT ifNull((%s) = (%s), 0)", keyExpr, keyExpr)
+}
+
+// nativeFetcher fetches ranges in Native format over HTTP for one dump.
+type nativeFetcher struct {
+	client *http.Client
+	cfg    *config.Config
+	spool  *compress.Spool
+
+	// waitEnd is set once a server is found that does not mark a failure
+	// inside a 200 response (see httpFetchNative); every later request
+	// then asks the server to finish the query before it answers.
+	waitEnd bool
+
+	// sleep waits between attempts; nil means time.Sleep. Tests replace it.
+	sleep func(time.Duration)
+}
+
+func (f *nativeFetcher) wait(d time.Duration) {
+	if f.sleep != nil {
+		f.sleep(d)
+		return
+	}
+	time.Sleep(d)
+}
+
 // fetchRangeNative fetches one range's data in Native format over HTTP and
-// appends it to dst. The response is buffered in full before being
-// written to dst, so a failed attempt never leaves partial/corrupt bytes
-// in the output -- a retry re-issues the exact same (static) query.
-func fetchRangeNative(ctx context.Context, client *http.Client, cfg *config.Config, e *entity, predicate string, dst io.Writer) error {
+// appends it to dst. The response goes to the spool file first and is
+// copied to dst only when it is complete, so a failed attempt never
+// leaves partial bytes in the output -- a retry re-issues the exact same
+// (static) query. Only network failures are retried: an error the server
+// reported would be reported again (bug 0011).
+func fetchRangeNative(ctx context.Context, f *nativeFetcher, e *entity, predicate string, dst io.Writer) error {
 	query := fmt.Sprintf("SELECT * FROM %s.%s", quoteIdent(e.Database), quoteIdent(e.Name))
 	if predicate != "" {
 		query += " WHERE " + predicate
 	}
 	query += " FORMAT Native"
 
-	maxAttempts := cfg.FetchRetries + 1
+	maxAttempts := f.cfg.FetchRetries + 1
 	if maxAttempts < 1 {
 		maxAttempts = 1
 	}
 
-	var buf bytes.Buffer
 	var lastErr error
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
-		buf.Reset()
-		err := httpFetchNative(ctx, client, cfg, e.Database, query, &buf)
+		err := httpFetchNative(ctx, f, e.Database, query)
 		if err == nil {
-			_, werr := dst.Write(buf.Bytes())
-			return werr
+			if err := f.spool.CopyTo(dst, 0, 0); err != nil {
+				return err
+			}
+			// Give the disk back before the next range is fetched.
+			return f.spool.Reset()
 		}
 		lastErr = err
 		if attempt == maxAttempts || !isRetryableErr(err) {
+			_ = f.spool.Reset()
 			return fmt.Errorf("fetch range (attempt %d/%d): %w", attempt, maxAttempts, err)
 		}
 
@@ -334,100 +391,145 @@ func fetchRangeNative(ctx context.Context, client *http.Client, cfg *config.Conf
 		if backoff > 30*time.Second {
 			backoff = 30 * time.Second
 		}
-		time.Sleep(backoff)
+		fmt.Fprintf(os.Stderr, "\n  %s.%s: fetch attempt %d/%d failed (%v), retrying in %s...", e.Database, e.Name, attempt, maxAttempts, err, backoff)
+		f.wait(backoff)
 	}
 	return lastErr
 }
 
-// RestoreNative loads a Native-format data stream into database.table via
-// an HTTP INSERT, for `dbdr restore`. open is called fresh for each
-// retry attempt (e.g. re-opening a zip archive entry), so no seekable
-// stream is required.
-func (d *Dumper) RestoreNative(ctx context.Context, cfg *config.Config, database, table string, open func() (io.ReadCloser, error)) error {
-	client, err := newHTTPClient(cfg)
-	if err != nil {
-		return err
-	}
-	query := fmt.Sprintf("INSERT INTO %s.%s FORMAT Native", quoteIdent(database), quoteIdent(table))
-
-	maxAttempts := cfg.FetchRetries + 1
-	if maxAttempts < 1 {
-		maxAttempts = 1
-	}
-
-	var lastErr error
-	for attempt := 1; attempt <= maxAttempts; attempt++ {
-		err := httpInsertNative(ctx, client, cfg, database, query, open)
-		if err == nil {
-			return nil
-		}
-		lastErr = err
-		if attempt == maxAttempts || !isRetryableErr(err) {
-			return fmt.Errorf("load %s.%s (attempt %d/%d): %w", database, table, attempt, maxAttempts, err)
-		}
-
-		backoff := time.Duration(1<<uint(attempt-1)) * time.Second
-		if backoff > 30*time.Second {
-			backoff = 30 * time.Second
-		}
-		time.Sleep(backoff)
-	}
-	return lastErr
+// serverError is a failure the ClickHouse server itself reported, either
+// as a non-200 status or as an exception inside a 200 response. It is
+// never retried: the same query would fail the same way, and its text
+// must reach the operator as the server wrote it (bug 0011).
+type serverError struct {
+	Status  int    // HTTP status of the response
+	Code    int    // ClickHouse error code, 0 if not known
+	Message string // the server's own text
 }
 
-func httpInsertNative(ctx context.Context, client *http.Client, cfg *config.Config, database, query string, open func() (io.ReadCloser, error)) error {
-	r, err := open()
-	if err != nil {
-		return err
+func (e *serverError) Error() string {
+	if e.Status == http.StatusOK {
+		// The query failed after the server had already answered 200.
+		return "clickhouse failed the query part-way through its response: " + e.Message
 	}
-	defer r.Close()
-
-	u := fmt.Sprintf("%s/?database=%s&query=%s", httpBaseURL(cfg), url.QueryEscape(database), url.QueryEscape(query))
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, u, r)
-	if err != nil {
-		return err
-	}
-	if cfg.Username != "" {
-		req.SetBasicAuth(cfg.Username, cfg.Password)
-	}
-
-	resp, err := client.Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return fmt.Errorf("clickhouse http %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
-	}
-	_, err = io.Copy(io.Discard, resp.Body)
-	return err
+	return fmt.Sprintf("clickhouse http %d: %s", e.Status, e.Message)
 }
 
-func httpFetchNative(ctx context.Context, client *http.Client, cfg *config.Config, database, query string, dst io.Writer) error {
-	u := fmt.Sprintf("%s/?database=%s", httpBaseURL(cfg), url.QueryEscape(database))
+var exceptionCodeRE = regexp.MustCompile(`^Code: (\d+)`)
+
+func newServerError(status int, headerCode, message string) *serverError {
+	message = strings.TrimSpace(message)
+	code, _ := strconv.Atoi(headerCode)
+	if code == 0 {
+		if m := exceptionCodeRE.FindStringSubmatch(message); m != nil {
+			code, _ = strconv.Atoi(m[1])
+		}
+	}
+	return &serverError{Status: status, Code: code, Message: message}
+}
+
+// exceptionTagHeader names the response header that carries the random
+// tag ClickHouse uses to mark an exception inside a response body.
+const exceptionTagHeader = "X-ClickHouse-Exception-Tag"
+
+// exceptionTailSize is how much of the end of a response is examined for
+// an exception marker. A server message is far shorter than this.
+const exceptionTailSize = 4096
+
+// exceptionInTail reports whether tail, the end of a 200 response whose
+// headers carried tag, ends with ClickHouse's exception marker, and
+// returns the server's message if so.
+//
+// A query that fails after the server has sent its 200 status cannot
+// change that status any more. The server instead ends the body with
+//
+//	\r\n__exception__\r\n<tag>\r\n<message>\n<length> <tag>\r\n__exception__\r\n
+//
+// where <tag> is a random string sent in the response headers, so the
+// data cannot contain it by accident.
+func exceptionInTail(tail []byte, tag string) (string, bool) {
+	suffix := []byte(" " + tag + "\r\n__exception__\r\n")
+	if tag == "" || !bytes.HasSuffix(tail, suffix) {
+		return "", false
+	}
+	rest := tail[:len(tail)-len(suffix)]
+	// rest now ends with "<message>\n<length>".
+	if i := bytes.LastIndexByte(rest, '\n'); i >= 0 {
+		rest = rest[:i]
+	}
+	opening := []byte("__exception__\r\n" + tag + "\r\n")
+	if i := bytes.LastIndex(rest, opening); i >= 0 {
+		rest = rest[i+len(opening):]
+	}
+	return string(rest), true
+}
+
+// httpFetchNative runs query and writes the response body to f.spool,
+// which it empties first. It returns a *serverError for a failure the
+// server reported and the transport's error for a network failure.
+func httpFetchNative(ctx context.Context, f *nativeFetcher, database, query string) error {
+	for {
+		retry, err := httpFetchNativeOnce(ctx, f, database, query)
+		if !retry {
+			return err
+		}
+	}
+}
+
+func httpFetchNativeOnce(ctx context.Context, f *nativeFetcher, database, query string) (again bool, err error) {
+	if err := f.spool.Reset(); err != nil {
+		return false, err
+	}
+
+	u := fmt.Sprintf("%s/?database=%s", httpBaseURL(f.cfg), url.QueryEscape(database))
+	if f.waitEnd {
+		u += "&wait_end_of_query=1"
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, u, strings.NewReader(query))
 	if err != nil {
-		return err
+		return false, err
 	}
-	if cfg.Username != "" {
-		req.SetBasicAuth(cfg.Username, cfg.Password)
+	if f.cfg.Username != "" {
+		req.SetBasicAuth(f.cfg.Username, f.cfg.Password)
 	}
 
-	resp, err := client.Do(req)
+	resp, err := f.client.Do(req)
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return fmt.Errorf("clickhouse http %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, exceptionTailSize))
+		return false, newServerError(resp.StatusCode, resp.Header.Get("X-ClickHouse-Exception-Code"), string(body))
 	}
 
-	_, err = io.Copy(dst, resp.Body)
-	return err
+	tag := resp.Header.Get(exceptionTagHeader)
+	if tag == "" && !f.waitEnd {
+		// This server does not mark a failure inside a 200 response, so a
+		// body that stops early could not be told from a complete one.
+		// Ask it to finish each query before answering instead: a
+		// failure then arrives as an error status.
+		f.waitEnd = true
+		fmt.Fprintf(os.Stderr, "\n  note: this server does not mark failed responses; using wait_end_of_query=1 for the rest of the dump\n")
+		return true, nil
+	}
+
+	_, copyErr := io.Copy(f.spool, resp.Body)
+
+	// Look for the server's own report before the transport's: on a direct
+	// connection a failed query also ends the response early, and the
+	// server's message is the useful one.
+	if tag != "" {
+		tail, err := f.spool.Tail(exceptionTailSize)
+		if err != nil {
+			return false, err
+		}
+		if msg, ok := exceptionInTail(tail, tag); ok {
+			return false, newServerError(resp.StatusCode, "", msg)
+		}
+	}
+	return false, copyErr
 }
 
 // newHTTPClient returns the client used for native data over ClickHouse's

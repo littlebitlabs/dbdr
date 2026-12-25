@@ -1,6 +1,11 @@
 package clickhouse
 
-import "strings"
+import (
+	"fmt"
+	"io"
+	"sort"
+	"strings"
+)
 
 // entity is one dumpable object in a ClickHouse database: a table, view,
 // materialized view, dictionary, or distributed/other special table.
@@ -95,11 +100,58 @@ func mvTargetSet(entities []*entity) map[string]bool {
 	return targets
 }
 
+// rebuiltByViews lists, for a dump taken with --rebuild-mv-data, every
+// entity whose data is being left out, each with the reason, as one line
+// for the operator. Leaving data out of a backup is never done silently:
+// whatever such a table holds that its source tables no longer do cannot
+// be rebuilt, and is not in the dump (bug 0013).
+func rebuiltByViews(entities []*entity) []string {
+	feeders := map[string][]string{} // target table -> views that write to it
+	for _, e := range entities {
+		if e.Engine == "MaterializedView" && e.MVTarget != "" {
+			feeders[e.MVTarget] = append(feeders[e.MVTarget], e.Name)
+		}
+	}
+	mvTargets := mvTargetSet(entities)
+
+	var lines []string
+	for _, e := range entities {
+		if !e.hasData() || shouldDumpData(e, false, mvTargets) {
+			continue
+		}
+		if e.Engine == "MaterializedView" {
+			lines = append(lines, fmt.Sprintf("%s.%s: data not dumped (--rebuild-mv-data: the materialized view rebuilds it on restore)", e.Database, e.Name))
+			continue
+		}
+		views := feeders[e.Name]
+		sort.Strings(views)
+		lines = append(lines, fmt.Sprintf("%s.%s: data not dumped (--rebuild-mv-data: filled on restore by materialized view %s)",
+			e.Database, e.Name, strings.Join(views, ", ")))
+	}
+	return lines
+}
+
+// warnRebuiltByViews prints rebuiltByViews's lines when the dump leaves
+// that data out.
+func warnRebuiltByViews(w io.Writer, entities []*entity, dumpMVData bool) {
+	if dumpMVData {
+		return
+	}
+	lines := rebuiltByViews(entities)
+	if len(lines) == 0 {
+		return
+	}
+	fmt.Fprintln(w) // the caller's progress line is still open
+	for _, line := range lines {
+		fmt.Fprintf(w, "  %s\n", line)
+	}
+}
+
 // shouldDumpData decides whether e's data should be written as INSERT
 // statements, given the --dump-mv-data setting and which tables are
 // materialized-view targets.
 //
-// When dumpMVData is false (the default), no materialized view's own data
+// When dumpMVData is false (--rebuild-mv-data), no materialized view's own data
 // is dumped, and neither is the data of any table that's an explicit
 // TO-target of one -- both are left to be repopulated live by the MV's
 // trigger when its source table's data is (re)inserted during replay. That

@@ -40,6 +40,13 @@ func createStatement(e *entity) string {
 func createTableStatement(e *entity) string {
 	var lines []string
 	for _, c := range e.Columns {
+		if e.PartitionOf != nil {
+			// A partition shares its parent's identity sequence, and
+			// Postgres refuses to attach a table that has an identity
+			// column of its own. The column stays NOT NULL; values
+			// inserted through the parent come from the parent's column.
+			c.Identity = ""
+		}
 		lines = append(lines, "    "+columnDDL(c))
 	}
 	for _, con := range e.Constraints {
@@ -50,6 +57,9 @@ func createTableStatement(e *entity) string {
 	fmt.Fprintf(&b, "CREATE TABLE %s (\n", e.qualifiedName())
 	b.WriteString(strings.Join(lines, ",\n"))
 	b.WriteString("\n)")
+	if e.PartitionKey != "" {
+		b.WriteString(" PARTITION BY " + e.PartitionKey)
+	}
 
 	for _, idx := range e.IndexDefs {
 		b.WriteString(";\n")
@@ -98,6 +108,38 @@ func createSequenceStatement(e *entity) string {
 func ownedByStatement(e *entity) string {
 	return fmt.Sprintf("ALTER SEQUENCE %s OWNED BY %s.%s.%s",
 		e.qualifiedName(), quoteIdent(e.SeqOwnerSchema), quoteIdent(e.SeqOwnerTable), quoteIdent(e.SeqOwnerColumn))
+}
+
+// attachStatements returns the statements that put every partition back
+// under its parent, and every inheritance child back under its parents,
+// for entities in the given (dependency) order. They run after every
+// table has been created.
+//
+// A partition is created as a complete table of its own, with its own
+// columns, constraints and indexes, and attached afterwards -- not with
+// CREATE TABLE ... PARTITION OF. Created that way it would inherit the
+// parent's key and indexes, and dbdr would have to work out which of the
+// partition's own to leave out; with ATTACH PARTITION, Postgres matches
+// the partition's existing constraints and indexes to the parent's.
+//
+// Because ordered lists a parent before its children, a partition that
+// is itself partitioned is attached to its parent before its own
+// partitions are attached to it.
+func attachStatements(ordered []*entity) []string {
+	var out []string
+	for _, e := range ordered {
+		if e.Kind != kindTable {
+			continue
+		}
+		if e.PartitionOf != nil {
+			out = append(out, fmt.Sprintf("ALTER TABLE %s ATTACH PARTITION %s %s",
+				e.PartitionOf.qualifiedName(), e.qualifiedName(), e.PartitionBound))
+		}
+		for _, parent := range e.Inherits {
+			out = append(out, fmt.Sprintf("ALTER TABLE %s INHERIT %s", e.qualifiedName(), parent.qualifiedName()))
+		}
+	}
+	return out
 }
 
 func quoteLiteral(s string) string {

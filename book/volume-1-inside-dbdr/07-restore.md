@@ -75,10 +75,26 @@ each one is loaded with an opener:
 ```go
 for _, e := range entries {
     if err := d.RestoreNative(ctx, cfg, e.Database, e.Table, e.file.Open); err != nil {
-        return fmt.Errorf("load %s.%s: %w", e.Database, e.Table, err)
+        return err
     }
 }
 ```
+
+Three things happen before that loop.
+
+- If `--database` was given, every entry is pointed at it
+  (`retargetEntries`). An archive of more than one database is refused.
+- Unless `--append` was given, every table is asked whether it holds
+  rows (`dumper.RowChecker`). If any does, nothing is loaded.
+- A backend that implements `dumper.LoadGuard` prepares the destination
+  and returns the function that undoes it; restore defers that function,
+  so it runs however the load ends. ClickHouse uses this to detach the
+  materialized views whose targets are in the archive
+  (`viewsToDetach`, a pure function of the server's views and the
+  archive's entries).
+
+Both interfaces are optional, checked with a type assertion. A backend
+that has no need of them implements neither.
 
 `e.file` is a `*zip.File`, and its `Open` method is already an opener
 of the right type.
@@ -87,6 +103,15 @@ ClickHouse posts the stream to `INSERT INTO ... FORMAT Native` over
 HTTP. Postgres passes it to `CopyFrom`. If an attempt fails, the
 backend calls `open` again and starts over from byte zero. This is why
 the interface takes a function and not a reader.
+
+Starting over is only safe if the table is first put back as it was.
+An `INSERT` that ends in a network error may have stored none of its
+rows, some, or all of them. So both backends note whether the table was
+empty before the first attempt, repeat a load only after a network
+error, and empty the table before they do. ClickHouse also gives each
+`INSERT` a `query_id` and waits until `system.processes` no longer
+lists it. A table that was not empty, or (ClickHouse) one an attached
+materialized view reads from, gets one attempt.
 
 ## Loading portable data
 
@@ -178,6 +203,11 @@ have a very good reason:
   instead of replacing that server's tables.
 - **`CREATE DATABASE IF NOT EXISTS`** (ClickHouse), or its `Exec`
   equivalent (Postgres), so a schema file contains everything it needs.
+- **No load into a table that holds rows** unless `--append` is given.
+  A native load adds to a table; run twice, it doubles it.
+- **`--database` is honoured or refused.** It redirects a native archive
+  and is checked against a same-engine schema file, which names its own
+  database. It is never ignored.
 - **No password in argv**, on restore as much as on dump.
 
 ## Exercises

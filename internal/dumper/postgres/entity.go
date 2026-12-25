@@ -70,6 +70,22 @@ type entity struct {
 	// --format=native; empty means "no usable key, fetch unchunked".
 	PrimaryKey []string
 
+	// PartitionKey is the partitioning clause of a partitioned table, as
+	// pg_get_partkeydef() gives it (e.g. "RANGE (ts)"); "" for a table
+	// that is not partitioned. A partitioned table stores no rows itself.
+	PartitionKey string
+
+	// PartitionOf is the table this one is a partition of, and
+	// PartitionBound its bound as pg_get_expr(relpartbound) gives it
+	// ("FOR VALUES FROM (...) TO (...)", or "DEFAULT"). nil for a table
+	// that is not a partition. A partition can itself be partitioned.
+	PartitionOf    *relRef
+	PartitionBound string
+
+	// Inherits lists the tables this one inherits from in the older,
+	// non-partition sense (CREATE TABLE ... INHERITS), in order.
+	Inherits []relRef
+
 	// dependsOn holds the qualified names (see key()) of entities that
 	// must be created before this one.
 	dependsOn map[string]struct{}
@@ -97,6 +113,27 @@ func (e *entity) addDependency(key string) {
 	e.dependsOn[key] = struct{}{}
 }
 
+// isPartitioned reports whether e is a partitioned table: one that only
+// routes rows to its partitions and stores none itself.
+func (e *entity) isPartitioned() bool {
+	return e.Kind == kindTable && e.PartitionKey != ""
+}
+
+// dataSource is what a data query reads e's rows FROM.
+//
+// An ordinary table is read with ONLY, so that a table other tables
+// inherit from yields its own rows and not theirs as well: those are
+// dumped under the children, and without ONLY every such row was dumped
+// twice (bug 0016). A partitioned table has no rows of its own, so the
+// one path that reads it (the portable format, which carries it as a
+// single table) reads it whole.
+func (e *entity) dataSource() string {
+	if e.isPartitioned() {
+		return e.qualifiedName()
+	}
+	return "ONLY " + e.qualifiedName()
+}
+
 // hasData reports whether this entity's data should be extracted for
 // --format=native. Views have no storage; materialized views physically
 // store data but reject COPY (only REFRESH MATERIALIZED VIEW can populate
@@ -105,6 +142,22 @@ func (e *entity) addDependency(key string) {
 // which is also strictly more correct than replaying a stale snapshot
 // would be. Sequences have no row data of their own (their current value
 // is captured as part of their DDL instead, see ddl.go).
+//
+// A partitioned table has none either: its rows live in its partitions
+// and are dumped there. Dumping them under the parent as well doubled
+// every row on restore (bug 0016).
 func (e *entity) hasData() bool {
-	return e.Kind == kindTable
+	return e.Kind == kindTable && !e.isPartitioned()
+}
+
+// relRef names another relation.
+type relRef struct {
+	Schema string
+	Name   string
+}
+
+func (r relRef) key() string { return r.Schema + "." + r.Name }
+
+func (r relRef) qualifiedName() string {
+	return quoteIdent(r.Schema) + "." + quoteIdent(r.Name)
 }

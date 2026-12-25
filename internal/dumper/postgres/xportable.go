@@ -42,6 +42,14 @@ func portableTables(ctx context.Context, conn *pgx.Conn, database string) ([]*en
 	for _, e := range entities {
 		switch e.Kind {
 		case kindTable:
+			if e.PartitionOf != nil {
+				// The portable schema has no notion of partitioning. A
+				// partitioned table is carried as one table holding every
+				// row, read through the parent, so its partitions are
+				// left out: including them too would carry each row
+				// twice (bug 0016).
+				continue
+			}
 			tables = append(tables, e)
 		case kindView, kindMatview:
 			fmt.Fprintf(os.Stderr, "warning: %s has no portable equivalent, not included (skipped)\n", e.qualifiedName())
@@ -165,7 +173,7 @@ func (d *Dumper) DumpPortableData(ctx context.Context, outputBase string, cfg *c
 		cols := schemaTables[i].Columns
 
 		var rowCount int64
-		countQuery := fmt.Sprintf("SELECT count(*) FROM %s", e.qualifiedName())
+		countQuery := fmt.Sprintf("SELECT count(*) FROM %s", e.dataSource())
 		if err := conn.QueryRow(ctx, countQuery).Scan(&rowCount); err != nil {
 			return written, fmt.Errorf("postgres: count rows for %s: %w", e.qualifiedName(), err)
 		}
@@ -251,7 +259,7 @@ func dumpOneTablePortable(ctx context.Context, conn *pgx.Conn, pw *portable.Writ
 // tables small enough not to need chunking, and as the fallback for a
 // large table with no primary key to split ranges on.
 func streamTableRows(ctx context.Context, conn *pgx.Conn, pw *portable.Writer, e *entity, cols []schema.Column) (int, error) {
-	query := fmt.Sprintf("SELECT * FROM %s", e.qualifiedName())
+	query := fmt.Sprintf("SELECT * FROM %s", e.dataSource())
 	rows, err := conn.Query(ctx, query)
 	if err != nil {
 		return 0, fmt.Errorf("select data: %w", err)
@@ -324,7 +332,7 @@ func streamTableRowsChunked(ctx context.Context, conn *pgx.Conn, pw *portable.Wr
 // backoff as --format=native's Postgres range fetch) on failure with
 // the exact same (static) query.
 func fetchRangePortable(ctx context.Context, conn *pgx.Conn, cfg *config.Config, e *entity, predicate string, pw *portable.Writer, cols []schema.Column) (int, error) {
-	query := fmt.Sprintf("SELECT * FROM %s", e.qualifiedName())
+	query := fmt.Sprintf("SELECT * FROM %s", e.dataSource())
 	if predicate != "" {
 		query += " WHERE " + predicate
 	}

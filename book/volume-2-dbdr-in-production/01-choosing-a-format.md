@@ -47,8 +47,8 @@ after it.
 |---|---|---|---|---|
 | Tables and their rows | yes | schema only | rows only (pair with a schema dump) | yes |
 | Views | yes | yes | n/a | **left out** |
-| Materialized views | yes, rebuilt by trigger | `WITH NO DATA`, refreshed after load | n/a | **left out** |
-| A materialized view's target table | schema; rows rebuilt by trigger | n/a | rows | schema and rows |
+| Materialized views | yes | `WITH NO DATA`, refreshed after load | n/a | **left out** |
+| A materialized view's target table | schema and rows (rows rebuilt by trigger with `--rebuild-mv-data`) | n/a | rows (left out with `--rebuild-mv-data`) | schema and rows |
 | Sequences and their values | n/a | yes, with `setval` | n/a | **left out** |
 | Constraints and indexes | as declared | as declared | n/a | sort key only, as a plain index |
 | Column defaults | as declared | as declared | n/a | only `now()`, `true`, `false`, `0`, `1`; the rest are dropped with a warning |

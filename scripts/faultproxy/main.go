@@ -1,0 +1,194 @@
+// Command faultproxy is a TCP proxy that injects one network fault, for
+// dbdr's integration tests (scripts/integration.sh). It is a test tool:
+// it listens on 127.0.0.1 only and is never part of a dbdr release.
+//
+//	faultproxy -listen=39010 -upstream=39003 -mode=drop-reply
+//	faultproxy -listen=39010 -upstream=39003 -mode=cut-mid -after=20000000
+//	faultproxy -listen=39010 -upstream=39001 -mode=http10
+//
+// Modes:
+//
+//	drop-reply  The first connection that carries an INSERT: the request is
+//	            passed on whole, and the connection is closed when the
+//	            server's reply starts. The server has stored every row; the
+//	            client never learns it.
+//	cut-mid     The first connection that carries an INSERT: both sides are
+//	            closed once -after request bytes have been passed on. The
+//	            server has stored part of the rows.
+//	http10      Every connection: the request line is rewritten to
+//	            HTTP/1.0, as a reverse proxy with default settings does.
+//	            The server then cannot use chunked encoding, so a response
+//	            that fails part-way ends like a complete one.
+//
+// Every other connection passes through untouched. Each fault is logged
+// to standard error.
+package main
+
+import (
+	"bytes"
+	"flag"
+	"fmt"
+	"log"
+	"net"
+	"os"
+	"sync"
+	"sync/atomic"
+)
+
+func main() {
+	listen := flag.Int("listen", 0, "port to listen on (127.0.0.1)")
+	upstream := flag.Int("upstream", 0, "port to forward to (127.0.0.1)")
+	mode := flag.String("mode", "", "drop-reply | cut-mid | http10")
+	after := flag.Int64("after", 0, "cut-mid: request bytes to pass on before cutting")
+	flag.Parse()
+
+	switch *mode {
+	case "drop-reply", "http10":
+	case "cut-mid":
+		if *after <= 0 {
+			fmt.Fprintln(os.Stderr, "faultproxy: -mode=cut-mid needs -after")
+			os.Exit(2)
+		}
+	default:
+		fmt.Fprintln(os.Stderr, "faultproxy: -mode must be drop-reply, cut-mid or http10")
+		os.Exit(2)
+	}
+	if *listen == 0 || *upstream == 0 {
+		fmt.Fprintln(os.Stderr, "faultproxy: -listen and -upstream are required")
+		os.Exit(2)
+	}
+
+	ln, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", *listen))
+	if err != nil {
+		log.Fatalf("faultproxy: %v", err)
+	}
+	log.Printf("faultproxy: 127.0.0.1:%d -> 127.0.0.1:%d, mode %s", *listen, *upstream, *mode)
+
+	p := &proxy{upstream: fmt.Sprintf("127.0.0.1:%d", *upstream), mode: *mode, after: *after}
+	for {
+		c, err := ln.Accept()
+		if err != nil {
+			log.Fatalf("faultproxy: accept: %v", err)
+		}
+		go p.handle(c)
+	}
+}
+
+type proxy struct {
+	upstream string
+	mode     string
+	after    int64
+
+	mu   sync.Mutex
+	used bool // the one fault of drop-reply / cut-mid has been spent
+}
+
+// claim reports whether the request that starts in chunk is the one to
+// break: the first INSERT this proxy sees. A client reuses a connection
+// for several requests, so every chunk is looked at, not only the first
+// of a connection.
+func (p *proxy) claim(chunk []byte) bool {
+	if p.mode != "drop-reply" && p.mode != "cut-mid" {
+		return false
+	}
+	head := chunk
+	if len(head) > 600 {
+		head = head[:600]
+	}
+	if !bytes.HasPrefix(head, []byte("POST ")) || !bytes.Contains(head, []byte("INSERT")) {
+		return false
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.used {
+		return false
+	}
+	p.used = true
+	return true
+}
+
+func (p *proxy) handle(client net.Conn) {
+	defer client.Close()
+	server, err := net.Dial("tcp", p.upstream)
+	if err != nil {
+		log.Printf("faultproxy: dial upstream: %v", err)
+		return
+	}
+	defer server.Close()
+
+	buf := make([]byte, 64<<10)
+	n, err := client.Read(buf)
+	if err != nil {
+		return
+	}
+	first := buf[:n]
+	if p.mode == "http10" {
+		first = bytes.Replace(first, []byte(" HTTP/1.1\r\n"), []byte(" HTTP/1.0\r\n"), 1)
+	}
+	// faulty is set by the client->server side when it sees the request
+	// to break, and read by the server->client side.
+	var faulty atomic.Bool
+
+	done := make(chan struct{}, 2)
+
+	// client -> server
+	go func() {
+		defer func() { done <- struct{}{} }()
+		sent := int64(0) // request bytes passed on since the fault was armed
+		chunk := first
+		for {
+			if !faulty.Load() && p.claim(chunk) {
+				faulty.Store(true)
+			}
+			if _, err := server.Write(chunk); err != nil {
+				return
+			}
+			if faulty.Load() && p.mode == "cut-mid" {
+				sent += int64(len(chunk))
+				if sent >= p.after {
+					log.Printf("faultproxy: cut the connection after %d request bytes", sent)
+					client.Close()
+					server.Close()
+					return
+				}
+			}
+			n, err := client.Read(buf)
+			if err != nil {
+				if tcp, ok := server.(*net.TCPConn); ok {
+					_ = tcp.CloseWrite()
+				}
+				return
+			}
+			chunk = buf[:n]
+		}
+	}()
+
+	// server -> client
+	go func() {
+		defer func() { done <- struct{}{} }()
+		reply := make([]byte, 64<<10)
+		for {
+			n, err := server.Read(reply)
+			if n > 0 {
+				if faulty.Load() && p.mode == "drop-reply" {
+					log.Printf("faultproxy: dropped the server's reply")
+					client.Close()
+					server.Close()
+					return
+				}
+				if _, werr := client.Write(reply[:n]); werr != nil {
+					return
+				}
+			}
+			if err != nil {
+				if tcp, ok := client.(*net.TCPConn); ok {
+					_ = tcp.CloseWrite()
+				}
+				return
+			}
+		}
+	}()
+
+	<-done
+	<-done
+}

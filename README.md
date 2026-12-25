@@ -87,9 +87,10 @@ need to touch them):
 | `--add-drop-statement` | Precede each `CREATE` with `DROP ... IF EXISTS` (default `false` -- see below) |
 | `--split-insert-size` | Rows per multi-row `INSERT` statement; unset (or `0`) means single-row `INSERT`s, any positive value groups that many rows per statement |
 | `--data-compact` | `true` (default) = compact/machine-friendly single-line INSERTs, `false` = pretty/human-readable, one row per line |
-| `--dump-mv-data` | Dump an explicit data snapshot for materialized views (default `false` -- see below) |
+| `--rebuild-mv-data` | Leave out the data of materialized views and of the tables they write to, and let the views rebuild it on restore (default `false`: that data is dumped like any other table's -- see below) |
+| `--dump-mv-data` | The default since v0.11; still accepted so older scripts keep working. `--dump-mv-data=false` means `--rebuild-mv-data` |
 | `--fetch-batch-size` | Rows fetched per query for tables with a usable sorting key (default 100000) -- see below |
-| `--fetch-retries` | Retry attempts per chunk on a transient network/connection error before giving up (default 5) |
+| `--fetch-retries` | Retry attempts per chunk on a network error before giving up (default 5). An error the server itself reports is never retried |
 | `--compress` | Compress the output as it's written: `none`, `gzip`, `zip` (default `none`) |
 
 Two more flags exist outside the tables above because they short-circuit
@@ -223,7 +224,7 @@ Turn it on (`--add-drop-statement`) when you actually want drop-and-replace sema
 recreating a database from scratch, refreshing a staging environment from
 a snapshot, etc. Every object gets `DROP ... IF EXISTS` right before its
 `CREATE`, with one exception: Views and MaterializedViews are dropped
-once, up front, by the same preamble described in `--dump-mv-data` above
+once, up front, by a preamble at the top of the file
 (not repeated again right before each one's own `CREATE` -- earlier
 builds did this and printed the same `DROP TABLE IF EXISTS` for a view
 twice).
@@ -290,69 +291,86 @@ holds one live connection per database touched during a run rather than
 switching a single connection's target the way ClickHouse does; this is
 entirely internal and invisible from the CLI.
 
-## Materialized view data: `--dump-mv-data`
+## Materialized view data: `--rebuild-mv-data`
 
-This section (and the `--dump-mv-data` flag) is **ClickHouse-specific** --
-see [Materialized views and sequences (Postgres)](#materialized-views-and-sequences-postgres)
+This section is **ClickHouse-specific** -- see
+[Materialized views and sequences (Postgres)](#materialized-views-and-sequences-postgres)
 below for how Postgres is handled instead, since it has no equivalent of a
 live materialized-view trigger at all.
 
-This is the setting most likely to bite you, so it gets its own section.
-
 A materialized view's "data" is really just the table it writes into --
 either an explicit `TO <table>` target, or (if no `TO` clause) an internal
-table ClickHouse manages for it. Either way, that data can be reproduced
-two different ways on replay, and they are **not both safe at once**:
+table ClickHouse manages for it. That data can come back two ways on
+restore, and they are **not both safe at once**:
 
-1. **Dump it explicitly** (`--dump-mv-data`): the target table's
-   own data is written out as `INSERT` statements, same as any other
-   table, giving an exact point-in-time snapshot.
-2. **Let the trigger repopulate it**: create the materialized view first,
-   then insert the source table's data -- ClickHouse's own MV trigger
-   fires on each insert and writes the transformed rows into the target,
-   live, during replay.
+1. **From the dump**: the target table's own rows are written out like
+   any other table's. This is an exact copy of what the table held.
+2. **From the view's trigger**: the view exists first, the source table's
+   rows are inserted, and ClickHouse writes the transformed rows into the
+   target as they arrive.
 
-If both happen for the same rows, you get duplicates: the explicit
-snapshot plus whatever the trigger re-adds on top of it. Which one
-actually happens depends on how the destination is loaded relative to when
-the materialized view exists there -- and that is DBA/tooling practice we
-don't control. Most DBA workflows (and most schema-migration tools) create
-structure first and load data second, splitting a dump into two phases by
-statement type; a fair number just run the file top to bottom. Both are
-common, and dumping MV data unconditionally breaks one of them.
+If both happen for the same rows, the target holds them twice. If only
+the second happens, the target holds only what can be recomputed from the
+source *as it is now* -- and a rollup usually outlives its source: the
+source keeps a day or a week, the rollup keeps years. That history exists
+nowhere else, and a dump that leaves it out has lost it.
 
-**`--dump-mv-data=false` (default):** no materialized view's own data is
-dumped, and neither is the data of any table that's an explicit
-`TO`-target of one. To make that safe, `dbdr` also restructures the file
-itself: every `CREATE`/`DROP` statement for every object comes first,
-*then* every `INSERT` statement follows. That way even a plain top-to-bottom
-replay has every materialized view already in place before any source
-table's data loads, so the trigger does the repopulating -- correctly,
-exactly once, matching how the majority of DBAs load a dump in practice
-(structure, then data).
+**Default: the data is in the dump.** Every materialized view's target is
+dumped like any other table, so a backup is complete.
 
-**`--dump-mv-data=true`:** the file keeps the original interleaved
-structure (each entity's schema immediately followed by its own data, in
-dependency order -- source tables before the views/MVs that read from
-them), and every materialized view's target gets an explicit, deduplicated
-data dump. This is the one to reach for if:
-- the materialized view's query joins multiple source tables (a live
-  trigger only fires on inserts to the table named in `FROM`; any `JOIN`ed
-  table is looked up at *whatever state it's in* at trigger time, which can
-  silently diverge from the original snapshot depending on load order), or
-- the materialized view's query uses non-deterministic expressions
-  (`now()`, `rand()`, etc.), which would compute different values on
-  replay than what's actually stored today, or
-- you know your replay process runs the file top to bottom, unmodified,
-  and you want an exact snapshot rather than a live recomputation.
+- `--format=sql`: the file is written entity by entity -- each `CREATE`
+  followed at once by its own rows, source tables before the views that
+  read from them -- so a top-to-bottom replay loads every table before
+  the view on it exists, and nothing fires. A file made with
+  `--only=data` has no `CREATE`s to order this way: replay it into a
+  database whose views already exist only after detaching them
+  (`DETACH TABLE <view>`), or use `--rebuild-mv-data`.
+- `--format=native`: `dbdr restore` detaches each materialized view whose
+  target has data in the archive, loads the archive, and attaches the
+  views again (also if the load fails). It prints a line for each. The
+  detach is not `PERMANENTLY`, so a server restart also brings them back.
+  Restoring into a database that is taking writes at the same time is not
+  supported: rows written to a source table while its view is detached do
+  not reach the target.
 
-Regardless of this setting, every View and MaterializedView in the
-database is always dropped in an upfront preamble before any table is
-touched, so a destination that already has these objects defined (e.g.
-re-running a dump against a previously-loaded database) can't leave an old
-trigger running during the reload.
+**`--rebuild-mv-data`:** no materialized view's own data is dumped, and
+neither is the data of any table that is an explicit `TO`-target of one.
+dbdr prints a line for each table left out
+(`shop.hourly: data not dumped (... filled on restore by materialized view mv_hourly)`).
+The SQL file is written with every `CREATE` first and every `INSERT`
+after, so the views exist before any source row loads and rebuild their
+targets. Use it when the targets hold nothing the sources don't, and you
+want them recomputed rather than copied. Do not use it when:
+- a target holds rows its source no longer has (the usual case for a
+  rollup over a table with a TTL): they are not in the dump, and
+- the view's query joins other tables or uses `now()`, `rand()` and the
+  like: the rebuilt rows will differ from the stored ones.
+
+`--dump-mv-data`, the old name for what is now the default, is still
+accepted. `--dump-mv-data=false` means `--rebuild-mv-data`.
+
+With `--add-drop-statement`, every View and MaterializedView in the
+database is dropped in a preamble at the top of the file, before any table
+is touched, so a view left over from an earlier load can't fire while the
+tables under it are reloaded. Without `--add-drop-statement` nothing is
+dropped, and a `CREATE` of an object that already exists fails.
 
 ## Materialized views and sequences (Postgres)
+
+**Partitioned tables.** A partitioned table's rows are dumped once, under
+its partitions; the parent itself holds none. The schema creates the
+parent with its `PARTITION BY` clause, creates each partition as a
+complete table, and then attaches each one
+(`ALTER TABLE <parent> ATTACH PARTITION <child> <bound>`), so the restored
+database is partitioned as the source was, at every level. Old-style
+inheritance (`INHERITS`) is restored with `ALTER TABLE <child> INHERIT
+<parent>`, and a parent's own rows are dumped without its children's.
+`--format=portable` has no notion of partitioning: a partitioned table
+travels as one table holding every row, and its partitions are not
+separate tables in the portable dump. An archive made by v0.10 or
+earlier holds a partitioned table's rows twice (under the parent and
+under the partitions); dump again with this version rather than restore
+such an archive.
 
 **Materialized views.** Postgres has no equivalent of a live
 materialized-view trigger -- a Postgres materialized view is a static
@@ -360,7 +378,7 @@ snapshot that only changes when something explicitly runs `REFRESH
 MATERIALIZED VIEW`. Worse for a naive dump/restore: Postgres flatly
 rejects loading data into one via `COPY` at all (`cannot copy to
 materialized view "..."`, verified against a real server), even though it
-physically stores rows just like a table. So there's no `--dump-mv-data`
+physically stores rows just like a table. So there is no `--rebuild-mv-data`
 equivalent and no interleaved-vs-two-phase choice to make here -- instead:
 
 - A materialized view is dumped as `CREATE MATERIALIZED VIEW ... AS
@@ -427,20 +445,14 @@ ClickHouse-specific -- the Postgres mechanism (`Finalize` refreshing views
 after data loads) is covered in
 [Materialized views and sequences (Postgres)](#materialized-views-and-sequences-postgres).
 
-This pairs naturally with the default `--dump-mv-data=false` behavior
-above: load a `--only=schema` dump first (creating every materialized
-view), then a `--only=data` dump of the same database second -- as the
-source tables' rows are inserted, the materialized views that already
-exist trigger and populate their targets live, exactly as if you'd run
-a single combined dump. Verified live: a `--only=schema` dump loaded into
-an empty database, followed by a `--only=data` dump of the same source,
-reproduced the source's materialized view output exactly.
-
 `--only=data` uses the same rules as every other mode for which
-entities' data gets written (see `--dump-mv-data` above) -- with the
-default `--dump-mv-data=false`, a materialized view's own data is still
-never dumped explicitly, since the point of this pairing is to let the
-already-loaded MV's trigger do that work.
+entities' data gets written (see `--rebuild-mv-data` above). By default
+that includes the targets of materialized views, so a `--only=data` SQL
+file must not be replayed into a database whose views are attached: they
+would add to the targets a second time. `dbdr restore` with a native
+archive handles this itself; for an SQL file, detach the views first or
+dump with `--rebuild-mv-data`, which pairs with a schema loaded first --
+the views then fill their targets as the source rows arrive.
 
 ## Fastest dumps: `--format=native` and `dbdr restore`
 
@@ -573,6 +585,54 @@ safely callable more than once) instead of needing a seekable stream, and
 it was DEFLATE-compressed or stored raw, so this works the same way for
 either `--compress` setting the dump used. Run `dbdr restore` with no
 arguments for its full flag reference.
+
+**What restore checks before and during a native load.**
+
+- **Tables that already hold rows are refused.** A native load adds to a
+  table, so a restore run twice, or against the wrong database, would
+  double the data and report success. Before loading anything, restore
+  checks every table in the archive; if any holds rows it stops, names
+  them, and loads nothing. Pass `--append` if adding to existing rows is
+  what you want.
+- **`--database` is honoured or refused, never ignored.** With a `.zip`
+  and no `--schema`, every table is loaded into the database you name
+  instead of the one the dump was taken from -- a copy beside the
+  original, once its tables exist there. The archive must hold a single
+  database. A same-engine `schema.sql` names its database in its own
+  text, so with `--schema` the name must match the file's or be left out;
+  a different one is an error before anything is connected to.
+- **A retry never doubles rows.** If a table's load ends in a network
+  error, the server may have stored none, some or all of its rows. The
+  load is repeated only if the table was empty before it; restore first
+  waits for the failed attempt to stop on the server, empties the table
+  (`TRUNCATE`), and says so. If the table held rows before the load
+  (`--append`), or a materialized view that is still attached reads from
+  it, the load is not repeated and restore exits non-zero, saying the
+  table may hold part of the load. An error the server reports (bad data,
+  a missing table) is never retried.
+- **Materialized views are detached while their targets load** (see
+  [`--rebuild-mv-data`](#materialized-view-data---rebuild-mv-data)).
+
+**What a native dump checks while reading.** ClickHouse answers `200 OK`
+before a query has finished, so a query that fails part-way cannot change
+its status. dbdr looks for the marker the server writes at the end of
+such a response and fails the dump with the server's own message, at
+once and without retrying. A server too old to write the marker is asked
+to finish each query before answering (`wait_end_of_query=1`, which
+buffers one range on the server's disk); dbdr prints a line when it
+switches. What this cannot detect is a proxy between dbdr and the server
+that cuts a response short by itself, with no error from ClickHouse, and
+ends it cleanly: the archive is then short and looks complete. Dump over
+a direct connection, or compare row counts after the restore.
+
+**Memory and temporary disk.** Each range is written to a temporary file
+beside the archive (`.<archive name>.range.tmp`, mode `0600`, removed when
+the dump ends) and copied into the archive when it is complete. dbdr's
+memory does not grow with the table. The file holds one range,
+uncompressed: for a table that can't be split into ranges (no sorting
+key, a text key, or a key with very few distinct values) that is the
+whole table, so the output directory needs that much free space on top of
+the archive.
 
 ### Postgres: binary `COPY` internals
 
@@ -744,8 +804,8 @@ table), and `DESCRIBE` confirmed the origin-marker mechanism recovered
 - A `MaterializedView` without a `TO` clause owns an internal
   `.inner_id.<uuid>` table that is recreated with a fresh UUID every time
   the view's `CREATE` statement runs, so that internal table is excluded
-  from the dump entirely. When `--dump-mv-data=true`, its data is dumped
-  through the view's own name instead (`INSERT INTO db.mv_name ...`, which
+  from the dump entirely. Its data is dumped through the view's own name
+  instead (unless `--rebuild-mv-data` leaves it out) (`INSERT INTO db.mv_name ...`, which
   ClickHouse routes to whatever internal storage is currently attached).
 
 ## Data dump semantics (Postgres)
@@ -825,11 +885,12 @@ per-chunk compression work happens as data streams in.
 - Cross-database dependencies (e.g. a dictionary sourced from a different
   database) are not resolved; only relationships within the dumped
   database are ordered.
-- With `--dump-mv-data=false` (default), a materialized view whose query
-  joins multiple source tables can produce results that diverge from the
-  original snapshot, depending on the relative load order of those tables
-  during replay (see the `--dump-mv-data` section above). Use
-  `--dump-mv-data=true` for databases with join-based materialized views.
+- With `--rebuild-mv-data`, a materialized view whose query joins multiple
+  source tables can produce results that diverge from the original
+  snapshot, depending on the relative load order of those tables during
+  replay, and a target loses every row its source no longer holds (see the
+  `--rebuild-mv-data` section above). The default does not have this
+  problem: it dumps the targets' own rows.
 - `--format=native`'s range splitting uses `quantiles()`, an approximate
   aggregate, so ranges on heavily skewed data (a few key values with
   disproportionately many rows) can end up noticeably uneven in size.
@@ -875,6 +936,11 @@ needs Docker. It loads the book's
 restores it seven ways: ClickHouse sql, native and portable to ClickHouse
 and to Postgres, plus Postgres native and portable to Postgres and to
 ClickHouse. It then compares counts, sums and checksums on both sides.
+Nine more cases, one per fixed bug, build their own small databases:
+NULL and NaN keys, memory use, a read the server fails, loads broken by a
+fault-injecting proxy ([`scripts/faultproxy`](scripts/faultproxy)),
+rollups that outlive their source, a restore beside the original, and
+Postgres partitions.
 `scripts/integration.sh --help` lists the cases and the options. CI
 (`.github/workflows/ci.yml`) runs vet, the unit tests and the harness on
 every push to `main`/`dev` and on every pull request.

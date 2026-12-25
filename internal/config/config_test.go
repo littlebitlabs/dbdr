@@ -310,3 +310,33 @@ func TestSplitDatabases(t *testing.T) {
 
 // Bug 0004 (and 0006): DefaultPort is the one source of per-engine
 // defaults; TestDefaultPortFollowsTLS in tls_test.go covers it.
+
+// Bug 0013: a dump holds materialized-view data unless asked to leave it
+// to be rebuilt.
+func TestParse_MaterializedViewDataIsDumpedByDefault(t *testing.T) {
+	cases := []struct {
+		name string
+		args []string
+		want bool
+	}{
+		{"default", nil, true},
+		{"--rebuild-mv-data", []string{"--rebuild-mv-data"}, false},
+		{"--dump-mv-data (older scripts)", []string{"--dump-mv-data"}, true},
+		{"--dump-mv-data=false (older scripts)", []string{"--dump-mv-data=false"}, false},
+		{"--rebuild-mv-data with --dump-mv-data=false", []string{"--rebuild-mv-data", "--dump-mv-data=false"}, false},
+	}
+	for _, c := range cases {
+		cfg, err := Parse(append([]string{"-db=a", "-un=default"}, c.args...))
+		if err != nil {
+			t.Errorf("%s: %v", c.name, err)
+			continue
+		}
+		if cfg.DumpMVData != c.want {
+			t.Errorf("%s: DumpMVData = %v, want %v", c.name, cfg.DumpMVData, c.want)
+		}
+	}
+
+	if _, err := Parse([]string{"-db=a", "-un=default", "--rebuild-mv-data", "--dump-mv-data"}); err == nil {
+		t.Error("--rebuild-mv-data with --dump-mv-data must be refused")
+	}
+}

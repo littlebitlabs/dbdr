@@ -85,7 +85,12 @@ func (d *Dumper) Connect(ctx context.Context, cfg *config.Config) error {
 // fresh one if this is the first time it's been touched this run.
 func (d *Dumper) ensureDB(ctx context.Context, database string) (*pgx.Conn, error) {
 	if conn, ok := d.conns[database]; ok {
-		return conn, nil
+		if !conn.IsClosed() {
+			return conn, nil
+		}
+		// pgx closes a connection that hit a network error. Dial a new
+		// one, so that a retry does not fail on the dead one.
+		delete(d.conns, database)
 	}
 
 	cc, err := d.connConfig(database)
@@ -305,6 +310,19 @@ func (d *Dumper) dumpSchema(ctx context.Context, w io.Writer, cfg *config.Config
 		if err := writeSchema(w, e, cfg.AddDropStatement); err != nil {
 			return fmt.Errorf("postgres: write schema for %s: %w", e.qualifiedName(), err)
 		}
+	}
+
+	// Partitions and inheritance children are created above as complete
+	// tables of their own; here each goes back under its parent, so the
+	// restored database is partitioned as the source was (bug 0016).
+	if attach := attachStatements(ordered); len(attach) > 0 {
+		fmt.Fprintf(w, "-- ----------------------------\n")
+		fmt.Fprintf(w, "-- Attach partitions and inheritance children to their parents\n")
+		fmt.Fprintf(w, "-- ----------------------------\n")
+		for _, stmt := range attach {
+			fmt.Fprintf(w, "%s;\n", stmt)
+		}
+		fmt.Fprintln(w)
 	}
 
 	// ALTER SEQUENCE ... OWNED BY needs the owning table to already exist

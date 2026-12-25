@@ -15,11 +15,19 @@
 #
 # Cases: ch-sql ch-native ch-portable-ch ch-portable-pg
 #        pg-native pg-portable-pg pg-portable-ch
+#   and one per fixed bug, each with its own small databases (it_*):
+#        ch-native-memory ch-native-failed-read        (bugs 0014, 0011)
+#        ch-null-key pg-null-key                       (bug 0012)
+#        ch-native-faults                              (bug 0010)
+#        ch-mv-history                                 (bug 0013)
+#        ch-restore-beside pg-restore-beside           (bug 0015)
+#        pg-partitions                                 (bug 0016)
 #
 # Environment overrides:
 #   CH_IMAGE   ClickHouse image   (default clickhouse/clickhouse-server:26.10)
 #   PG_IMAGE   Postgres image     (default postgres:17.10-alpine)
-#   IT_PORT_BASE  first of 6 host ports to publish (default 39000)
+#   IT_PORT_BASE  first of 7 host ports to use (default 39000); the 7th is
+#                 the fault proxy's (scripts/faultproxy), used by two cases
 #
 # Containers are named dbdr-it-*; only those are ever started or removed.
 # Every server listens on 127.0.0.1 only and has no TLS, so dbdr runs with
@@ -37,6 +45,7 @@ BASE="${IT_PORT_BASE:-39000}"
 CH_SRC_TCP=$((BASE + 0)); CH_SRC_HTTP=$((BASE + 1))
 CH_DST_TCP=$((BASE + 2)); CH_DST_HTTP=$((BASE + 3))
 PG_SRC=$((BASE + 4));     PG_DST=$((BASE + 5))
+PROXY=$((BASE + 6))
 
 PASSWORD="dbdr-it-throwaway"
 export DBDR_PASSWORD="$PASSWORD"
@@ -46,11 +55,13 @@ CASES=()
 for arg in "$@"; do
   case "$arg" in
     --keep) KEEP=1 ;;
-    -h|--help) sed -n '2,27p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,34p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) CASES+=("$arg") ;;
   esac
 done
-ALL_CASES=(ch-sql ch-native ch-portable-ch ch-portable-pg pg-native pg-portable-pg pg-portable-ch)
+ALL_CASES=(ch-sql ch-native ch-portable-ch ch-portable-pg pg-native pg-portable-pg pg-portable-ch
+  ch-native-memory ch-native-failed-read ch-null-key pg-null-key ch-native-faults
+  ch-mv-history ch-restore-beside pg-restore-beside pg-partitions)
 [ ${#CASES[@]} -eq 0 ] && CASES=("${ALL_CASES[@]}")
 for c in "${CASES[@]}"; do
   [[ " ${ALL_CASES[*]} " == *" $c "* ]] || { echo "unknown case: $c" >&2; exit 2; }
@@ -59,7 +70,17 @@ done
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/dbdr-it.XXXXXX")"
 CONTAINERS=(dbdr-it-ch-src dbdr-it-ch-dst dbdr-it-pg-src dbdr-it-pg-dst)
 
+PROXY_PID=""
+stop_proxy() {
+  if [ -n "$PROXY_PID" ]; then
+    kill "$PROXY_PID" 2>/dev/null || true
+    wait "$PROXY_PID" 2>/dev/null || true
+    PROXY_PID=""
+  fi
+}
+
 cleanup() {
+  stop_proxy
   if [ "$KEEP" -eq 0 ]; then
     docker rm -f "${CONTAINERS[@]}" >/dev/null 2>&1 || true
     rm -rf "$WORK"
@@ -105,7 +126,8 @@ wait_for() {
 }
 
 # ch_q <container> <query>    -- one value per line, tab-separated
-ch_q() { docker exec -i "$1" clickhouse-client --password "$PASSWORD" --query "$2"; }
+# (stdin is closed: with it open, an INSERT ... VALUES waits for more rows)
+ch_q() { docker exec -i "$1" clickhouse-client --password "$PASSWORD" --query "$2" </dev/null; }
 # ch_multi <container> < file
 ch_multi() { docker exec -i "$1" clickhouse-client --password "$PASSWORD" --multiquery; }
 # pg_q <container> <database> <query>
@@ -127,7 +149,48 @@ load_fixture() {
 
 build_dbdr() {
   log "building dbdr"
-  (cd "$ROOT" && go build -o "$WORK/dbdr" ./cmd/dbdr)
+  (cd "$ROOT" && go build -o "$WORK/dbdr" ./cmd/dbdr && go build -o "$WORK/faultproxy" ./scripts/faultproxy)
+}
+
+# start_proxy <upstream port> <mode> [after bytes] -- listens on $PROXY.
+# Only ever one at a time; stop_proxy ends the one this script started.
+start_proxy() {
+  stop_proxy
+  local args=(-listen="$PROXY" -upstream="$1" -mode="$2")
+  [ -n "${3:-}" ] && args+=(-after="$3")
+  "$WORK/faultproxy" "${args[@]}" 2>>"$WORK/faultproxy.log" &
+  PROXY_PID=$!
+  for _ in $(seq 1 50); do
+    if (exec 3<>"/dev/tcp/127.0.0.1/$PROXY") 2>/dev/null; then return 0; fi
+    sleep 0.1
+  done
+  echo "fault proxy did not start" >&2; return 1
+}
+
+# expect_fail <label> <text the output must contain> <command...>
+# The command must exit non-zero and say why.
+expect_fail() {
+  local label="$1" needle="$2"; shift 2
+  local out rc=0
+  out="$("$@" 2>&1)" || rc=$?
+  if [ $rc -eq 0 ]; then echo "FAIL $label: expected a non-zero exit, got 0" >&2; return 1; fi
+  if [[ "$out" != *"$needle"* ]]; then
+    echo "FAIL $label: output does not mention [$needle]:" >&2; echo "$out" | tail -5 >&2; return 1
+  fi
+  echo "ok   $label (refused: $needle)"
+}
+
+# peak_mib <command...> -- runs the command and prints its peak resident
+# memory in MiB. /usr/bin/time reports bytes on macOS and KiB on Linux.
+peak_mib() {
+  local log="$WORK/time.log"
+  if [ "$(uname)" = Darwin ]; then
+    /usr/bin/time -l "$@" >/dev/null 2>"$log" || { tail -5 "$log" >&2; return 1; }
+    awk '/maximum resident set size/ {printf "%d\n", $1/1048576}' "$log"
+  else
+    /usr/bin/time -v "$@" >/dev/null 2>"$log" || { tail -5 "$log" >&2; return 1; }
+    awk -F: '/Maximum resident set size/ {printf "%d\n", $2/1024}' "$log"
+  fi
 }
 
 # dbdr wrappers: every server here is local and has no TLS.
@@ -327,10 +390,383 @@ case_pg-portable-ch() {
   compare pg-portable-ch "$(pg_totals_portable dbdr-it-pg-src)" "$(ch_totals_portable_from_pg dbdr-it-ch-dst)"
 }
 
+# ------------------------------------------------- cases for fixed bugs
+#
+# Each of these builds its own small source database (it_*), so it can be
+# run alone, and drops it at the destination before it starts.
+
+ch_fresh() { # ch_fresh <database>...  -- drop on both sides, create at the source
+  for db in "$@"; do
+    ch_q dbdr-it-ch-src "DROP DATABASE IF EXISTS $db SYNC"; ch_q dbdr-it-ch-dst "DROP DATABASE IF EXISTS $db SYNC"
+    ch_q dbdr-it-ch-src "CREATE DATABASE $db"
+  done
+}
+pg_fresh() { # pg_fresh <database>...
+  for db in "$@"; do
+    pg_q dbdr-it-pg-src postgres "DROP DATABASE IF EXISTS $db WITH (FORCE)" >/dev/null
+    pg_q dbdr-it-pg-dst postgres "DROP DATABASE IF EXISTS $db WITH (FORCE)" >/dev/null
+    pg_q dbdr-it-pg-src postgres "CREATE DATABASE $db" >/dev/null
+  done
+}
+pg_load() { docker exec -i "$1" psql -X -q -v ON_ERROR_STOP=1 -U postgres -d "$2" >/dev/null; }
+
+# Bug 0014: memory must not grow with the size of a range. Three tables of
+# about 150 MiB each that cannot be split into small ranges: a text key, a
+# numeric key with two distinct values, and (for contrast) a good key.
+case_ch-native-memory() {
+  ch_fresh it_mem
+  ch_multi dbdr-it-ch-src <<'SQL'
+CREATE TABLE it_mem.textkey (k String, id UInt64, pad String) ENGINE = MergeTree ORDER BY k;
+CREATE TABLE it_mem.twovalues (k UInt8, id UInt64, pad String) ENGINE = MergeTree ORDER BY k;
+CREATE TABLE it_mem.goodkey (id UInt64, pad String) ENGINE = MergeTree ORDER BY id;
+INSERT INTO it_mem.textkey SELECT concat('k', toString(number % 20)), number, repeat(toString(cityHash64(number)), 8) FROM numbers(1000000);
+INSERT INTO it_mem.twovalues SELECT number % 2, number, repeat(toString(cityHash64(number)), 8) FROM numbers(1000000);
+INSERT INTO it_mem.goodkey SELECT number, repeat(toString(cityHash64(number)), 8) FROM numbers(1000000);
+SQL
+  dbdr_ch_src -db=it_mem --only=schema -o="$WORK/mem.sql"
+  local mib
+  mib="$(peak_mib "$WORK/dbdr" -un=default -pn="$CH_SRC_TCP" --http-port="$CH_SRC_HTTP" --tls=disable \
+    -db=it_mem --only=data -fmt=native -o="$WORK/mem.zip")"
+  echo "     peak memory of the dump: $mib MiB for $(du -m "$WORK/mem.zip" | cut -f1) MiB of data"
+  [ "$mib" -lt 128 ] || { echo "FAIL ch-native-memory: peak memory $mib MiB, want under 128" >&2; return 1; }
+  [ -z "$(ls -A "$WORK" | grep '\.range\.tmp$' || true)" ] || { echo "FAIL ch-native-memory: spool file left behind" >&2; return 1; }
+  restore_ch_dst -s="$WORK/mem.sql" -d="$WORK/mem.zip"
+  local q="SELECT * FROM (SELECT 'textkey', count(), sum(cityHash64(*)) FROM it_mem.textkey UNION ALL SELECT 'twovalues', count(), sum(cityHash64(*)) FROM it_mem.twovalues UNION ALL SELECT 'goodkey', count(), sum(cityHash64(*)) FROM it_mem.goodkey) ORDER BY 1"
+  compare ch-native-memory "$(ch_q dbdr-it-ch-src "$q")" "$(ch_q dbdr-it-ch-dst "$q")"
+}
+
+# Bug 0011: a read the server fails part-way must fail the dump, at once,
+# with the server's message, and leave no archive -- directly, and through
+# a proxy hop that speaks HTTP/1.0 to the server.
+case_ch-native-failed-read() {
+  ch_fresh it_read
+  ch_multi dbdr-it-ch-src <<SQL
+CREATE TABLE it_read.t (id UInt64, pad String) ENGINE = MergeTree ORDER BY id;
+INSERT INTO it_read.t SELECT number, repeat(toString(cityHash64(number)), 6) FROM numbers(300000);
+DROP USER IF EXISTS it_limited;
+CREATE USER it_limited IDENTIFIED BY '$PASSWORD' SETTINGS max_result_rows = 40000, result_overflow_mode = 'throw', max_block_size = 1000;
+GRANT SELECT ON it_read.* TO it_limited;
+GRANT SELECT ON system.* TO it_limited;
+SQL
+  start_proxy "$CH_SRC_HTTP" http10
+  local how port start took
+  for how in direct http10; do
+    port=$CH_SRC_HTTP; [ "$how" = http10 ] && port=$PROXY
+    start=$(date +%s)
+    expect_fail "ch-native-failed-read ($how)" "TOO_MANY_ROWS_OR_BYTES" \
+      "$WORK/dbdr" -un=it_limited -pn="$CH_SRC_TCP" --http-port="$port" --tls=disable \
+      -db=it_read --only=data -fmt=native --fetch-batch-size=1000000 -o="$WORK/read_$how.zip"
+    took=$(( $(date +%s) - start ))
+    # Before the fix this took 31 s of retries. 10 s leaves room for a slow host.
+    [ "$took" -le 10 ] || { echo "FAIL ch-native-failed-read ($how): took ${took}s, want no retries" >&2; return 1; }
+    [ ! -e "$WORK/read_$how.zip" ] || { echo "FAIL ch-native-failed-read ($how): an archive was left behind" >&2; return 1; }
+  done
+  stop_proxy
+}
+
+# Bug 0012: rows whose key is NULL or NaN must be dumped, by every path.
+# Counts are compared, not a hash of the rows: a hash hides this loss.
+case_ch-null-key() {
+  ch_fresh it_null
+  ch_multi dbdr-it-ch-src <<'SQL'
+CREATE TABLE it_null.n (k Nullable(UInt32), v UInt32) ENGINE = MergeTree ORDER BY k SETTINGS allow_nullable_key = 1;
+CREATE TABLE it_null.f (k Float64, v UInt32) ENGINE = MergeTree ORDER BY k;
+CREATE TABLE it_null.two (a UInt32, b Nullable(UInt32), v UInt32) ENGINE = MergeTree ORDER BY (a, b) SETTINGS allow_nullable_key = 1;
+INSERT INTO it_null.n SELECT if(number % 10 = 0, NULL, number), number FROM numbers(300000);
+INSERT INTO it_null.f SELECT if(number % 10 = 0, nan, number), number FROM numbers(300000);
+INSERT INTO it_null.two SELECT number, if(number % 10 = 0, NULL, number), number FROM numbers(3000);
+SQL
+  local q="SELECT * FROM (SELECT 'n', count(), countIf(k IS NULL), sum(v) FROM it_null.n UNION ALL SELECT 'f', count(), countIf(isNaN(k)), sum(v) FROM it_null.f UNION ALL SELECT 'two', count(), countIf(b IS NULL), sum(v) FROM it_null.two) ORDER BY 1"
+  local want; want="$(ch_q dbdr-it-ch-src "$q")"
+  expect_eq "ch-null-key fixture" "f 300000 30000 44999850000|n 300000 30000 44999850000|two 3000 300 4498500" "$(echo "$want" | tr '\t' ' ' | paste -sd'|' -)"
+
+  dbdr_ch_src -db=it_null --only=schema -o="$WORK/null.sql"
+  dbdr_ch_src -db=it_null --only=data -fmt=native --fetch-batch-size=50000 -o="$WORK/null.zip"
+  restore_ch_dst -s="$WORK/null.sql" -d="$WORK/null.zip"
+  compare "ch-null-key (native)" "$want" "$(ch_q dbdr-it-ch-dst "$q")"
+
+  ch_q dbdr-it-ch-dst "DROP DATABASE it_null SYNC"
+  dbdr_ch_src -db=it_null --only=schema -fmt=portable -o="$WORK/null.dbschema"
+  dbdr_ch_src -db=it_null --only=data -fmt=portable --fetch-batch-size=50000 -o="$WORK/null.dbdata"
+  restore_ch_dst -s="$WORK/null.dbschema" -d="$WORK/null.dbdata"
+  compare "ch-null-key (portable)" "$want" "$(ch_q dbdr-it-ch-dst "$q")"
+
+  # The SQL format walks the whole key, so a NULL in the second key
+  # column (table two) is covered here too. Small tables: an SQL dump is
+  # replayed one statement at a time.
+  ch_fresh it_nullsql
+  ch_multi dbdr-it-ch-src <<'SQL'
+CREATE TABLE it_nullsql.n (k Nullable(UInt32), v UInt32) ENGINE = MergeTree ORDER BY k SETTINGS allow_nullable_key = 1;
+CREATE TABLE it_nullsql.f (k Float64, v UInt32) ENGINE = MergeTree ORDER BY k;
+CREATE TABLE it_nullsql.two (a UInt32, b Nullable(UInt32), v UInt32) ENGINE = MergeTree ORDER BY (a, b) SETTINGS allow_nullable_key = 1;
+INSERT INTO it_nullsql.n SELECT if(number % 10 = 0, NULL, number), number FROM numbers(3000);
+INSERT INTO it_nullsql.f SELECT if(number % 10 = 0, nan, number), number FROM numbers(3000);
+INSERT INTO it_nullsql.two SELECT intDiv(number, 100), if(number % 10 = 0, NULL, number), number FROM numbers(3000);
+SQL
+  local qs="${q//it_null./it_nullsql.}"
+  dbdr_ch_src -db=it_nullsql --fetch-batch-size=500 --split-insert-size=500 -o="$WORK/nullsql.sql"
+  ch_multi dbdr-it-ch-dst < "$WORK/nullsql.sql"
+  compare "ch-null-key (sql)" "$(ch_q dbdr-it-ch-src "$qs")" "$(ch_q dbdr-it-ch-dst "$qs")"
+}
+
+case_pg-null-key() {
+  pg_fresh it_null
+  pg_load dbdr-it-pg-src it_null <<'SQL'
+CREATE TABLE t (k int UNIQUE, v int NOT NULL);
+INSERT INTO t SELECT CASE WHEN g % 10 = 0 THEN NULL ELSE g END, g FROM generate_series(1, 300000) g;
+ANALYZE t;
+SQL
+  local q="SELECT count(*) || ' ' || count(*) FILTER (WHERE k IS NULL) || ' ' || sum(v) FROM t"
+  local want; want="$(pg_q dbdr-it-pg-src it_null "$q")"
+  expect_eq "pg-null-key fixture" "300000 30000 45000150000" "$want"
+
+  dbdr_pg_src -db=it_null --only=schema -o="$WORK/pgnull.sql"
+  dbdr_pg_src -db=it_null --only=data -fmt=native --fetch-batch-size=50000 -o="$WORK/pgnull.zip"
+  restore_pg_dst -s="$WORK/pgnull.sql" -d="$WORK/pgnull.zip"
+  compare "pg-null-key (native)" "$want" "$(pg_q dbdr-it-pg-dst it_null "$q")"
+
+  pg_q dbdr-it-pg-dst postgres "DROP DATABASE it_null WITH (FORCE)" >/dev/null
+  dbdr_pg_src -db=it_null --only=schema -fmt=portable -o="$WORK/pgnull.dbschema"
+  dbdr_pg_src -db=it_null --only=data -fmt=portable --fetch-batch-size=50000 -o="$WORK/pgnull.dbdata"
+  restore_pg_dst -s="$WORK/pgnull.dbschema" -d="$WORK/pgnull.dbdata"
+  compare "pg-null-key (portable)" "$want" "$(pg_q dbdr-it-pg-dst it_null "$q")"
+}
+
+# Bug 0010: a load that hits a network fault ends with every row exactly
+# once, or with a non-zero exit. Never with success and doubled rows.
+case_ch-native-faults() {
+  ch_fresh it_fault
+  ch_multi dbdr-it-ch-src <<'SQL'
+CREATE TABLE it_fault.big (id UInt64, pad String) ENGINE = MergeTree ORDER BY id;
+INSERT INTO it_fault.big SELECT number, repeat(toString(cityHash64(number)), 2) FROM numbers(2000000);
+SQL
+  dbdr_ch_src -db=it_fault --only=schema -o="$WORK/fault.sql"
+  dbdr_ch_src -db=it_fault --only=data -fmt=native -o="$WORK/fault.zip"
+  local want="2000000 2000000" q="SELECT count(), uniqExact(id) FROM it_fault.big"
+  local through_proxy=("$WORK/dbdr" restore -un=default -pn="$CH_DST_TCP" --http-port="$PROXY" --tls=disable)
+  restore_ch_dst -s="$WORK/fault.sql"
+
+  : > "$WORK/faultproxy.log"
+  start_proxy "$CH_DST_HTTP" drop-reply
+  "${through_proxy[@]}" -d="$WORK/fault.zip"
+  grep -q "dropped the server's reply" "$WORK/faultproxy.log" || { echo "FAIL ch-native-faults: the proxy injected no fault" >&2; return 1; }
+  expect_eq "ch-native-faults (reply dropped)" "$want" "$(ch_q dbdr-it-ch-dst "$q" | tr '\t' ' ')"
+  echo "ok   ch-native-faults (reply dropped: emptied, retried, every row once)"
+
+  ch_q dbdr-it-ch-dst "TRUNCATE TABLE it_fault.big"
+  : > "$WORK/faultproxy.log"
+  start_proxy "$CH_DST_HTTP" cut-mid 20000000
+  "${through_proxy[@]}" -d="$WORK/fault.zip"
+  grep -q "cut the connection" "$WORK/faultproxy.log" || { echo "FAIL ch-native-faults: the proxy injected no fault" >&2; return 1; }
+  expect_eq "ch-native-faults (cut mid-load)" "$want" "$(ch_q dbdr-it-ch-dst "$q" | tr '\t' ' ')"
+  echo "ok   ch-native-faults (cut mid-load: emptied, retried, every row once)"
+
+  ch_q dbdr-it-ch-dst "TRUNCATE TABLE it_fault.big"
+  start_proxy "$CH_DST_HTTP" cut-mid 20000000
+  expect_fail "ch-native-faults (cut mid-load, no retries)" "may now hold part of this load" \
+    "${through_proxy[@]}" --fetch-retries=0 -d="$WORK/fault.zip"
+
+  # A table that held rows before the load cannot be put back, so the
+  # fault is not retried: non-zero exit, not doubled rows.
+  ch_q dbdr-it-ch-dst "TRUNCATE TABLE it_fault.big"
+  ch_q dbdr-it-ch-dst "INSERT INTO it_fault.big VALUES (9000000000, 'kept')"
+  start_proxy "$CH_DST_HTTP" drop-reply
+  expect_fail "ch-native-faults (reply dropped, --append onto rows)" "held rows before the load" \
+    "${through_proxy[@]}" --append -d="$WORK/fault.zip"
+  stop_proxy
+}
+
+# Bug 0013: rollups that hold history their source no longer has. This is
+# the reporter's own acceptance test: every table must match after a
+# native dump and restore, and the views must still work afterwards.
+case_ch-mv-history() {
+  ch_fresh it_mv
+  ch_multi dbdr-it-ch-src <<'SQL'
+CREATE TABLE it_mv.src (ts DateTime, k UInt32, v UInt64) ENGINE = MergeTree ORDER BY (ts, k);
+CREATE TABLE it_mv.hourly (h DateTime, k UInt32, v UInt64) ENGINE = SummingMergeTree ORDER BY (h, k);
+CREATE TABLE it_mv.daily (d Date, v UInt64) ENGINE = SummingMergeTree ORDER BY d;
+CREATE MATERIALIZED VIEW it_mv.mv_hourly TO it_mv.hourly AS SELECT toStartOfHour(ts) AS h, k, sum(v) AS v FROM it_mv.src GROUP BY h, k;
+CREATE MATERIALIZED VIEW it_mv.mv_daily TO it_mv.daily AS SELECT toDate(h) AS d, sum(v) AS v FROM it_mv.hourly GROUP BY d;
+INSERT INTO it_mv.src SELECT toDateTime('2026-01-01 00:00:00') + number * 60, number % 7, 1 FROM numbers(43200);
+SQL
+  # 30 days went in; keep only the last one in the source, as a TTL would.
+  # (No real TTL on the table: it would also expire the restored rows.)
+  ch_q dbdr-it-ch-src "ALTER TABLE it_mv.src DELETE WHERE ts < toDateTime('2026-01-30 00:00:00') SETTINGS mutations_sync = 2"
+  ch_q dbdr-it-ch-src "OPTIMIZE TABLE it_mv.hourly FINAL"; ch_q dbdr-it-ch-src "OPTIMIZE TABLE it_mv.daily FINAL"
+
+  local q="SELECT * FROM (SELECT 'src', count(), sum(v), sum(cityHash64(toString(tuple(*)))) FROM it_mv.src UNION ALL SELECT 'hourly', count(), sum(v), sum(cityHash64(toString(tuple(*)))) FROM (SELECT h, k, sum(v) AS v FROM it_mv.hourly GROUP BY h, k) UNION ALL SELECT 'daily', count(), sum(v), sum(cityHash64(toString(tuple(*)))) FROM (SELECT d, sum(v) AS v FROM it_mv.daily GROUP BY d)) ORDER BY 1"
+  local want; want="$(ch_q dbdr-it-ch-src "$q")"
+  expect_eq "ch-mv-history fixture (rows, sum per table)" "daily 30 43200|hourly 5040 43200|src 1440 1440" \
+    "$(echo "$want" | cut -f1-3 | tr '\t' ' ' | paste -sd'|' -)"
+
+  dbdr_ch_src -db=it_mv --only=schema -o="$WORK/mv.sql"
+  dbdr_ch_src -db=it_mv --only=data -fmt=native -o="$WORK/mv.zip"
+  restore_ch_dst -s="$WORK/mv.sql" -d="$WORK/mv.zip" 2>"$WORK/mv.log" || { cat "$WORK/mv.log" >&2; return 1; }
+  grep -q "detached materialized view it_mv.mv_hourly" "$WORK/mv.log" && grep -q "attached materialized view it_mv.mv_daily again" "$WORK/mv.log" \
+    || { echo "FAIL ch-mv-history: the views were not detached and attached again" >&2; cat "$WORK/mv.log" >&2; return 1; }
+  compare ch-mv-history "$want" "$(ch_q dbdr-it-ch-dst "$q")"
+
+  # The views work again: one new row reaches each rollup exactly once.
+  ch_q dbdr-it-ch-dst "INSERT INTO it_mv.src VALUES ('2026-02-02 10:00:00', 1, 1000)"
+  expect_eq "ch-mv-history (one new row reaches each rollup once)" "44200 44200" \
+    "$(ch_q dbdr-it-ch-dst "SELECT (SELECT sum(v) FROM it_mv.hourly), (SELECT sum(v) FROM it_mv.daily)" | tr '\t' ' ')"
+  echo "ok   ch-mv-history (views fire once after the restore)"
+
+  # --rebuild-mv-data: the rollups are left out, said so, and rebuilt
+  # from what the source still holds.
+  ch_q dbdr-it-ch-dst "DROP DATABASE it_mv SYNC"
+  dbdr_ch_src -db=it_mv --only=data -fmt=native --rebuild-mv-data -o="$WORK/mvr.zip" 2>"$WORK/mvr.log"
+  grep -q "it_mv.hourly: data not dumped" "$WORK/mvr.log" && grep -q "it_mv.daily: data not dumped" "$WORK/mvr.log" \
+    || { echo "FAIL ch-mv-history: --rebuild-mv-data did not name the tables it left out" >&2; cat "$WORK/mvr.log" >&2; return 1; }
+  restore_ch_dst -s="$WORK/mv.sql" -d="$WORK/mvr.zip"
+  expect_eq "ch-mv-history (--rebuild-mv-data rebuilds from the source)" "1440 1440 1440" \
+    "$(ch_q dbdr-it-ch-dst "SELECT (SELECT sum(v) FROM it_mv.src), (SELECT sum(v) FROM it_mv.hourly), (SELECT sum(v) FROM it_mv.daily)" | tr '\t' ' ')"
+  echo "ok   ch-mv-history (--rebuild-mv-data)"
+}
+
+# Bug 0015: --database is honoured or refused, a table that holds rows is
+# not loaded into, and a schema with DROP statements can be applied twice.
+case_ch-restore-beside() {
+  ch_fresh it_shop
+  ch_q dbdr-it-ch-dst "DROP DATABASE IF EXISTS it_shop_test SYNC"
+  ch_multi dbdr-it-ch-src <<'SQL'
+CREATE TABLE it_shop.orders (id UInt64, qty UInt32) ENGINE = MergeTree ORDER BY id;
+CREATE TABLE it_shop.totals (d UInt8, qty UInt64) ENGINE = SummingMergeTree ORDER BY d;
+CREATE MATERIALIZED VIEW it_shop.mv_totals TO it_shop.totals AS SELECT toUInt8(id % 7) AS d, sum(qty) AS qty FROM it_shop.orders GROUP BY d;
+CREATE VIEW it_shop.big_orders AS SELECT * FROM it_shop.orders WHERE qty > 5;
+INSERT INTO it_shop.orders SELECT number, number % 10 FROM numbers(50000);
+SQL
+  local q="SELECT (SELECT count() FROM DB.orders), (SELECT sum(qty) FROM DB.orders), (SELECT sum(qty) FROM DB.totals), (SELECT sum(cityHash64(*)) FROM DB.orders)"
+  local want; want="$(ch_q dbdr-it-ch-src "${q//DB/it_shop}")"
+
+  dbdr_ch_src -db=it_shop --only=schema --add-drop-statement -o="$WORK/shop.sql"
+  dbdr_ch_src -db=it_shop --only=data -fmt=native -o="$WORK/shop.zip"
+  restore_ch_dst -s="$WORK/shop.sql" -d="$WORK/shop.zip"
+  compare "ch-restore-beside (restore)" "$want" "$(ch_q dbdr-it-ch-dst "${q//DB/it_shop}")"
+
+  # A copy beside it: same tables under another name, made by hand.
+  sed 's/it_shop/it_shop_test/g' "$WORK/shop.sql" | ch_multi dbdr-it-ch-dst
+  restore_ch_dst -db=it_shop_test -d="$WORK/shop.zip"
+  compare "ch-restore-beside (-db=it_shop_test)" "$want" "$(ch_q dbdr-it-ch-dst "${q//DB/it_shop_test}")"
+  compare "ch-restore-beside (it_shop untouched)" "$want" "$(ch_q dbdr-it-ch-dst "${q//DB/it_shop}")"
+
+  expect_fail "ch-restore-beside (second restore)" "already hold rows" restore_ch_dst -d="$WORK/shop.zip"
+  compare "ch-restore-beside (refusal changed nothing)" "$want" "$(ch_q dbdr-it-ch-dst "${q//DB/it_shop}")"
+  expect_fail "ch-restore-beside (-db against a schema file)" "cannot rename a same-engine schema" \
+    restore_ch_dst -db=it_shop_test -s="$WORK/shop.sql" -d="$WORK/shop.zip"
+
+  # The schema with DROP statements applies over an existing database,
+  # views included, and the data then loads into the empty tables.
+  restore_ch_dst -s="$WORK/shop.sql" -d="$WORK/shop.zip"
+  compare "ch-restore-beside (schema with drops, applied again)" "$want" "$(ch_q dbdr-it-ch-dst "${q//DB/it_shop}")"
+}
+
+case_pg-restore-beside() {
+  pg_fresh it_shop
+  pg_q dbdr-it-pg-dst postgres "DROP DATABASE IF EXISTS it_shop_test WITH (FORCE)" >/dev/null
+  pg_load dbdr-it-pg-src it_shop <<'SQL'
+CREATE TABLE orders (id int PRIMARY KEY, qty int NOT NULL);
+INSERT INTO orders SELECT g, g % 10 FROM generate_series(1, 50000) g;
+SQL
+  local q="SELECT count(*) || ' ' || sum(qty) || ' ' || sum(hashtext(orders::text)::bigint) FROM orders"
+  local want; want="$(pg_q dbdr-it-pg-src it_shop "$q")"
+
+  dbdr_pg_src -db=it_shop --only=schema -o="$WORK/pgshop.sql"
+  dbdr_pg_src -db=it_shop --only=data -fmt=native -o="$WORK/pgshop.zip"
+  restore_pg_dst -s="$WORK/pgshop.sql" -d="$WORK/pgshop.zip"
+  compare "pg-restore-beside (restore)" "$want" "$(pg_q dbdr-it-pg-dst it_shop "$q")"
+
+  pg_q dbdr-it-pg-dst postgres "CREATE DATABASE it_shop_test" >/dev/null
+  pg_load dbdr-it-pg-dst it_shop_test <<'SQL'
+CREATE TABLE orders (id int PRIMARY KEY, qty int NOT NULL);
+SQL
+  restore_pg_dst -db=it_shop_test -d="$WORK/pgshop.zip"
+  compare "pg-restore-beside (-db=it_shop_test)" "$want" "$(pg_q dbdr-it-pg-dst it_shop_test "$q")"
+  compare "pg-restore-beside (it_shop untouched)" "$want" "$(pg_q dbdr-it-pg-dst it_shop "$q")"
+
+  expect_fail "pg-restore-beside (second restore)" "already hold rows" restore_pg_dst -d="$WORK/pgshop.zip"
+  compare "pg-restore-beside (refusal changed nothing)" "$want" "$(pg_q dbdr-it-pg-dst it_shop "$q")"
+  expect_fail "pg-restore-beside (-db against a schema file)" "cannot rename a same-engine schema" \
+    restore_pg_dst -db=it_shop_test -s="$WORK/pgshop.sql"
+}
+
+# Bug 0016: a partitioned table keeps its partitioning and each row is
+# carried once. Range partitions with a primary key, an identity column
+# and a foreign key, a default partition, one partition that is itself
+# partitioned, a table that references the partitioned one, and an
+# old-style inheritance pair.
+case_pg-partitions() {
+  pg_fresh it_part
+  ch_q dbdr-it-ch-dst "DROP DATABASE IF EXISTS it_part SYNC"
+  pg_load dbdr-it-pg-src it_part <<'SQL'
+CREATE TABLE ref (id int PRIMARY KEY) PARTITION BY HASH (id);
+CREATE TABLE ref0 PARTITION OF ref FOR VALUES WITH (modulus 2, remainder 0);
+CREATE TABLE ref1 PARTITION OF ref FOR VALUES WITH (modulus 2, remainder 1);
+CREATE TABLE ev (id int GENERATED BY DEFAULT AS IDENTITY, ts date NOT NULL, r int REFERENCES ref(id), note text, PRIMARY KEY (id, ts)) PARTITION BY RANGE (ts);
+CREATE INDEX ev_note ON ev (note);
+CREATE TABLE ev_2025 PARTITION OF ev FOR VALUES FROM ('2025-01-01') TO ('2026-01-01');
+CREATE TABLE ev_2026 PARTITION OF ev FOR VALUES FROM ('2026-01-01') TO ('2027-01-01') PARTITION BY HASH (id);
+CREATE TABLE ev_2026_a PARTITION OF ev_2026 FOR VALUES WITH (modulus 2, remainder 0);
+CREATE TABLE ev_2026_b PARTITION OF ev_2026 FOR VALUES WITH (modulus 2, remainder 1);
+CREATE TABLE ev_def PARTITION OF ev DEFAULT;
+CREATE TABLE refer (x int, d date, FOREIGN KEY (x, d) REFERENCES ev(id, ts));
+CREATE TABLE base (id int PRIMARY KEY, v text);
+CREATE TABLE child (extra int) INHERITS (base);
+INSERT INTO ref SELECT g FROM generate_series(1, 10) g;
+INSERT INTO ev (ts, r, note) SELECT date '2025-01-01' + (g % 900), 1 + g % 10, 'n' || g FROM generate_series(1, 200000) g;
+INSERT INTO refer SELECT id, ts FROM ev WHERE id % 1000 = 0;
+INSERT INTO base SELECT g, 'b' FROM generate_series(1, 100) g;
+INSERT INTO child SELECT g, 'c', g FROM generate_series(101, 150) g;
+ANALYZE;
+SQL
+  local q="SELECT 'ev rows/own/distinct ' || (SELECT count(*) FROM ev) || ' ' || (SELECT count(*) FROM ONLY ev) || ' ' || (SELECT count(DISTINCT id) FROM ev)
+UNION ALL SELECT 'per partition ' || string_agg(t || '=' || c, ',' ORDER BY t) FROM (SELECT tableoid::regclass::text t, count(*) c FROM ev GROUP BY 1) s
+UNION ALL SELECT 'inheritance all/own/child ' || (SELECT count(*) FROM base) || ' ' || (SELECT count(*) FROM ONLY base) || ' ' || (SELECT count(*) FROM child)
+UNION ALL SELECT 'refer ' || count(*) FROM refer
+UNION ALL SELECT 'key ' || c.relname || ' ' || pg_get_partkeydef(c.oid) FROM pg_class c WHERE c.relkind = 'p' AND c.relnamespace = 'public'::regnamespace
+UNION ALL SELECT 'bound ' || c.relname || ' of ' || i.inhparent::regclass || ' ' || coalesce(pg_get_expr(c.relpartbound, c.oid), 'INHERITS') FROM pg_class c JOIN pg_inherits i ON i.inhrelid = c.oid WHERE c.relkind IN ('r', 'p')
+UNION ALL SELECT 'indexes ' || count(*) || ' valid ' || bool_and(ix.indisvalid) FROM pg_index ix JOIN pg_class c ON c.oid = ix.indrelid WHERE c.relnamespace = 'public'::regnamespace
+UNION ALL SELECT 'constraints ' || count(*) FROM pg_constraint WHERE connamespace = 'public'::regnamespace AND contype <> 'n'
+ORDER BY 1"
+  local want; want="$(pg_q dbdr-it-pg-src it_part "$q")"
+  [[ "$want" == *"ev rows/own/distinct 200000 0 200000"* ]] || { echo "FAIL pg-partitions: fixture is not as expected" >&2; echo "$want" >&2; return 1; }
+
+  dbdr_pg_src -db=it_part --only=schema -o="$WORK/part.sql"
+  dbdr_pg_src -db=it_part --only=data -fmt=native --fetch-batch-size=20000 -o="$WORK/part.zip"
+  restore_pg_dst -s="$WORK/part.sql" -d="$WORK/part.zip"
+  compare "pg-partitions (native)" "$want" "$(pg_q dbdr-it-pg-dst it_part "$q")"
+
+  expect_eq "pg-partitions (a new row is routed, and its id follows on)" "200001 ev_2026_b" \
+    "$(pg_q dbdr-it-pg-dst it_part "INSERT INTO ev (ts, r, note) VALUES ('2026-03-03', 2, 'new') RETURNING id || ' ' || tableoid::regclass" | head -1)"
+  echo "ok   pg-partitions (new row routed to the right partition)"
+
+  # The data alone, into a schema that pg_dump made.
+  pg_q dbdr-it-pg-dst postgres "DROP DATABASE it_part WITH (FORCE)" >/dev/null
+  pg_q dbdr-it-pg-dst postgres "CREATE DATABASE it_part" >/dev/null
+  docker exec dbdr-it-pg-src pg_dump -U postgres --schema-only it_part | pg_load dbdr-it-pg-dst it_part
+  restore_pg_dst -d="$WORK/part.zip"
+  compare "pg-partitions (native data into a pg_dump schema)" "$want" "$(pg_q dbdr-it-pg-dst it_part "$q")"
+
+  # Portable: the partitioned table travels as one table, every row once.
+  local pq="SELECT (SELECT count(*) FROM ev) || ' ' || (SELECT count(DISTINCT id) FROM ev) || ' ' || (SELECT sum(id) FROM ev) || ' ' || (SELECT count(*) FROM ONLY base) || ' ' || (SELECT count(*) FROM child) || ' ' || (SELECT count(*) FROM ref)"
+  local pwant; pwant="$(pg_q dbdr-it-pg-src it_part "$pq")"
+  dbdr_pg_src -db=it_part --only=schema -fmt=portable -o="$WORK/part.dbschema"
+  dbdr_pg_src -db=it_part --only=data -fmt=portable --fetch-batch-size=20000 -o="$WORK/part.dbdata"
+  pg_q dbdr-it-pg-dst postgres "DROP DATABASE it_part WITH (FORCE)" >/dev/null
+  restore_pg_dst -s="$WORK/part.dbschema" -d="$WORK/part.dbdata"
+  expect_eq "pg-partitions (portable to postgres)" "$pwant" "$(pg_q dbdr-it-pg-dst it_part "$pq")"
+  expect_eq "pg-partitions (portable to postgres: partitions are not separate tables)" "0" \
+    "$(pg_q dbdr-it-pg-dst it_part "SELECT count(*) FROM pg_class WHERE relname IN ('ev_2025', 'ev_def', 'ref0') AND relkind = 'r'")"
+  restore_ch_dst -s="$WORK/part.dbschema" -d="$WORK/part.dbdata"
+  expect_eq "pg-partitions (portable to clickhouse)" "$pwant" \
+    "$(ch_q dbdr-it-ch-dst "SELECT (SELECT count() FROM it_part.ev), (SELECT uniqExact(id) FROM it_part.ev), (SELECT sum(id) FROM it_part.ev), (SELECT count() FROM it_part.base), (SELECT count() FROM it_part.child), (SELECT count() FROM it_part.ref)" | tr '\t' ' ')"
+  echo "ok   pg-partitions (portable: one table, every row once, on both engines)"
+}
+
 # ---------------------------------------------------------------- main
 
 build_dbdr
-log "starting servers ($CH_IMAGE, $PG_IMAGE) on 127.0.0.1:$BASE-$((BASE + 5))"
+log "starting servers ($CH_IMAGE, $PG_IMAGE) on 127.0.0.1:$BASE-$((BASE + 5)), fault proxy on $PROXY"
 start_servers
 load_fixture
 check_fixture_totals
@@ -345,6 +781,7 @@ for c in "${CASES[@]}"; do
   ( set -e; "case_$c" )
   rc=$?
   set -e
+  stop_proxy
   if [ $rc -eq 0 ]; then PASSED+=("$c"); else FAILED+=("$c"); fi
 done
 

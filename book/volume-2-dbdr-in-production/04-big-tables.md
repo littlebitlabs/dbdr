@@ -30,6 +30,38 @@ That is always correct, but it gives up the protection. If a very large
 table shows this line, it is worth knowing why. See "Choosing a sort
 key" below.
 
+After the ranges, one more query fetches the rows whose key compares
+with no boundary at all: a NULL key, or on ClickHouse a NaN. It usually
+returns nothing. Before v0.11 those rows were silently left out.
+
+### Memory and temporary disk (native format)
+
+`dbdr` writes each range to a temporary file beside the archive,
+`.<archive name>.range.tmp`, and copies it into the archive once the
+range is complete. A failed attempt is thrown away with the file, and
+`dbdr`'s own memory stays at a few megabytes whatever the table's size.
+
+The file is readable by its owner only and is removed when the dump
+ends, however it ends. It holds one range, uncompressed. For a table
+read in one query that is the whole table, so plan the output
+directory's free space as *archive + largest unsplittable table*.
+
+### A read the server fails part-way (ClickHouse)
+
+ClickHouse sends `200 OK` before a query has finished. If the query then
+fails (a memory limit, a row limit, a killed query), the status cannot
+change any more; the server writes a marked error at the end of the
+body. `dbdr` looks for that mark on every range and fails the dump at
+once with the server's message. It does not retry: the query would fail
+again.
+
+A server too old to write the mark is handled differently. `dbdr`
+notices that the response carries no `X-ClickHouse-Exception-Tag`
+header, prints one line, and from then on sends `wait_end_of_query=1`.
+The server then finishes each query before it answers and a failure
+arrives as an error status. The cost is one range buffered on the
+*server's* disk.
+
 ## --fetch-batch-size
 
 The default is 100,000 rows. Each piece or range is held **in memory in
@@ -59,8 +91,16 @@ the cap is what applies, and each range is about four million rows.
 The default is 5. Each retry waits longer, 1 s, 2 s, 4 s and so on up
 to 30 s, and reconnects first. Only network errors are retried:
 timeouts, resets, refused or closed connections, and unexpected EOF.
-A permission error or a bad query fails at once, because it would only
-fail the same way again. `--fetch-retries=0` turns retries off, which
+A permission error, a bad query, or any other error the server itself
+reports fails at once, because it would only fail the same way again.
+Each retry prints a line.
+
+On restore the same flag governs a native load, with one more rule: a
+table is loaded again only if it was empty before the load. `dbdr` waits
+for the failed attempt to stop on the server, empties the table, says
+so, and sends it again. If the table already held rows (`--append`), or
+an attached materialized view reads from it, there is no retry and the
+restore exits non-zero. `--fetch-retries=0` turns retries off, which
 is useful when you would rather see the first failure than wait.
 
 ## --split-insert-size

@@ -78,8 +78,14 @@ FAIL ch-sql: totals differ (< source, > destination):
 > daily_units.units=3499970
 ```
 
-That one comes from breaking `shouldDumpData` so that it also dumps the
-target of a materialized view, the mistake Chapter 1 warns about.
+That one comes from writing every `CREATE` before any `INSERT` while
+still dumping the target of a materialized view, so the view fires on
+rows the file also carries: the mistake Chapter 1 warns about.
+
+Nine more cases cover one fixed bug each, with their own small
+databases: `ch-null-key`, `pg-null-key`, `ch-native-memory`,
+`ch-native-failed-read`, `ch-native-faults`, `ch-mv-history`,
+`ch-restore-beside`, `pg-restore-beside` and `pg-partitions`.
 Moving the harness into Go tests behind a build tag is still open.
 
 ## Testing the retry path
@@ -87,7 +93,9 @@ Moving the harness into Go tests behind a build tag is still open.
 The retry loop is the hardest code to test, because the failures it
 handles are timing accidents. Don't wait for an accident. Make one.
 Write a TCP proxy that forwards bytes and drops the connection after
-the Nth byte. Point `dbdr` at it, set `--fetch-batch-size` small so
+the Nth byte. (`scripts/faultproxy` is one: it cuts a load part-way,
+drops a reply, or downgrades a request to HTTP/1.0, and two integration
+cases are built on it.) Point `dbdr` at it, set `--fetch-batch-size` small so
 there are many pieces, and check that the output is identical to a
 dump taken without the proxy. Vary N, and the test covers every place a
 connection can fail.
@@ -103,8 +111,8 @@ leaves behind.
 -- dbdr: ClickHouse dump of database "shop"
 -- generated: 2026-11-27T08:45:41+05:30
 -- entities: 5
--- mode: materialized view data is repopulated live via triggers, not
--- explicitly dumped ...
+-- mode: --rebuild-mv-data. Materialized view data is repopulated live via
+-- triggers, not dumped ...
 ```
 
 Before anything else, check the entity count, the modes, and any

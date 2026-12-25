@@ -94,7 +94,19 @@ done in 407ms
 
 A same-engine restore from `schema.sql` creates objects with the names
 stored in the file, so the grants must be on *that* database. Add
-`CREATE VIEW` if the schema has views or materialized views. If a grant
+`CREATE VIEW` if the schema has views or materialized views.
+
+A native restore (`--data=<file>.zip`) needs three more things:
+
+| Grant | Why |
+|---|---|
+| `SELECT` on the tables being loaded | restore refuses to load into a table that already holds rows, and has to look |
+| `TRUNCATE` on the same tables | a load that ends in a network error is repeated only after the table has been emptied again ([Chapter 4](04-big-tables.md)) |
+| `SELECT ON system.tables`, and `TABLE` rights to `DETACH`/`ATTACH` the database's materialized views (`DROP VIEW` and `CREATE VIEW` in ClickHouse's grant model) | a view is detached while the table it writes to is loaded from the archive, and attached again afterwards |
+
+Without `TRUNCATE` a restore still works; it just cannot retry, and a
+network error ends it. Without the right to detach a view whose target
+is in the archive, the restore stops before loading anything. If a grant
 is missing, ClickHouse's error names the exact privilege:
 
 ```

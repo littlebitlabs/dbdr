@@ -36,7 +36,7 @@ const defaultFetchBatchSize = 100_000
 func writeData(ctx context.Context, d *Dumper, w io.Writer, e *entity, cfg *config.Config) error {
 	keyExprs := splitTopLevelExpressions(e.SortingKey)
 	if len(keyExprs) == 0 {
-		return writeDataUnchunked(ctx, d.conn, w, e, cfg)
+		return writeDataUnchunked(ctx, d.conn, w, e, cfg, "")
 	}
 	return writeDataChunked(ctx, d, w, e, cfg, keyExprs)
 }
@@ -148,7 +148,28 @@ func writeDataChunked(ctx context.Context, d *Dumper, w io.Writer, e *entity, cf
 	if totalRows > 0 {
 		fmt.Fprintln(w)
 	}
+
+	// The cursor above only walks rows whose whole key compares with
+	// itself. The rest -- a NULL or NaN in any key column -- can be
+	// neither ordered nor resumed from, so they are fetched once here
+	// (bug 0012).
+	if err := writeDataUnchunked(ctx, d.conn, w, e, cfg, incomparableKeysPredicate(keyExprs)); err != nil {
+		return fmt.Errorf("%s.%s: fetch rows with a NULL or NaN key: %w", e.Database, e.Name, err)
+	}
 	return nil
+}
+
+// comparableKeysPredicate matches the rows whose sorting key, taken as a
+// tuple, compares with itself: no key column is NULL or NaN. Only those
+// rows can be paginated by "(keys) > (last keys)".
+func comparableKeysPredicate(keyExprs []string) string {
+	keyList := strings.Join(keyExprs, ", ")
+	return fmt.Sprintf("ifNull((%s) >= (%s), 0)", keyList, keyList)
+}
+
+// incomparableKeysPredicate is the complement of comparableKeysPredicate.
+func incomparableKeysPredicate(keyExprs []string) string {
+	return "NOT " + comparableKeysPredicate(keyExprs)
 }
 
 // fetchChunk runs one bounded, key-paginated SELECT for e and writes
@@ -247,13 +268,20 @@ func buildChunkQuery(e *entity, keyExprs []string, lastKeyValues []any, chunkSiz
 
 	query := fmt.Sprintf("SELECT *, %s FROM %s.%s", strings.Join(syntheticCols, ", "), quoteIdent(e.Database), quoteIdent(e.Name))
 
+	// Every chunk is limited to rows whose key compares with itself. A row
+	// with a NULL or NaN key matches no "(keys) > (last keys)" bound, and
+	// without this condition the first chunk, which has no bound, would
+	// return some of them and the later chunks none (bug 0012). Those rows
+	// are fetched separately, after the last chunk.
+	query += " WHERE " + comparableKeysPredicate(keyExprs)
+
 	var args []any
 	if lastKeyValues != nil {
 		placeholders := make([]string, len(keyExprs))
 		for i := range keyExprs {
 			placeholders[i] = fmt.Sprintf("$%d", i+1)
 		}
-		query += fmt.Sprintf(" WHERE (%s) > (%s)", keyList, strings.Join(placeholders, ", "))
+		query += fmt.Sprintf(" AND (%s) > (%s)", keyList, strings.Join(placeholders, ", "))
 		args = lastKeyValues
 	}
 
@@ -266,6 +294,13 @@ func buildChunkQuery(e *entity, keyExprs []string, lastKeyValues []any, chunkSiz
 // data or query-correctness error that would just fail identically again.
 func isRetryableErr(err error) bool {
 	if err == nil {
+		return false
+	}
+
+	// An error the server reported is never transient, whatever its text
+	// contains (a message that mentions "EOF" used to be retried).
+	var srvErr *serverError
+	if errors.As(err, &srvErr) {
 		return false
 	}
 
@@ -293,10 +328,14 @@ func isRetryableErr(err error) bool {
 	return false
 }
 
-// writeDataUnchunked is the original single-query extraction, used as a
-// fallback for tables with no usable sorting key.
-func writeDataUnchunked(ctx context.Context, conn driver.Conn, w io.Writer, e *entity, cfg *config.Config) error {
+// writeDataUnchunked is the original single-query extraction, used for
+// tables with no usable sorting key and, with a predicate, for the rows a
+// key cursor cannot reach. An empty predicate selects every row.
+func writeDataUnchunked(ctx context.Context, conn driver.Conn, w io.Writer, e *entity, cfg *config.Config, predicate string) error {
 	query := fmt.Sprintf("SELECT * FROM %s.%s", quoteIdent(e.Database), quoteIdent(e.Name))
+	if predicate != "" {
+		query += " WHERE " + predicate
+	}
 	rows, err := conn.Query(ctx, query)
 	if err != nil {
 		return fmt.Errorf("select data: %w", err)

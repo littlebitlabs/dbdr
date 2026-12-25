@@ -65,7 +65,10 @@ func introspect(ctx context.Context, conn *pgx.Conn) ([]*entity, error) {
 // only meaningful within this one connection/transaction).
 func introspectRelations(ctx context.Context, conn *pgx.Conn) ([]*entity, map[string]uint32, error) {
 	rows, err := conn.Query(ctx, `
-		SELECT n.nspname, c.relname, c.relkind, c.oid
+		SELECT n.nspname, c.relname, c.relkind, c.oid,
+		       CASE WHEN c.relkind = 'p' THEN pg_get_partkeydef(c.oid) ELSE '' END,
+		       c.relispartition,
+		       coalesce(pg_get_expr(c.relpartbound, c.oid), '')
 		FROM pg_class c
 		JOIN pg_namespace n ON n.oid = c.relnamespace
 		WHERE c.relkind IN ('r', 'p', 'v', 'm')
@@ -77,10 +80,12 @@ func introspectRelations(ctx context.Context, conn *pgx.Conn) ([]*entity, map[st
 
 	var entities []*entity
 	oidByKey := map[string]uint32{}
+	partitions := map[string]bool{}
 	for rows.Next() {
-		var schema, name, relkind string
+		var schema, name, relkind, partKey, partBound string
 		var oid uint32
-		if err := rows.Scan(&schema, &name, &relkind, &oid); err != nil {
+		var isPartition bool
+		if err := rows.Scan(&schema, &name, &relkind, &oid, &partKey, &isPartition, &partBound); err != nil {
 			return nil, nil, fmt.Errorf("scan pg_class row: %w", err)
 		}
 		if systemSchemas[schema] || isTempSchema(schema) {
@@ -97,14 +102,65 @@ func introspectRelations(ctx context.Context, conn *pgx.Conn) ([]*entity, map[st
 			kind = kindMatview
 		}
 
-		e := &entity{Schema: schema, Name: name, Kind: kind}
+		e := &entity{Schema: schema, Name: name, Kind: kind, PartitionKey: partKey}
+		if isPartition {
+			e.PartitionBound = partBound
+			partitions[e.key()] = true
+		}
 		entities = append(entities, e)
 		oidByKey[e.key()] = oid
 	}
 	if err := rows.Err(); err != nil {
 		return nil, nil, fmt.Errorf("iterate pg_class: %w", err)
 	}
+	if err := introspectParents(ctx, conn, entities, partitions); err != nil {
+		return nil, nil, err
+	}
 	return entities, oidByKey, nil
+}
+
+// introspectParents records, for every table that has one, the table it
+// is a partition of or the tables it inherits from, and makes the child
+// depend on each so that parents are created (and dropped) first.
+func introspectParents(ctx context.Context, conn *pgx.Conn, entities []*entity, partitions map[string]bool) error {
+	byKey := make(map[string]*entity, len(entities))
+	for _, e := range entities {
+		byKey[e.key()] = e
+	}
+
+	rows, err := conn.Query(ctx, `
+		SELECT cn.nspname, c.relname, pn.nspname, p.relname
+		FROM pg_inherits i
+		JOIN pg_class c ON c.oid = i.inhrelid
+		JOIN pg_namespace cn ON cn.oid = c.relnamespace
+		JOIN pg_class p ON p.oid = i.inhparent
+		JOIN pg_namespace pn ON pn.oid = p.relnamespace
+		WHERE c.relkind IN ('r', 'p')
+		ORDER BY cn.nspname, c.relname, i.inhseqno`)
+	if err != nil {
+		return fmt.Errorf("query pg_inherits: %w", err)
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var schema, name string
+		var parent relRef
+		if err := rows.Scan(&schema, &name, &parent.Schema, &parent.Name); err != nil {
+			return fmt.Errorf("scan pg_inherits row: %w", err)
+		}
+		e, ok := byKey[schema+"."+name]
+		if !ok {
+			continue
+		}
+		if partitions[e.key()] {
+			p := parent
+			e.PartitionOf = &p
+		} else {
+			e.Inherits = append(e.Inherits, parent)
+		}
+		e.addDependency(parent.key())
+	}
+	return rows.Err()
 }
 
 // introspectColumns fills in Columns for every table entity.
@@ -180,7 +236,13 @@ func introspectConstraintsAndIndexes(ctx context.Context, conn *pgx.Conn, entiti
 		JOIN pg_class c ON c.oid = con.conrelid
 		JOIN pg_namespace n ON n.oid = c.relnamespace
 		WHERE con.contype IN ('p', 'u', 'c', 'f')
-		ORDER BY n.nspname, c.relname, con.contype`)
+		  -- A foreign key that references a partitioned table has one more
+		  -- pg_constraint row per partition, on the same referencing
+		  -- table. They are created by Postgres from the one real
+		  -- constraint and must not be created again by name.
+		  AND NOT EXISTS (SELECT 1 FROM pg_constraint parent
+		                  WHERE parent.oid = con.conparentid AND parent.conrelid = con.conrelid)
+		ORDER BY n.nspname, c.relname, con.contype, con.conname`)
 	if err != nil {
 		return fmt.Errorf("query pg_constraint: %w", err)
 	}

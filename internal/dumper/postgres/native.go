@@ -34,8 +34,8 @@ package postgres
 
 import (
 	"archive/zip"
-	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -44,6 +44,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/littlebitlabs/dbdr/internal/compress"
 	"github.com/littlebitlabs/dbdr/internal/config"
@@ -111,6 +112,20 @@ func (d *Dumper) DumpNative(ctx context.Context, zipPath string, cfg *config.Con
 		method = zip.Deflate
 	}
 
+	// Each range is written to this file before it goes into the archive,
+	// so a failed attempt leaves nothing in a zip entry and dbdr's memory
+	// does not grow with the range (bug 0014). It is removed on every
+	// path out of this function.
+	spool, err := compress.NewSpool(zipPath)
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		if cerr := spool.Close(); err == nil && cerr != nil {
+			err = fmt.Errorf("remove spool file: %w", cerr)
+		}
+	}()
+
 	for _, e := range ordered {
 		if !e.hasData() {
 			continue
@@ -127,7 +142,7 @@ func (d *Dumper) DumpNative(ctx context.Context, zipPath string, cfg *config.Con
 			return written, fmt.Errorf("create zip entry %q: %w", entryName, err)
 		}
 
-		if err := dumpEntityNative(ctx, conn, e, cfg, entryWriter); err != nil {
+		if err := dumpEntityNative(ctx, conn, spool, e, cfg, entryWriter); err != nil {
 			_ = zw.Close()
 			return written, fmt.Errorf("%s: %w", e.qualifiedName(), err)
 		}
@@ -140,13 +155,13 @@ func (d *Dumper) DumpNative(ctx context.Context, zipPath string, cfg *config.Con
 	return written, nil
 }
 
-func dumpEntityNative(ctx context.Context, conn *pgx.Conn, e *entity, cfg *config.Config, dst io.Writer) error {
+func dumpEntityNative(ctx context.Context, conn *pgx.Conn, spool *compress.Spool, e *entity, cfg *config.Config, dst io.Writer) error {
 	if _, err := dst.Write(pgCopyHeader); err != nil {
 		return err
 	}
 
 	if len(e.PrimaryKey) == 0 {
-		if err := fetchRangeNative(ctx, conn, cfg, e, "", dst); err != nil {
+		if err := fetchRangeNative(ctx, conn, spool, cfg, e, "", dst); err != nil {
 			return err
 		}
 		_, err := dst.Write(pgCopyTrailer)
@@ -161,7 +176,7 @@ func dumpEntityNative(ctx context.Context, conn *pgx.Conn, e *entity, cfg *confi
 	}
 
 	var rowCount int64
-	countQuery := fmt.Sprintf("SELECT count(*) FROM %s", e.qualifiedName())
+	countQuery := fmt.Sprintf("SELECT count(*) FROM %s", e.dataSource())
 	if err := conn.QueryRow(ctx, countQuery).Scan(&rowCount); err != nil {
 		return fmt.Errorf("count rows: %w", err)
 	}
@@ -174,7 +189,7 @@ func dumpEntityNative(ctx context.Context, conn *pgx.Conn, e *entity, cfg *confi
 		numRanges = maxNativeRanges
 	}
 	if numRanges == 1 {
-		if err := fetchRangeNative(ctx, conn, cfg, e, "", dst); err != nil {
+		if err := fetchRangeNative(ctx, conn, spool, cfg, e, "", dst); err != nil {
 			return err
 		}
 		_, err := dst.Write(pgCopyTrailer)
@@ -194,7 +209,7 @@ func dumpEntityNative(ctx context.Context, conn *pgx.Conn, e *entity, cfg *confi
 	for i, predicate := range predicates {
 		fmt.Fprintf(os.Stderr, "  %s: range %d/%d...", e.qualifiedName(), i+1, len(predicates))
 		rangeStart := time.Now()
-		if err := fetchRangeNative(ctx, conn, cfg, e, predicate, dst); err != nil {
+		if err := fetchRangeNative(ctx, conn, spool, cfg, e, predicate, dst); err != nil {
 			fmt.Fprintln(os.Stderr)
 			return err
 		}
@@ -220,10 +235,14 @@ func computeRangeBoundaries(ctx context.Context, conn *pgx.Conn, e *entity, spli
 
 	var histText *string
 	err := conn.QueryRow(ctx,
-		`SELECT histogram_bounds::text FROM pg_stats WHERE schemaname = $1 AND tablename = $2 AND attname = $3`,
-		e.Schema, e.Name, splitColRaw,
+		// pg_stats can hold two rows for a column: the table's own rows
+		// (inherited = false) and the table's with its children's
+		// (inherited = true). The one wanted is the one that describes
+		// the rows dataSource() reads.
+		`SELECT histogram_bounds::text FROM pg_stats WHERE schemaname = $1 AND tablename = $2 AND attname = $3 AND inherited = $4`,
+		e.Schema, e.Name, splitColRaw, e.isPartitioned(),
 	).Scan(&histText)
-	if err != nil {
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) { // no row: never analyzed, use the fallback below
 		return nil, fmt.Errorf("query pg_stats: %w", err)
 	}
 	if histText != nil {
@@ -237,7 +256,7 @@ func computeRangeBoundaries(ctx context.Context, conn *pgx.Conn, e *entity, spli
 	// percentiles directly, one aggregate pass over the table.
 	var raw string
 	query := fmt.Sprintf("SELECT (percentile_disc(ARRAY[%s]) WITHIN GROUP (ORDER BY %s))::text FROM %s",
-		levelsList, splitCol, e.qualifiedName())
+		levelsList, splitCol, e.dataSource())
 	if err := conn.QueryRow(ctx, query).Scan(&raw); err != nil {
 		return nil, fmt.Errorf("percentile_disc: %w", err)
 	}
@@ -282,6 +301,13 @@ func dedupeBoundaries(bounds []string) []string {
 // casts a string literal to whatever the comparison needs (numeric, date,
 // uuid, ...), verified live, so there's no need to know splitCol's
 // concrete type here.
+//
+// One more predicate follows the ranges: the rows whose key is NULL,
+// which no comparison matches. A primary key cannot be NULL, but the
+// split column may come from a unique constraint, which can; without
+// this fetch those rows were silently left out (bug 0012). NaN needs no
+// such care here: Postgres sorts it above every other value, so it is in
+// the last range.
 func buildRangePredicates(splitCol string, boundaries []string) []string {
 	if len(boundaries) == 0 {
 		return []string{""}
@@ -291,48 +317,70 @@ func buildRangePredicates(splitCol string, boundaries []string) []string {
 		lits[i] = quoteLiteral(b)
 	}
 
-	predicates := make([]string, 0, len(lits)+1)
+	predicates := make([]string, 0, len(lits)+2)
 	predicates = append(predicates, fmt.Sprintf("%s <= %s", splitCol, lits[0]))
 	for i := 1; i < len(lits); i++ {
 		predicates = append(predicates, fmt.Sprintf("%s > %s AND %s <= %s", splitCol, lits[i-1], splitCol, lits[i]))
 	}
 	predicates = append(predicates, fmt.Sprintf("%s > %s", splitCol, lits[len(lits)-1]))
+	predicates = append(predicates, splitCol+" IS NULL")
 	return predicates
 }
 
+// copyOuter runs a COPY ... TO STDOUT and writes its output to w. It is
+// what fetchRangeNative needs from a connection, so tests can supply one.
+type copyOuter func(ctx context.Context, w io.Writer, copyQuery string) error
+
 // fetchRangeNative fetches one range's data in binary COPY format and
 // appends its row data (header/trailer stripped -- see the package doc)
-// to dst. The response is buffered in full before being written to dst,
-// so a failed attempt never leaves partial/corrupt bytes in the output --
-// a retry re-issues the exact same (static) query.
-func fetchRangeNative(ctx context.Context, conn *pgx.Conn, cfg *config.Config, e *entity, predicate string, dst io.Writer) error {
-	query := fmt.Sprintf("SELECT * FROM %s", e.qualifiedName())
+// to dst. The response goes to the spool file first and is copied to dst
+// only when it is complete, so a failed attempt never leaves partial
+// bytes in the output -- a retry re-issues the exact same (static) query.
+func fetchRangeNative(ctx context.Context, conn *pgx.Conn, spool *compress.Spool, cfg *config.Config, e *entity, predicate string, dst io.Writer) error {
+	query := fmt.Sprintf("SELECT * FROM %s", e.dataSource())
 	if predicate != "" {
 		query += " WHERE " + predicate
 	}
 	copyQuery := fmt.Sprintf("COPY (%s) TO STDOUT (FORMAT binary)", query)
 
-	maxAttempts := cfg.FetchRetries + 1
+	copyOut := func(ctx context.Context, w io.Writer, q string) error {
+		_, err := conn.PgConn().CopyTo(ctx, w, q)
+		return err
+	}
+	return spoolRange(ctx, copyOut, spool, cfg.FetchRetries, copyQuery, dst, time.Sleep)
+}
+
+// spoolRange runs copyQuery into spool, retrying on failure, then copies
+// the rows (without the stream's own header and trailer) to dst.
+func spoolRange(ctx context.Context, copyOut copyOuter, spool *compress.Spool, retries int, copyQuery string, dst io.Writer, sleep func(time.Duration)) error {
+	maxAttempts := retries + 1
 	if maxAttempts < 1 {
 		maxAttempts = 1
 	}
 
-	var buf bytes.Buffer
 	var lastErr error
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
-		buf.Reset()
-		_, err := conn.PgConn().CopyTo(ctx, &buf, copyQuery)
+		if err := spool.Reset(); err != nil {
+			return err
+		}
+		err := copyOut(ctx, spool, copyQuery)
 		if err == nil {
-			b := buf.Bytes()
-			if len(b) < len(pgCopyHeader)+len(pgCopyTrailer) {
-				return fmt.Errorf("unexpectedly short COPY response (%d bytes)", len(b))
+			size, serr := spool.Size()
+			if serr != nil {
+				return serr
 			}
-			body := b[len(pgCopyHeader) : len(b)-len(pgCopyTrailer)]
-			_, werr := dst.Write(body)
-			return werr
+			if size < int64(len(pgCopyHeader)+len(pgCopyTrailer)) {
+				return fmt.Errorf("unexpectedly short COPY response (%d bytes)", size)
+			}
+			if err := spool.CopyTo(dst, int64(len(pgCopyHeader)), int64(len(pgCopyTrailer))); err != nil {
+				return err
+			}
+			// Give the disk back before the next range is fetched.
+			return spool.Reset()
 		}
 		lastErr = err
 		if attempt == maxAttempts {
+			_ = spool.Reset()
 			return fmt.Errorf("fetch range (attempt %d/%d): %w", attempt, maxAttempts, err)
 		}
 
@@ -340,41 +388,98 @@ func fetchRangeNative(ctx context.Context, conn *pgx.Conn, cfg *config.Config, e
 		if backoff > 30*time.Second {
 			backoff = 30 * time.Second
 		}
-		time.Sleep(backoff)
+		fmt.Fprintf(os.Stderr, "\n  fetch attempt %d/%d failed (%v), retrying in %s...", attempt, maxAttempts, err, backoff)
+		sleep(backoff)
 	}
 	return lastErr
 }
 
+// splitTableName splits an archive entry's "<schema>.<table>" name; a
+// name without a schema belongs to "public".
+func splitTableName(table string) (schema, name string) {
+	schema, name, ok := strings.Cut(table, ".")
+	if !ok {
+		return "public", table
+	}
+	return schema, name
+}
+
+// HasRows reports whether database's table holds at least one row.
+func (d *Dumper) HasRows(ctx context.Context, cfg *config.Config, database, table string) (bool, error) {
+	conn, err := d.ensureDB(ctx, database)
+	if err != nil {
+		return false, err
+	}
+	schema, name := splitTableName(table)
+	return hasRows(ctx, conn, quoteIdent(schema)+"."+quoteIdent(name))
+}
+
+func hasRows(ctx context.Context, conn *pgx.Conn, target string) (bool, error) {
+	var exists bool
+	err := conn.QueryRow(ctx, fmt.Sprintf("SELECT EXISTS (SELECT 1 FROM %s)", target)).Scan(&exists)
+	return exists, err
+}
+
+// retryableLoadError reports whether a failed COPY may be sent again: the
+// connection is gone, and the failure was not one the server reported.
+// An error the server reported (bad data, a constraint, a missing table)
+// would be reported again.
+func retryableLoadError(err error, connClosed bool) bool {
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) {
+		return false
+	}
+	return connClosed
+}
+
 // RestoreNative loads a binary-COPY-format data stream into
 // schema.table via COPY FROM STDIN, for `dbdr restore`. open is called
-// fresh for each retry attempt, so no seekable stream is required.
+// fresh for each attempt, so no seekable stream is required.
+//
+// A COPY that fails is rolled back by the server, with one exception: if
+// the connection is lost after the server has committed but before dbdr
+// has its reply, the rows are there and dbdr cannot know. So a COPY is
+// repeated only after a lost connection, only if the table was empty
+// before the load, and only after the table has been emptied again
+// (bug 0010). Every other failure ends the load.
 func (d *Dumper) RestoreNative(ctx context.Context, cfg *config.Config, database, table string, open func() (io.ReadCloser, error)) error {
 	conn, err := d.ensureDB(ctx, database)
 	if err != nil {
 		return err
 	}
 
-	schema, name, ok := strings.Cut(table, ".")
-	if !ok {
-		schema, name = "public", table
-	}
+	schema, name := splitTableName(table)
 	target := quoteIdent(schema) + "." + quoteIdent(name)
 	query := fmt.Sprintf("COPY %s FROM STDIN (FORMAT binary)", target)
+
+	hadRows, err := hasRows(ctx, conn, target)
+	if err != nil {
+		return fmt.Errorf("load %s: check for existing rows: %w", target, err)
+	}
 
 	maxAttempts := cfg.FetchRetries + 1
 	if maxAttempts < 1 {
 		maxAttempts = 1
 	}
 
-	var lastErr error
-	for attempt := 1; attempt <= maxAttempts; attempt++ {
+	for attempt := 1; ; attempt++ {
 		err := copyFromOpen(ctx, conn, query, open)
 		if err == nil {
 			return nil
 		}
-		lastErr = err
-		if attempt == maxAttempts {
+		fail := func(why string) error {
+			return fmt.Errorf("load %s (attempt %d/%d): %w; %s", target, attempt, maxAttempts, err, why)
+		}
+		if !retryableLoadError(err, conn.IsClosed()) {
 			return fmt.Errorf("load %s (attempt %d/%d): %w", target, attempt, maxAttempts, err)
+		}
+
+		const unknown = "the connection was lost, so the table may or may not hold this load"
+		switch {
+		case attempt == maxAttempts:
+			return fail(unknown)
+		case hadRows:
+			return fail("not retried, because the table held rows before the load and the failed attempt cannot be undone; " + unknown)
 		}
 
 		backoff := time.Duration(1<<uint(attempt-1)) * time.Second
@@ -382,8 +487,17 @@ func (d *Dumper) RestoreNative(ctx context.Context, cfg *config.Config, database
 			backoff = 30 * time.Second
 		}
 		time.Sleep(backoff)
+
+		newConn, cerr := d.ensureDB(ctx, database)
+		if cerr != nil {
+			return fail(fmt.Sprintf("not retried, because reconnecting failed (%v); %s", cerr, unknown))
+		}
+		conn = newConn
+		if _, terr := conn.Exec(ctx, "TRUNCATE TABLE "+target); terr != nil {
+			return fail(fmt.Sprintf("not retried, because the table could not be emptied first (%v); %s", terr, unknown))
+		}
+		fmt.Fprintf(os.Stderr, "\n  retrying %s (attempt %d/%d) after: %v; table emptied...", target, attempt+1, maxAttempts, err)
 	}
-	return lastErr
 }
 
 func copyFromOpen(ctx context.Context, conn *pgx.Conn, query string, open func() (io.ReadCloser, error)) error {

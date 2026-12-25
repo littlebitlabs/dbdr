@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"os"
 	"time"
 
 	ch "github.com/ClickHouse/clickhouse-go/v2"
@@ -194,8 +195,8 @@ func (d *Dumper) Dump(ctx context.Context, w io.Writer, cfg *config.Config) erro
 		fmt.Fprintf(w, "-- warning: dependency cycle detected among: %v (order falls back to alphabetical for these)\n", cyclic)
 	}
 	if !cfg.DumpMVData && !cfg.SchemaOnly && !cfg.DataOnly {
-		fmt.Fprintf(w, "-- mode: materialized view data is repopulated live via triggers, not\n")
-		fmt.Fprintf(w, "-- explicitly dumped (see --dump-mv-data in the README). All schema is\n")
+		fmt.Fprintf(w, "-- mode: --rebuild-mv-data. Materialized view data is repopulated live via\n")
+		fmt.Fprintf(w, "-- triggers, not dumped (see the README for what that loses). All schema is\n")
 		fmt.Fprintf(w, "-- written before any data, so every view/MV exists before its source\n")
 		fmt.Fprintf(w, "-- table's data streams in below.\n")
 	}
@@ -210,7 +211,12 @@ func (d *Dumper) Dump(ctx context.Context, w io.Writer, cfg *config.Config) erro
 		fmt.Fprintf(w, "CREATE DATABASE IF NOT EXISTS %s;\n\n", quoteIdent(cfg.Database))
 	}
 
-	if !cfg.SchemaOnly && !cfg.DataOnly && cfg.AddDropStatement {
+	// Whenever the dump carries schema with DROP statements, the views go
+	// first. writeSchema leaves a view's own DROP out and relies on this
+	// preamble; when it was written only for a combined dump, a
+	// schema-only dump dropped the tables and then failed on the first
+	// view that was still there (bug 0015).
+	if dropsViewsFirst(cfg) {
 		writeDropViewsPreamble(w, cfg.Database, ordered)
 	}
 
@@ -224,6 +230,7 @@ func (d *Dumper) Dump(ctx context.Context, w io.Writer, cfg *config.Config) erro
 	}
 
 	mvTargets := mvTargetSet(ordered)
+	warnRebuiltByViews(os.Stderr, ordered, cfg.DumpMVData)
 
 	if cfg.DataOnly {
 		// No schema at all -- just the data, in the same dependency
@@ -279,4 +286,10 @@ func (d *Dumper) Dump(ctx context.Context, w io.Writer, cfg *config.Config) erro
 	}
 
 	return nil
+}
+
+// dropsViewsFirst reports whether a dump starts by dropping the database's
+// views: whenever it carries schema and --add-drop-statement is set.
+func dropsViewsFirst(cfg *config.Config) bool {
+	return cfg.AddDropStatement && !cfg.DataOnly
 }

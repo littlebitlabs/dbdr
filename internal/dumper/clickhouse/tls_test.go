@@ -50,16 +50,16 @@ func TestHTTPNativeUsesTLSAndCarriesCredentialsInside(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var buf bytes.Buffer
-	if err := httpFetchNative(context.Background(), client, cfg, "shop", "SELECT 1", &buf); err != nil {
+	buf, err := fetchForTest(t, client, cfg, "shop", "SELECT 1")
+	if err != nil {
 		t.Fatalf("httpFetchNative over verified TLS: %v", err)
 	}
-	if !gotTLS || gotUser != "dumper" || gotPass != "s3cret" || buf.String() != "native-bytes" {
-		t.Errorf("tls=%v user=%q pass=%q body=%q", gotTLS, gotUser, gotPass, buf.String())
+	if !gotTLS || gotUser != "dumper" || gotPass != "s3cret" || string(buf) != "native-bytes" {
+		t.Errorf("tls=%v user=%q pass=%q body=%q", gotTLS, gotUser, gotPass, string(buf))
 	}
 
 	open := func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader([]byte("x"))), nil }
-	if err := httpInsertNative(context.Background(), client, cfg, "shop", "INSERT INTO t FORMAT Native", open); err != nil {
+	if err := httpInsertNative(context.Background(), client, cfg, "shop", "INSERT INTO t FORMAT Native", "", open); err != nil {
 		t.Errorf("httpInsertNative over verified TLS: %v", err)
 	}
 }
@@ -73,13 +73,13 @@ func TestHTTPNativeVerifyFullRejectsUnknownCertificate(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := httpFetchNative(context.Background(), client, cfg, "shop", "SELECT 1", io.Discard); err == nil {
+	if _, err := fetchForTest(t, client, cfg, "shop", "SELECT 1"); err == nil {
 		t.Error("verify-full accepted a certificate from an unknown CA")
 	}
 
 	cfg.TLS = config.TLS{Mode: config.TLSRequire} // encrypt without verifying
 	client, _ = newHTTPClient(cfg)
-	if err := httpFetchNative(context.Background(), client, cfg, "shop", "SELECT 1", io.Discard); err != nil {
+	if _, err := fetchForTest(t, client, cfg, "shop", "SELECT 1"); err != nil {
 		t.Errorf("require should accept any certificate: %v", err)
 	}
 }
@@ -91,13 +91,13 @@ func TestHTTPNativePlainOnlyWhenDisabled(t *testing.T) {
 
 	cfg := serverCfg(t, srv, config.TLS{Mode: config.TLSDisable})
 	client, _ := newHTTPClient(cfg)
-	if err := httpFetchNative(context.Background(), client, cfg, "shop", "SELECT 1", io.Discard); err != nil || gotTLS {
+	if _, err := fetchForTest(t, client, cfg, "shop", "SELECT 1"); err != nil || gotTLS {
 		t.Errorf("disable: err=%v tls=%v, want a plain request", err, gotTLS)
 	}
 
 	cfg.TLS = config.TLS{Mode: config.TLSRequire} // plain server, TLS client: must fail, never fall back
 	client, _ = newHTTPClient(cfg)
-	if err := httpFetchNative(context.Background(), client, cfg, "shop", "SELECT 1", io.Discard); err == nil {
+	if _, err := fetchForTest(t, client, cfg, "shop", "SELECT 1"); err == nil {
 		t.Error("a TLS client fell back to plain HTTP")
 	}
 }
