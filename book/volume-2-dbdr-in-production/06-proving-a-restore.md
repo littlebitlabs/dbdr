@@ -125,6 +125,34 @@ A same-engine *native* restore should always produce identical
 checksums, because native data is copied as raw bytes. If it doesn't,
 something is wrong.
 
+## What dbdr checks for you
+
+Every dump writes a manifest beside its output,
+`<output>.manifest.json`: each table with its row count, and each file
+with its size and SHA-256. Two commands use it.
+
+```sh
+# Before the restore: are these the files the dump wrote?
+dbdr verify /backups/shop/data.zip.manifest.json
+
+# After it: does the restored database hold what the manifest says?
+dbdr verify /backups/shop/data.zip.manifest.json -e=postgres -hn=replica -un=checker
+```
+
+The first needs no server. It catches a truncated or altered copy
+before a restore loads it. The second compares every table's row count
+with the manifest and, if the dump was taken with
+`--manifest-checksums`, a checksum of every table's content computed by
+the server. A difference exits with status 7.
+
+That covers items 1, 3 and 5 of the list below for a same-engine copy.
+The rest is still yours: the manifest holds counts and checksums, not
+the profile of each column, and a checksum means something only on the
+engine that computed it. On ClickHouse, a native dump's row count is
+taken just before the table is read; on a table that is being written
+to, `verify` reports a difference from it as a note unless you pass
+`--strict`.
+
 ## What to check after every restore
 
 1. **The exit status** of the restore: `0`.

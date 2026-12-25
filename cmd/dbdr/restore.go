@@ -46,6 +46,10 @@ type restoreArgs struct {
 
 	FetchRetries int
 
+	// DryRun is --dry-run: check that the restore could run, change
+	// nothing.
+	DryRun bool
+
 	// Append allows loading a native archive into tables that already
 	// hold rows. Without it such a restore is refused (bug 0015).
 	Append bool
@@ -150,6 +154,10 @@ func runRestore(args []string) error {
 		}
 	}
 	defer d.Close()
+
+	if rargs.DryRun {
+		return dryRunRestore(ctx, d, connCfg, rargs, schemaStmts, portableSchema, portableData)
+	}
 
 	var portableDB *schema.Database // set when --schema is a .dbschema; used to locate --data's per-table files below
 	if rargs.SchemaPath != "" {
@@ -706,6 +714,8 @@ func parseRestoreArgs(args []string) (*restoreArgs, error) {
 	fs.IntVar(&httpPort, "http-port", 0, "HTTP(S) port, used to load --data (default 8443 with TLS, 8123 with --tls=disable)")
 
 	_ = fs.String("result-json", "", "Write one JSON result of the run to this file (\"-\" for stdout)")
+	var dryRun bool
+	fs.BoolVar(&dryRun, "dry-run", false, "Connect and check that the restore could run, then exit without changing anything")
 	resolveTLS := config.RegisterTLSFlags(fs)
 	passwordFile := config.RegisterPasswordFileFlag(fs)
 
@@ -754,6 +764,7 @@ func parseRestoreArgs(args []string) (*restoreArgs, error) {
 		Database:     firstNonEmptyString(database2, database),
 		FetchRetries: fetchRetries,
 		Append:       appendRows,
+		DryRun:       dryRun,
 	}
 	tables, terr := tableFilter()
 	if terr != nil {
@@ -857,6 +868,14 @@ Flags:
                            for a portable .dbschema; not for a same-engine schema.sql
   --exclude-table          Leave out the tables whose name matches; same patterns.
                            What is left out is listed
+  --dry-run                Connect, change nothing, and report whether the restore
+                           could run: the login, the grants it needs, the source
+                           and destination versions, the size to load against the
+                           server's free disk (ClickHouse), and whether the tables
+                           to load are empty. Exit status 4 if any check fails
+  --result-json            Write one JSON result of the run to this file ("-" for
+                           stdout): outcome, exit code, error class and message,
+                           tables, files. Exit codes are listed in dbdr --help
   --append                 Load a native .zip into tables that already hold rows.
                            Without it the restore stops before loading anything if
                            any destination table is not empty. With it, a table that

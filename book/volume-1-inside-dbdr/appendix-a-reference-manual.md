@@ -11,6 +11,7 @@ code disagree, the code is right, and this appendix needs fixing.
 dbdr [dump flags]                       dump one or more databases
 dbdr restore [restore flags]            load artifacts into a server
 dbdr list-databases [connection flags]  print database names, one per line
+dbdr verify <manifest> [flags]          check a dump, or a restored database, against its manifest
 dbdr --version | -version | -v          print version, commit, build date
 ```
 
@@ -67,6 +68,10 @@ Every output file is created with mode `0600`.
 | `--dump-mv-data` | | `true` | the default since v0.11, kept for older scripts; `=false` means `--rebuild-mv-data` |
 | `--add-drop-statement` | | `false` | put `DROP ... IF EXISTS` before each `CREATE` |
 | `--schema-output` | | | with `--only=data` and `-fmt=native` or `portable`: also write the schema to this path in the same run; on Postgres both come from one snapshot |
+| `--require-table` | | | a table the dump must hold: name or shell pattern, repeatable or comma-separated; if the login cannot see it the dump stops before writing (exit 4) |
+| `--manifest-checksums` | | off | record a server-computed checksum of every dumped table in the manifest |
+| `--dry-run` | | off | connect, write nothing, report whether the dump could run (login, version, grants, size against free disk); exit 4 if a check fails; also on `restore` |
+| `--result-json` | | | write one JSON result of the run to this file, `-` for stdout; on every command |
 | `--include-table` | | | keep only the tables whose name matches this shell pattern; repeatable or comma-separated; a pattern that matches nothing is an error; also on `restore` |
 | `--exclude-table` | | | leave out the tables whose name matches; what is left out is listed; also on `restore` |
 | `--strict-schema` | | `false` | Postgres: fail, before writing anything, if the database has objects a schema dump leaves out |
@@ -97,6 +102,11 @@ Rules that `config.Parse` enforces:
 | `--data` | `-d` | | a `.zip` or a `.dbdata` file |
 | `--database` | `-db` | the schema's name | destination database, created by a portable schema restore if it doesn't exist; required for a `.dbdata` given without a schema |
 | `--fetch-retries` | | `5` | |
+| `--append` | | off | load a native archive into tables that already hold rows |
+| `--include-table`, `--exclude-table` | | | as for a dump; on `--data` only |
+| `--dry-run` | | off | connect, change nothing, report whether the restore could run (login, version pair, grants, empty destination, ClickHouse free disk); exit 4 if a check fails |
+| `--result-json` | | | as for a dump |
+| `--password-file` | | | as for a dump (A.2) |
 
 At least one of `--schema` and `--data` is required. If both are
 given, both must be portable or both same-engine.
@@ -109,6 +119,20 @@ flags (A.2a). It leaves out
 `system`, `information_schema` and `default` on ClickHouse, and
 `template0` and `template1` on Postgres.
 
+## A.5a verify flags
+
+`dbdr verify <manifest>` checks the dump's files: present, of the
+recorded size, with the recorded SHA-256. It needs no server.
+
+| Flag | Alias | Default | Meaning |
+|---|---|---|---|
+| `--username` | `-un` | | connect, and also check a database restored from the dump: each table present, with the recorded rows and (same engine, if recorded) checksum |
+| `--hostname`, `--port-number`, `--tls`..., `--password-file` | | as for a dump | |
+| `--engine` | `-e` | the dump's own | the engine of that server |
+| `--database` | `-db` | the dump's own | the name the dump's one database was restored under |
+| `--strict` | | off | fail on a row count that differs from one the manifest marks `rows_exact: false` |
+| `--result-json` | | | as for a dump; with `-`, the check lines go to standard error |
+
 ## A.6 Artifacts and their names
 
 | Artifact | Contents | Default name |
@@ -119,6 +143,7 @@ flags (A.2a). It leaves out
 | `.dbschema` | the schema IR as JSON (A.9) | `dbdr_portable_<ts>.dbschema` |
 | `.dbdata` | portable rows (A.10); small tables grouped | `dbdr_portable_<ts>.dbdata` |
 | `<base>_<table>.dbdata` | one large table's rows | next to the base file |
+| `<output>.manifest.json` | the record of the dump: versions, tables with rows, bytes and duration, what was left out, files with size and SHA-256; mode 0600 | beside the output, written last |
 
 `<ts>` is `yyyymmdd_hhmmss` in local time. When several databases are
 dumped, `_<db>` is inserted before the extension of every per-database
@@ -242,7 +267,25 @@ whose default was dropped also becomes nullable.
 
 ## A.13 Exit status
 
-`0` on success, or when help was printed. `1` on any error, with the
-message `dbdr: <error>` on standard error. A dump that exits with `1`
-has removed every file it created. Files that belong to databases
-which finished earlier in a multi-database run are kept.
+An error prints `dbdr: <error>` on standard error and exits with the
+status of its class. The numbers are stable: a class keeps its number
+across releases.
+
+| Exit | Class | Meaning |
+|---|---|---|
+| `0` | `ok` | success, or help was printed |
+| `1` | `error` | an error of no more specific class |
+| `2` | `usage` | the command line cannot be run |
+| `3` | `connect` | the server could not be reached or refused the login |
+| `4` | `refused` | declined before changing anything: a destination that holds rows, a `--require-table` table not visible, `--strict-schema`, a table pattern that matches nothing, a failed `--dry-run` check |
+| `5` | `connection_lost` | an open connection broke during the run, beyond the retries |
+| `6` | `archive` | a dump file cannot be read: truncated, corrupt, not a dbdr file, a newer format version |
+| `7` | `verify_failed` | `dbdr verify` found a difference |
+
+`--result-json` writes the class by name, with the message, the
+tables handled and the files written (the layout is in the README,
+"Result JSON and exit status").
+
+A dump that fails has removed every file it created and writes no
+manifest. Files that belong to databases which finished earlier in a
+multi-database run are kept, without a manifest.

@@ -58,10 +58,17 @@ native=(--only=data -fmt=native --compress=zip)
 [[ "$ENGINE" == clickhouse && -n "$HTTP_PORT" ]] && native+=(--http-port="$HTTP_PORT")
 
 log "dumping $ENGINE database $DB_NAME from $DB_HOST into $out"
-"$DBDR" "${conn[@]}" --only=schema -o="$work/schema.sql" 2>>"$work/dbdr.log"
-"$DBDR" "${conn[@]}" "${native[@]}" -o="$work/data.zip" 2>>"$work/dbdr.log"
+# One run writes schema and data: on Postgres both then come from one
+# snapshot. dbdr writes data.zip.manifest.json beside them, with each
+# table's row count and each file's size and SHA-256, and
+# result.json, which a monitoring job can read.
+"$DBDR" "${conn[@]}" "${native[@]}" --schema-output="$work/schema.sql" -o="$work/data.zip" \
+	--result-json="$work/result.json" 2>>"$work/dbdr.log"
 
-(cd "$work" && shasum -a 256 schema.sql data.zip >SHA256SUMS)
+# Read the files back against the manifest before calling this a backup.
+"$DBDR" verify "$work/data.zip.manifest.json" >>"$work/dbdr.log" 2>&1
+
+(cd "$work" && shasum -a 256 schema.sql data.zip data.zip.manifest.json >SHA256SUMS)
 
 # Only a complete backup gets its final name. A directory still ending in
 # .partial was interrupted, and is never mistaken for a good one.

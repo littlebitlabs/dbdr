@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/littlebitlabs/dbdr/internal/dumper"
 	"github.com/littlebitlabs/dbdr/internal/exitcode"
 	"github.com/littlebitlabs/dbdr/internal/report"
 )
@@ -26,6 +27,18 @@ var outcome struct {
 	// loads them (a native restore): the result then leaves them out
 	// rather than say 0.
 	rowsCounted bool
+	// checks are a --dry-run's findings.
+	checks []resultCheck
+	// resultToStdout is true when --result-json=- : what a command
+	// would print to stdout then goes to stderr.
+	resultToStdout bool
+}
+
+// resultCheck is one --dry-run finding; Scope is the database it is
+// about, empty for the run as a whole.
+type resultCheck struct {
+	Scope string `json:"scope,omitempty"`
+	dumper.Check
 }
 
 type resultError struct {
@@ -64,6 +77,8 @@ type result struct {
 	Databases     []resultDatabase `json:"databases"`
 	Files         []report.File    `json:"files"`
 	Manifest      string           `json:"manifest,omitempty"`
+	DryRun        bool             `json:"dry_run,omitempty"`
+	Checks        []resultCheck    `json:"checks,omitempty"`
 }
 
 // resultPathFromArgs finds --result-json on the command line without
@@ -111,6 +126,8 @@ func buildResult(args []string, started, finished time.Time, err error) *result 
 		Databases:     []resultDatabase{},
 		Files:         []report.File{},
 		Manifest:      outcome.manifest,
+		DryRun:        outcome.checks != nil,
+		Checks:        outcome.checks,
 	}
 	if res.Command == "" {
 		res.Command = commandFromArgs(args)

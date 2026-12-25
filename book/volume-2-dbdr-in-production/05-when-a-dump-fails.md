@@ -6,13 +6,28 @@ messages mean.
 
 ## The rules
 
-1. **The exit status tells you.** It is `0` for success and `1` for
-   any failure, with one line starting `dbdr:` on standard error. Check
-   the status, not whether a file exists.
+1. **The exit status tells you.** It is `0` for success and non-zero
+   for any failure, with one line starting `dbdr:` on standard error.
+   Check the status, not whether a file exists. The status also says
+   what kind of failure it was:
+
+   | Exit | Kind | What a wrapper does with it |
+   |---|---|---|
+   | `2` | the command line is wrong | fix the job; retrying is pointless |
+   | `3` | could not connect or log in | retry later; page if it lasts |
+   | `4` | dbdr declined before changing anything | read the message: a destination that holds rows, a required table the login cannot see |
+   | `5` | the connection broke during the run | retry the whole run |
+   | `6` | a dump file cannot be read | take the dump again, or fetch another copy |
+   | `7` | `dbdr verify` found a difference | do not use this copy |
+   | `1` | anything else | read the message |
+
+   `--result-json=<file>` writes the same thing for a program to read:
+   the class by name, the message, every table with its rows, bytes and
+   duration, and the files written.
 2. **A failed dump leaves no files.** Every file the failed run created
-   is removed, whatever the format. A truncated archive that looks
-   complete is worse than none, because a later restore would load it
-   without complaint.
+   is removed, whatever the format, and no manifest is written. A
+   truncated archive that looks complete is worse than none, because a
+   later restore would load it without complaint.
 3. **Earlier databases are kept.** When several databases are dumped
    and one fails, the files of the databases that finished before it
    stay. They are complete.
@@ -21,7 +36,8 @@ messages mean.
    Keep them with `2>dump.log`.
 
 This was tested with a user who could see a table but not read it, in
-every output mode:
+every output mode (the server's refusal is an error of no more specific
+class, so the status is 1):
 
 ```
 == portable, large tables split:   exit=1  left: []

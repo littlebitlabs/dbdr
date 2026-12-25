@@ -101,6 +101,10 @@ need to touch them):
 | `--http-port` | HTTP(S) port for ClickHouse's `--format=native` raw data streaming (default `8443` with TLS, `8123` with `--tls=disable`); unused for Postgres, which streams over the same connection as everything else |
 | `--add-drop-statement` | Precede each `CREATE` with `DROP ... IF EXISTS` (default `false` -- see below) |
 | `--schema-output` | With `--only=data` and `--format=native` or `portable`: also write the schema to this path in the same run. On Postgres both files then come from one snapshot -- see [One snapshot (Postgres)](#one-snapshot-postgres) |
+| `--require-table` | A table the dump must hold (name or shell pattern; repeatable or comma-separated). If the login cannot see it, the dump fails before it writes anything -- see [The manifest and `dbdr verify`](#the-manifest-and-dbdr-verify) |
+| `--manifest-checksums` | Also record a server-computed checksum of every dumped table in the manifest (one more read of each table) |
+| `--dry-run` | Connect, write nothing, and report whether the dump could run -- see [Dry run](#dry-run---dry-run). Also on `restore` |
+| `--result-json` | Write one JSON result of the run to this file (`-` for stdout) -- see [Result JSON and exit status](#result-json-and-exit-status). Also on `restore`, `verify` and `list-databases` |
 | `--include-table`, `--exclude-table` | Dump only, or leave out, the tables whose name matches a shell pattern; also on `restore` -- see [Choosing tables](#choosing-tables---include-table-and---exclude-table) |
 | `--strict-schema` | Postgres: fail, before writing anything, if the database has objects a schema dump leaves out (see [Known limitations](#known-limitations)); by default they are listed by name and the dump goes on |
 | `--password-file` | Read the password from this file; see **Password** above |
@@ -243,6 +247,210 @@ dbdr restore -un=loader -d=shop.zip --include-table=orders
   detached, so loading `orders` alone changes `orders` only, and the
   view's target can be loaded from the archive afterwards without being
   doubled.
+
+## The manifest and `dbdr verify`
+
+Every dump writes a manifest beside its output, named after `--output`:
+`-o=shop.zip` gets `shop.zip.manifest.json` (a compressed SQL dump
+`-o=shop.sql --compress=gzip` writes `shop.sql.gz` and
+`shop.sql.manifest.json`). It is one manifest per run: a run of several
+databases lists the files and tables of all of them. It is written
+last, when every file is complete, and it is readable by its owner
+only. A dump that fails writes none.
+
+```json
+{
+  "manifest_version": 1,
+  "dbdr_version": "v0.14.1",
+  "engine": "postgres",
+  "server_version": "17.10",
+  "format": "native",
+  "format_version": 1,
+  "only": "data",
+  "started": "2026-12-25T10:00:00Z",
+  "finished": "2026-12-25T10:00:42Z",
+  "databases": [
+    {
+      "name": "shop",
+      "tables": [
+        {"name": "public.orders", "rows": 50000, "rows_exact": true,
+         "bytes": 4150023, "duration_ms": 311,
+         "checksum": "pg-hashtextextended-sum:-88213..."}
+      ],
+      "left_out": ["public.scratch (table filter)"]
+    }
+  ],
+  "files": [
+    {"path": "shop.zip", "bytes": 1203311, "sha256": "9f2c..."},
+    {"path": "shop_schema.sql", "bytes": 2210, "sha256": "41aa..."}
+  ]
+}
+```
+
+- **`rows`** is the number of rows of the table in the dump.
+  `rows_exact` is `true` when dbdr counted them as it wrote them (SQL and
+  portable formats) or the server reported them for the very statements
+  that produced the data (Postgres native). It is `false` for the
+  ClickHouse native format, which dbdr copies without decoding: there
+  the count is taken just before the table is read, and on a table that
+  is being written to the dump can hold a few rows more or fewer.
+- **`bytes`** is the size of the table's data as dbdr wrote it, before
+  the output file's compression. **`files`** paths are relative to the
+  manifest, so a dump can be moved as a whole.
+- **`left_out`** names what the source has and the dump does not: tables
+  left out by `--include-table`/`--exclude-table`, and on Postgres the
+  kinds of object a schema dump does not write (see Known limitations).
+- **`--manifest-checksums`** adds a checksum of each table's content,
+  computed by the server: one more read of each table. On Postgres it is
+  computed inside the dump's snapshot, so it is of exactly the rows in
+  the dump, and a row count that differs from the dump's is an error. On
+  ClickHouse it is of the moment it is computed. A checksum does not
+  depend on the order of the rows. It means something only on the engine
+  that computed it.
+
+### `dbdr verify`
+
+```sh
+# The files: needs no server and no password
+dbdr verify shop.zip.manifest.json
+
+# The files, and a database restored from them
+dbdr verify shop.zip.manifest.json -e=postgres -hn=replica -un=checker
+```
+
+Without a server, `verify` checks that every file in the manifest is
+there, is as long as recorded (a shorter one is reported as
+`truncated`), and has the recorded SHA-256.
+
+With `--username` it also connects to a server the dump was restored
+into and checks that every table of the manifest is there with the
+recorded number of rows and, where the manifest has one and the server
+is of the same engine, the recorded checksum. `--database` names the
+database if it was restored under another name. A count the manifest
+marks as not exact is reported as a note when it differs, and as a
+failure with `--strict`.
+
+`verify` prints one line per file set and per table (`ok`, `FAIL` or
+`note`) and exits 0 only if nothing differs; a difference exits 7.
+
+What `verify` does not show: that a native archive's rows are the
+source's rows, without a restore. For that, dump with
+`--manifest-checksums`, restore, and verify against the restored
+database.
+
+A ClickHouse table whose engine merges rows away (`ReplacingMergeTree`,
+`SummingMergeTree` and the like) can hold fewer rows after a restore
+than the dump recorded, with nothing lost. Compare such tables with
+`FINAL` queries of your own.
+
+### `--require-table`
+
+ClickHouse shows a login only the tables it has a grant on. A login
+with too few grants therefore sees a smaller database, and dbdr dumps
+that smaller database and exits 0. The manifest says what is in the
+dump; `--require-table` makes the dump fail instead:
+
+```sh
+dbdr -db=shop -un=dumper --require-table=orders,customers,'events_*' ...
+```
+
+Each name or pattern must find at least one table, or the dump stops
+before it writes anything (exit status 4). On Postgres, where every
+table is visible and an unreadable one already fails the dump, it guards
+against a table that is not there at all.
+
+## Dry run: `--dry-run`
+
+`--dry-run`, on a dump or a `restore`, connects, changes nothing, writes
+no file and no row, and reports whether the run could go ahead. Each
+check is one line on standard output, `ok`, `FAIL` or `note`; if any
+fails, the exit status is 4.
+
+```
+$ dbdr -e=postgres -db=shop -un=dumper --only=data -fmt=native -o=/backups/shop.zip --dry-run
+ok   login: connected to postgres at localhost:5432 as "dumper"
+ok   version [shop]: PostgreSQL 17.10
+FAIL grants [shop]: the login lacks SELECT (or USAGE on the schema) on 1 object(s) of database "shop": public.payments
+ok   disk: about 43.5 MiB of table data to write to /backups, plus a spool file of up to 28.9 MiB beside it while it runs; 75.7 GiB free
+dbdr: dry run: 1 check(s) failed; no file was written
+```
+
+| Check | Dump | Restore |
+|---|---|---|
+| `login` | the server accepts the login | the same |
+| `version` | the server's version, and whether dbdr is tested on it; PostgreSQL older than 10 fails | the destination's version against the source's, read from the manifest beside the dump: a destination older than the source fails (PostgreSQL by major, ClickHouse by year and month). Portable dumps pass on any pair. With no manifest the pair is not checked, and the line says so |
+| `grants` | Postgres: `SELECT` on every selected table and sequence, `USAGE` on its schema. ClickHouse: `SELECT` on every table the login can see | Postgres: may create the database if it is not there, `CREATE` on it if a schema is applied, `INSERT` on the tables to load. ClickHouse: `CREATE DATABASE`, `CREATE TABLE` and `INSERT` on the database, as the run needs |
+| `tables` | fails when `--require-table`, `--include-table` or `--exclude-table` would refuse the dump | |
+| `disk` | the selected tables' size on the server against the free space where the output would go, plus the largest spool file of a native dump | ClickHouse: the uncompressed size to load against the server's free disk. PostgreSQL does not tell a client its free disk, so the line is a note |
+| `empty` | | every table to be loaded is empty, native or portable; with `--append`, tables that hold rows are a note |
+
+Limits of the checks, so that a pass is read for what it is:
+
+- The disk estimate is the data's size on the server. A SQL-format dump
+  is usually larger than that; a compressed one smaller by an amount
+  dbdr cannot know beforehand, so with `--compress` falling short is a
+  note, not a failure, unless even the spool file would not fit.
+- ClickHouse grants are read with `CHECK GRANT`. A server that does not
+  have that statement gets a note instead of a check.
+- A table the ClickHouse login has no grant on at all is not visible to
+  it and so cannot be reported as missing; name the tables that must be
+  there with `--require-table`.
+- A same-engine `schema.sql` is SQL text that dbdr applies whole, so a
+  dry run does not predict whether each of its statements will succeed.
+
+## Result JSON and exit status
+
+`--result-json=<file>` (or `-` for standard output) writes one JSON
+document when the run ends, whether it succeeded or failed, including a
+command line that could not be parsed. It works on a dump, `restore`,
+`verify` and `list-databases`.
+
+```json
+{
+  "result_version": 1,
+  "command": "dump",
+  "outcome": "error",
+  "exit_code": 5,
+  "error": {"class": "connection_lost", "message": "public.orders: ..."},
+  "dbdr_version": "v0.14.1",
+  "engine": "postgres",
+  "server_version": "17.10",
+  "format": "native",
+  "started": "2026-12-25T10:00:00Z",
+  "finished": "2026-12-25T10:00:07Z",
+  "duration_ms": 7012,
+  "databases": [
+    {"name": "shop", "left_out": [],
+     "tables": [{"name": "public.customers", "rows": 1200, "rows_exact": true, "bytes": 88211, "duration_ms": 40}]}
+  ],
+  "files": []
+}
+```
+
+`outcome` is `ok` or `error`; `error` is present only on an error.
+`databases` lists every table the run handled, with its rows, bytes and
+duration, and what was left out; `files` and `manifest` are filled in by
+a dump that succeeded. A run that fails part-way lists the tables it
+got to. A native `restore` has no `rows`: it hands the server a stream
+it does not decode; check it with `dbdr verify`. A `--dry-run` adds
+`"dry_run": true` and its `checks`. With `-`, the JSON is the only thing
+on standard output; what a command would print there goes to standard
+error.
+
+| Exit | Class | Meaning |
+|---|---|---|
+| 0 | `ok` | success |
+| 1 | `error` | an error of no more specific class |
+| 2 | `usage` | the command line cannot be run: unknown or contradictory flags, an unreadable password file |
+| 3 | `connect` | the server could not be reached, or refused the login. Nothing was read or written |
+| 4 | `refused` | dbdr declined before changing anything: the destination already holds rows, a `--require-table` table is not visible, `--strict-schema` found objects it does not write, a table pattern matches nothing, a `--dry-run` check failed |
+| 5 | `connection_lost` | an open connection broke during the run, beyond what the retries could repair |
+| 6 | `archive` | a dump file cannot be read: truncated, corrupt, not a dbdr file, or of a newer format version |
+| 7 | `verify_failed` | `dbdr verify` found a difference |
+
+A class keeps its number across releases; a new class gets a new
+number. Before v0.14.1 every error exited 1: a wrapper that tests for
+`!= 0` is unaffected, one that tests for `== 1` needs changing.
 
 ## `dbdr list-databases`
 

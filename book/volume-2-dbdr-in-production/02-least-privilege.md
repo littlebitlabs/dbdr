@@ -72,6 +72,12 @@ Three habits protect you:
    That is the safe way to fail. It exits with status 1 and leaves no
    files behind.
 
+   The unsafe case is the table the login has no grant on at all:
+   ClickHouse does not show it, so the dump is smaller and exits 0. Name
+   the tables a backup must hold with `--require-table=orders,...` and
+   that dump stops with status 4 instead. `--dry-run` reports the same
+   before anything is written.
+
 Postgres doesn't hide tables like this. A role that can't read a table
 still sees it in the catalog, and its dump fails with
 `permission denied`.

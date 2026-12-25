@@ -12,13 +12,13 @@ change the settings at the top.
 graph TD
     L{"lock free?"} -->|no| X["exit 75"]
     L -->|yes| P["mkdir NAME-STAMP.partial"]
-    P --> S["schema dump"]
-    S --> D["native data dump"]
-    D --> C["SHA256SUMS"]
+    P --> D["one dbdr run: schema and native data"]
+    D --> V["dbdr verify: files against the manifest"]
+    V --> C["SHA256SUMS"]
     C --> M["rename to NAME-STAMP"]
     M --> R["delete backups older than KEEP_DAYS"]
-    S -->|fails| F["exit 1; .partial kept, with its log"]
-    D -->|fails| F
+    D -->|fails| F["exit with dbdr's status; .partial kept, with its log"]
+    V -->|fails| F
 ```
 *Only a complete backup gets its final name. Old backups are deleted
 only after a new one has succeeded.*
@@ -33,7 +33,10 @@ Each design choice is there for a reason from an earlier chapter:
 | `TLS_MODE`, `TLS_CA` | TLS with certificate verification by default; `TLS_CA` for an internal CA ([Chapter 3](03-protecting-dump-files.md)) |
 | `mkdir "$lock"` | two runs never write to the same place; `mkdir` is atomic, and works on macOS, where `flock` isn't installed |
 | `$out.partial`, then `mv` | a directory without `.partial` is always complete; a `SIGKILL` can only ever leave a `.partial` behind |
-| `SHA256SUMS` | the files can be checked before a restore |
+| `--schema-output` | schema and data come from one run, and on Postgres from one snapshot |
+| `--result-json` | a monitoring job reads the outcome, the error class and each table's row count without parsing log text |
+| `dbdr verify` | the files are read back against the manifest dbdr wrote before the directory gets its final name |
+| `SHA256SUMS` | the files can be checked before a restore, also without dbdr |
 | retention last | a failing run never deletes the last good backups |
 | exit `75` when locked | "temporary failure", so a scheduler can tell it apart from a real error |
 
@@ -126,6 +129,23 @@ Alert on these three things, and nothing else:
    catches the missing-privilege trap in
    [Chapter 2](02-least-privilege.md), where a dump succeeds without some
    of its tables.
+
+## Ask before the first run
+
+`--dry-run` connects, writes nothing, and says whether the job could
+run: the login, the grants it needs, the server's version, and the
+estimated size against the free space in `BACKUP_ROOT`. Run it once when
+you set the job up, and again after any change to the user's grants:
+
+```sh
+dbdr -e=postgres -hn=db1 -un=dumper -db=shop --password-file=/run/secrets/dbdr \
+  --only=data -fmt=native -o=/backups/shop/data.zip --dry-run
+```
+
+It exits with status 4 if a check fails. The same flag on `dbdr
+restore` checks the destination: grants, that the tables to load are
+empty, and that the destination is not older than the server the dump
+came from.
 
 ## Test the restore, not just the backup
 

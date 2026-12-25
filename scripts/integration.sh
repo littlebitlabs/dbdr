@@ -32,6 +32,7 @@
 #        pg-snapshot                                   (issue #22)
 #        manifest-verify                               (issue #21)
 #        exit-codes                                    (issue #31)
+#        dry-run                                       (issue #29)
 #        pg-vector   (needs pgvector in the Postgres image; issue #32)
 #
 # Environment overrides:
@@ -69,14 +70,14 @@ CASES=()
 for arg in "$@"; do
   case "$arg" in
     --keep) KEEP=1 ;;
-    -h|--help) sed -n '2,48p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,49p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) CASES+=("$arg") ;;
   esac
 done
 ALL_CASES=(ch-sql ch-native ch-portable-ch ch-portable-pg pg-native pg-portable-pg pg-portable-ch
   ch-native-memory ch-native-failed-read ch-null-key pg-null-key ch-native-faults
   ch-mv-history ch-restore-beside pg-restore-beside pg-partitions
-  pg-generated pg-fk-cycle pg-password-file pg-left-out ch-writes-during-dump table-filter pg-snapshot manifest-verify exit-codes pg-vector)
+  pg-generated pg-fk-cycle pg-password-file pg-left-out ch-writes-during-dump table-filter pg-snapshot manifest-verify exit-codes dry-run pg-vector)
 [ ${#CASES[@]} -eq 0 ] && CASES=("${ALL_CASES[@]}")
 for c in "${CASES[@]}"; do
   [[ " ${ALL_CASES[*]} " == *" $c "* ]] || { echo "unknown case: $c" >&2; exit 2; }
@@ -1211,6 +1212,12 @@ PY
   verify_ "$mf" >"$m/v.out" || { echo "FAIL manifest-verify: an untouched dump did not verify" >&2; cat "$m/v.out" >&2; return 1; }
   echo "ok   manifest-verify (untouched files verify, with no database)"
 
+  # The manifest against the source itself: its rows and checksums are
+  # the source's.
+  verify_ "$mf" -e=postgres -un=postgres -pn="$PG_SRC" --tls=disable >"$m/v.out" 2>&1 \
+    || { echo "FAIL manifest-verify: the manifest does not match the source" >&2; cat "$m/v.out" >&2; return 1; }
+  echo "ok   manifest-verify (the manifest's rows and checksums match the postgres source)"
+
   # Damage a copy three ways.
   cp "$m"/pg.* "$bad"/
   local size; size=$(wc -c <"$bad/pg.zip" | tr -d ' ')
@@ -1262,6 +1269,9 @@ SQL
   dbdr_ch_src -db=it_mf --only=data -fmt=native --manifest-checksums --schema-output="$m/ch.sql" -o="$m/ch.zip" 2>/dev/null
   expect_eq "manifest-verify (clickhouse native manifest)" "orders=40000 secret=500 exact=False sums=2" \
     "$(python3 -c 'import json,sys; t=json.load(open(sys.argv[1]))["databases"][0]["tables"]; print(" ".join("%s=%d"%(x["name"],x["rows"]) for x in t), "exact=%s"%any(x["rows_exact"] for x in t), "sums=%d"%sum(1 for x in t if x.get("checksum","").startswith("ch-")))' "$m/ch.zip.manifest.json")"
+  verify_ "$m/ch.zip.manifest.json" -un=default -pn="$CH_SRC_TCP" --tls=disable --strict >"$m/v.out" 2>&1 \
+    || { echo "FAIL manifest-verify: the manifest does not match the clickhouse source" >&2; cat "$m/v.out" >&2; return 1; }
+  echo "ok   manifest-verify (the manifest's rows and checksums match the clickhouse source)"
   restore_ch_dst -s="$m/ch.sql" -d="$m/ch.zip" 2>/dev/null
   local chv=(-un=default -pn="$CH_DST_TCP" --tls=disable)
   verify_ "$m/ch.zip.manifest.json" "${chv[@]}" --strict >"$m/v.out" 2>&1 \
@@ -1394,6 +1404,157 @@ PY
   [ ! -e "$x/lost.zip" ] && [ ! -e "$x/lost.zip.manifest.json" ] \
     || { echo "FAIL exit-codes: a failed dump left an archive or a manifest behind" >&2; return 1; }
   echo "ok   exit-codes (a failed dump leaves no archive and no manifest)"
+}
+
+# Issue #29: --dry-run connects, changes nothing, writes nothing, and
+# fails with a specific message for a missing grant, an unsupported
+# version pair, too little disk and a destination that is not empty.
+#
+# small_disk <dir> -- mounts a filesystem of a few MiB at <dir>. Returns
+# non-zero where this machine offers no way to do that without asking.
+SMALL_DISK_DEV=""
+small_disk() {
+  mkdir -p "$1"
+  if [ "$(uname)" = "Darwin" ]; then
+    SMALL_DISK_DEV="$(hdiutil attach -nomount ram://8192 2>/dev/null | awk '{print $1}')" || return 1
+    [ -n "$SMALL_DISK_DEV" ] || return 1
+    newfs_hfs "$SMALL_DISK_DEV" >/dev/null 2>&1 && mount -t hfs "$SMALL_DISK_DEV" "$1" 2>/dev/null \
+      || { hdiutil detach "$SMALL_DISK_DEV" >/dev/null 2>&1; SMALL_DISK_DEV=""; return 1; }
+  else
+    sudo -n mount -t tmpfs -o size=4m tmpfs "$1" 2>/dev/null || return 1
+    SMALL_DISK_DEV="tmpfs"
+  fi
+}
+small_disk_off() {
+  [ -n "$SMALL_DISK_DEV" ] || return 0
+  if [ "$SMALL_DISK_DEV" = "tmpfs" ]; then sudo -n umount "$1" 2>/dev/null || true
+  else umount "$1" 2>/dev/null || true; hdiutil detach "$SMALL_DISK_DEV" >/dev/null 2>&1 || true; fi
+  SMALL_DISK_DEV=""
+}
+# dry <label> <exit status> <text the output must contain> <command...>
+dry() {
+  local label="$1" want="$2" needle="$3"; shift 3
+  local out rc=0
+  out="$("$@" --dry-run 2>&1)" || rc=$?
+  if [ "$rc" != "$want" ] || [[ "$out" != *"$needle"* ]]; then
+    echo "FAIL dry-run ($label): exit status $rc (want $want), looking for [$needle] in:" >&2; echo "$out" | grep -v "^warning\|^connecting" >&2; return 1
+  fi
+  echo "ok   dry-run ($label: exit $want; $needle)"
+}
+case_dry-run() {
+  local y="$WORK/dry"; rm -rf "$y"; mkdir -p "$y"
+  pg_fresh it_dry
+  pg_load dbdr-it-pg-src it_dry <<'SQL'
+CREATE TABLE orders (id int PRIMARY KEY, pad text);
+CREATE TABLE secret (id serial PRIMARY KEY);
+INSERT INTO orders SELECT g, repeat(md5(g::text), 8) FROM generate_series(1, 150000) g;
+INSERT INTO secret DEFAULT VALUES;
+ANALYZE;
+DROP ROLE IF EXISTS it_reader;
+SQL
+  pg_q dbdr-it-pg-src it_dry "CREATE ROLE it_reader LOGIN PASSWORD '$PASSWORD'; GRANT SELECT ON orders TO it_reader" >/dev/null
+  pg_q dbdr-it-pg-dst postgres "DROP ROLE IF EXISTS it_reader" >/dev/null
+  pg_q dbdr-it-pg-dst postgres "CREATE ROLE it_reader LOGIN PASSWORD '$PASSWORD'" >/dev/null
+  local as_reader=("$WORK/dbdr" -e=postgres -un=it_reader -pn="$PG_SRC" --tls=disable)
+  local restore_as_reader=("$WORK/dbdr" restore -e=postgres -un=it_reader -pn="$PG_DST" --tls=disable)
+
+  # ---- dump
+  dry "a dump that can run" 0 "dry run passed; no file was written" \
+    dbdr_pg_src -db=it_dry --only=data -fmt=native --schema-output="$y/s.sql" -o="$y/d.zip"
+  dry "a dump: the grants are checked" 0 "ok   grants [it_dry]: the login may read all 3 selected object(s)" \
+    dbdr_pg_src -db=it_dry --only=data -fmt=native -o="$y/d.zip"
+  dry "a dump: the size is estimated against free disk" 0 "of table data to write to" \
+    dbdr_pg_src -db=it_dry --only=data -fmt=native -o="$y/d.zip"
+  [ -z "$(ls -A "$y")" ] || { echo "FAIL dry-run: a dry run of a dump wrote a file: $(ls -A "$y")" >&2; return 1; }
+  echo "ok   dry-run (a dry run of a dump writes no file)"
+  dry "a dump with a missing grant" 4 "the login lacks SELECT (or USAGE on the schema) on 2 object(s) of database \"it_dry\": public.secret, public.secret_id_seq" \
+    "${as_reader[@]}" -db=it_dry --only=data -fmt=native -o="$y/d.zip"
+  dry "a dump of only what the login may read" 0 "dry run passed" \
+    "${as_reader[@]}" -db=it_dry --only=data -fmt=native --include-table=orders -o="$y/d.zip"
+  dry "a dump with a required table that is not there" 4 "FAIL tables [it_dry]: --require-table" \
+    dbdr_pg_src -db=it_dry --only=schema --require-table=nope -o="$y/s.sql"
+  dry "a dump with a wrong password" 3 "password authentication failed" \
+    env DBDR_PASSWORD=wrong "$WORK/dbdr" -e=postgres -un=postgres -pn="$PG_SRC" --tls=disable -db=it_dry --only=schema -o="$y/s.sql"
+
+  if small_disk "$y/small"; then
+    dry "a dump to a disk that is too small" 4 "FAIL disk: about" \
+      dbdr_pg_src -db=it_dry --only=data -fmt=native --compress=none -o="$y/small/d.zip" || { small_disk_off "$y/small"; return 1; }
+    dry "a compressed dump to a disk that may be too small" 0 "Whether it fits depends on how well the data compresses" \
+      dbdr_pg_src -db=it_dry --only=data -fmt=native --compress=zip --fetch-batch-size=1000 -o="$y/small/d.zip" || { small_disk_off "$y/small"; return 1; }
+    small_disk_off "$y/small"
+  elif [ "${IT_REQUIRE_SMALL_DISK:-0}" = "1" ]; then
+    echo "FAIL dry-run: could not mount a small filesystem, and IT_REQUIRE_SMALL_DISK=1" >&2; return 1
+  else
+    echo "skip dry-run (too little disk: no way to mount a small filesystem here without asking)"
+  fi
+  rmdir "$y/small" 2>/dev/null || true
+
+  # ---- restore
+  dbdr_pg_src -db=it_dry --only=data -fmt=native --schema-output="$y/s.sql" -o="$y/d.zip" 2>/dev/null
+  dry "a restore that can run" 0 "dry run passed; nothing was created and no row was loaded" \
+    restore_pg_dst -s="$y/s.sql" -d="$y/d.zip"
+  dry "a restore: the version pair is checked" 0 "ok   version [it_dry]: source postgres" \
+    restore_pg_dst -s="$y/s.sql" -d="$y/d.zip"
+  expect_eq "dry-run (a dry run of a restore creates nothing)" "0" \
+    "$(pg_q dbdr-it-pg-dst postgres "SELECT count(*) FROM pg_database WHERE datname = 'it_dry'")"
+  echo "ok   dry-run (a dry run of a restore creates no database)"
+  dry "a restore by a login that may not create the database" 4 "the login may not create one (it has neither CREATEDB nor superuser)" \
+    "${restore_as_reader[@]}" -s="$y/s.sql" -d="$y/d.zip"
+  dry "a restore of data with no schema, into nothing" 4 "does not exist and no --schema is given to create it" \
+    restore_pg_dst -d="$y/d.zip"
+
+  # A dump from a newer server than the destination: the manifest says
+  # which server it came from.
+  mkdir -p "$y/newer"; cp "$y/s.sql" "$y/d.zip" "$y/newer/"
+  python3 - "$y/d.zip.manifest.json" "$y/newer/d.zip.manifest.json" <<'PY'
+import json, sys
+m = json.load(open(sys.argv[1])); m["server_version"] = "99.1"
+json.dump(m, open(sys.argv[2], "w"))
+PY
+  dry "a restore into an older server than the dump's" 4 "the dump was taken from postgres 99.1 and the destination is the older" \
+    restore_pg_dst -s="$y/newer/s.sql" -d="$y/newer/d.zip"
+
+  restore_pg_dst -s="$y/s.sql" -d="$y/d.zip" 2>/dev/null
+  local before; before="$(pg_q dbdr-it-pg-dst it_dry "SELECT count(*) FROM orders")"
+  dry "a restore into tables that hold rows" 4 "FAIL empty [it_dry]: 2 destination table(s) already hold rows: public.orders, public.secret" \
+    restore_pg_dst -d="$y/d.zip"
+  dry "the same with --append" 0 "note empty [it_dry]: 2 table(s) already hold rows and --append adds to them" \
+    restore_pg_dst -d="$y/d.zip" --append
+  dry "a restore by a login that may not write the tables" 4 "no INSERT on public.orders" \
+    "${restore_as_reader[@]}" -d="$y/d.zip" --append
+  expect_eq "dry-run (a dry run of a restore loads no row)" "$before" "$(pg_q dbdr-it-pg-dst it_dry "SELECT count(*) FROM orders")"
+  echo "ok   dry-run (a dry run of a restore loads no row)"
+
+  # Portable, into ClickHouse: the destination is checked for rows too.
+  dbdr_pg_src -db=it_dry --only=data -fmt=portable --schema-output="$y/p.dbschema" -o="$y/p.dbdata" 2>/dev/null
+  ch_q dbdr-it-ch-dst "DROP DATABASE IF EXISTS it_dry SYNC"
+  dry "a portable restore into clickhouse" 0 "the portable format does not depend on either version" \
+    restore_ch_dst -s="$y/p.dbschema" -d="$y/p.dbdata"
+  dry "clickhouse: the server's free disk is read" 0 "and the server's default disk has" \
+    restore_ch_dst -s="$y/p.dbschema" -d="$y/p.dbdata"
+  expect_eq "dry-run (clickhouse: nothing was created)" "0" "$(ch_q dbdr-it-ch-dst "SELECT count() FROM system.databases WHERE name = 'it_dry'")"
+  restore_ch_dst -s="$y/p.dbschema" -d="$y/p.dbdata" 2>/dev/null
+  dry "a portable restore into tables that hold rows" 4 "FAIL empty [it_dry]: 2 destination table(s) already hold rows: orders, secret" \
+    restore_ch_dst -d="$y/p.dbdata" -db=it_dry
+  ch_q dbdr-it-ch-dst "DROP USER IF EXISTS it_limited"
+  ch_q dbdr-it-ch-dst "CREATE USER it_limited IDENTIFIED BY '$PASSWORD'"
+  ch_q dbdr-it-ch-dst "GRANT SELECT ON it_dry.* TO it_limited"
+  dry "clickhouse: a restore by a login that may not write" 4 "the login lacks CREATE DATABASE, CREATE TABLE, INSERT on \`it_dry\`.*" \
+    "$WORK/dbdr" restore -un=it_limited -pn="$CH_DST_TCP" --http-port="$CH_DST_HTTP" --tls=disable -s="$y/p.dbschema" -d="$y/p.dbdata"
+  dry "clickhouse: a dump" 0 "dry run passed; no file was written" \
+    "$WORK/dbdr" -un=default -pn="$CH_DST_TCP" --http-port="$CH_DST_HTTP" --tls=disable -db=it_dry --only=data -fmt=native -o="$y/ch.zip"
+  [ ! -e "$y/ch.zip" ] || { echo "FAIL dry-run: a dry run of a clickhouse dump wrote a file" >&2; return 1; }
+  ch_q dbdr-it-ch-dst "DROP USER it_limited"
+
+  # The result as JSON carries the checks.
+  local rc=0
+  restore_pg_dst -d="$y/d.zip" --dry-run --result-json="$y/r.json" >/dev/null 2>&1 || rc=$?
+  expect_eq "dry-run (JSON result)" "4 refused True fail" \
+    "$(python3 -c 'import json,sys; r=json.load(open(sys.argv[1])); print(r["exit_code"], r["error"]["class"], r["dry_run"], [c["status"] for c in r["checks"] if c["name"]=="empty"][0])' "$y/r.json")"
+  expect_eq "dry-run (exit status with --result-json)" "4" "$rc"
+  echo "ok   dry-run (the JSON result lists the checks)"
+  pg_q dbdr-it-pg-src it_dry "DROP OWNED BY it_reader; DROP ROLE it_reader" >/dev/null
+  pg_q dbdr-it-pg-dst it_dry "DROP ROLE it_reader" >/dev/null
 }
 
 # Issue #32: a pgvector column, with an index on it. dbdr does not dump

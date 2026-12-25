@@ -68,6 +68,8 @@ jobs:
         with:
           go-version-file: go.mod
       - name: round trips against ClickHouse and Postgres
+        env:
+          IT_REQUIRE_SMALL_DISK: "1"
         run: scripts/integration.sh
 
   # The same harness on PostgreSQL 18, from the pgvector image, so the
@@ -89,4 +91,5 @@ jobs:
         env:
           PG_IMAGE: pgvector/pgvector:0.8.1-pg18
           IT_REQUIRE_VECTOR: "1"
+          IT_REQUIRE_SMALL_DISK: "1"
         run: scripts/integration.sh

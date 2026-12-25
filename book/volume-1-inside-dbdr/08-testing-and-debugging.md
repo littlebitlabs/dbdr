@@ -86,9 +86,13 @@ Eleven more cases cover one fixed bug each, with their own small
 databases: `ch-null-key`, `pg-null-key`, `ch-native-memory`,
 `ch-native-failed-read`, `ch-native-faults`, `ch-mv-history`,
 `ch-restore-beside`, `pg-restore-beside`, `pg-partitions`,
-`pg-generated` and `pg-fk-cycle`. Six cover a feature each:
+`pg-generated` and `pg-fk-cycle`. Nine cover a feature each:
 `pg-password-file`, `pg-left-out`, `ch-writes-during-dump`,
-`table-filter`, `pg-snapshot` and `pg-vector`. The last needs pgvector in the Postgres image and is
+`table-filter`, `pg-snapshot`, `manifest-verify`, `exit-codes`,
+`dry-run` and `pg-vector`. `dry-run` mounts a filesystem of a few MiB to
+show a dump that would not fit; where it cannot (no `hdiutil`, no
+passwordless `sudo`) it skips that one check, unless
+`IT_REQUIRE_SMALL_DISK=1`, as CI sets. The last needs pgvector in the Postgres image and is
 skipped without it; CI runs the whole harness a second time on
 `pgvector/pgvector:0.8.1-pg18` with `IT_REQUIRE_VECTOR=1`, which turns
 the skip into a failure.

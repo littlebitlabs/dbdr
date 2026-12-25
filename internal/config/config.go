@@ -102,6 +102,10 @@ type Config struct {
 	// a checksum of every dumped table, for the manifest.
 	ManifestChecksums bool
 
+	// DryRun is --dry-run: connect, check that the run could go ahead,
+	// write nothing.
+	DryRun bool
+
 	// SchemaOutput is --schema-output: with --only=data in the native or
 	// portable format, the path the same run also writes the schema to.
 	SchemaOutput string
@@ -189,6 +193,9 @@ func Parse(args []string) (*Config, error) {
 	// line that does not parse still gets its result written; registered
 	// here so that it is accepted and listed.
 	_ = fs.String("result-json", "", "Write one JSON result of the run to this file, or to stdout for \"-\": outcome, exit code, error class and message, every table with its rows, bytes and duration, the files written and what was left out")
+
+	var dryRun bool
+	fs.BoolVar(&dryRun, "dry-run", false, "Connect and check that the dump could run -- login, grants, server version, estimated size against free disk -- then exit without writing anything. Exit status 4 if a check fails")
 
 	var requireTables stringList
 	fs.Var(&requireTables, "require-table", "A table the dump must hold (a name or a shell pattern; repeatable, or comma-separated). If the source does not show one of them -- for example because the login may not read it -- the dump fails before writing anything")
@@ -313,6 +320,7 @@ func Parse(args []string) (*Config, error) {
 	cfg.StrictSchema = strictSchema
 	cfg.SchemaOutput = schemaOutput
 	cfg.ManifestChecksums = manifestChecksums
+	cfg.DryRun = dryRun
 	if cfg.RequireTables, err = tablefilter.New(requireTables, nil); err != nil {
 		return nil, fmt.Errorf("--require-table: %w", err)
 	}
@@ -470,6 +478,7 @@ Usage:
   dbdr -db=<database> -un=<username> [options]
   dbdr restore -un=<username> [--schema=schema.sql] [--data=dump.zip]
   dbdr list-databases -un=<username> [options]
+  dbdr verify <manifest> [-un=<username> ...]
 
 Long-form flags take two dashes (--database); short aliases take one (-db).
 Both -flag and --flag work for any flag -- this is just the documented style.
@@ -490,6 +499,9 @@ tool) back into a database -- see the last two Examples below, or run
 "list-databases" connects and prints every database on the server, one
 per line, then exits without dumping anything -- run "dbdr
 list-databases" with no arguments for its own full flag reference.
+"verify" checks a dump's files against the manifest the dump wrote beside
+them (<output>.manifest.json), and, given a server, a database restored
+from it -- run "dbdr verify" with no arguments for its flags.
 
 Connection:
   --database, -db          Name of the database to dump; comma-separated for multiple
@@ -532,6 +544,11 @@ Advanced (long form only -- these have sensible defaults, most runs never
 need to touch them):
   --add-drop-statement     Precede each CREATE with DROP ... IF EXISTS (default false:
                            CREATE fails loudly on a conflict instead of silently replacing it)
+  --dry-run                Connect, change nothing, write nothing, and report whether
+                           the dump could run: the login, the grants it needs, the
+                           server version, and the estimated size against the free
+                           disk where the output would go (spool file included).
+                           Exit status 4 if any check fails
   --result-json            Write one JSON result of the run to this file ("-" for
                            stdout), whether it succeeds or fails: outcome, exit
                            code, error class and message, every table with its

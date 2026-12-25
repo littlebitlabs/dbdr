@@ -27,6 +27,7 @@ func main() {
 	formatver.Writer = buildVersion()
 	args := os.Args[1:]
 	started := time.Now()
+	outcome.resultToStdout = resultPathFromArgs(args) == "-"
 	err := run(args)
 	if errors.Is(err, flag.ErrHelp) {
 		os.Exit(0)
@@ -93,6 +94,10 @@ func run(args []string) error {
 		fmt.Fprintf(os.Stderr, "--database=all resolved to %d database(s): %s\n", len(names), strings.Join(names, ", "))
 	}
 
+	if cfg.DryRun {
+		return dryRunDump(ctx, d, cfg)
+	}
+
 	// The record of this run, written beside its files as the manifest
 	// once every file is complete (issue #21).
 	rep := &report.Run{
@@ -141,11 +146,18 @@ func usageError(err error) error {
 	return exitcode.Wrap(exitcode.Usage, err)
 }
 
-// manifestPathFor names the manifest after the run's main output file.
+// manifestPathFor names the manifest after --output, with the extension
+// the format gives the file if --output has none. It is one manifest
+// per run: a run of several databases lists the files of all of them.
+// The extension a compressed SQL dump gets (.gz, .zip) is not part of
+// the manifest's name.
 func manifestPathFor(cfg *config.Config) string {
 	base := cfg.Output
-	if cfg.Format == config.FormatNative {
+	switch {
+	case cfg.Format == config.FormatNative:
 		base = ensureExt(base, ".zip")
+	case cfg.Format == config.FormatPortable && cfg.DataOnly:
+		base = ensureExt(base, ".dbdata")
 	}
 	return base + report.ManifestSuffix
 }
