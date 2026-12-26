@@ -109,7 +109,7 @@ stop_proxy() {
 cleanup() {
   stop_proxy
   if [ "$KEEP" -eq 0 ]; then
-    docker rm -f "${CONTAINERS[@]}" >/dev/null 2>&1 || true
+    docker rm -fv "${CONTAINERS[@]}" >/dev/null 2>&1 || true
     rm -rf "$WORK"
   else
     echo "kept containers ${CONTAINERS[*]} and work dir $WORK"
@@ -122,7 +122,7 @@ log() { printf '\n==> %s\n' "$*"; }
 # ---------------------------------------------------------------- servers
 
 start_servers() {
-  docker rm -f "${CONTAINERS[@]}" >/dev/null 2>&1 || true
+  docker rm -fv "${CONTAINERS[@]}" >/dev/null 2>&1 || true
   for side in src dst; do
     local tcp http
     if [ "$side" = src ]; then tcp=$CH_SRC_TCP http=$CH_SRC_HTTP; else tcp=$CH_DST_TCP http=$CH_DST_HTTP; fi
