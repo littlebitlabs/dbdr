@@ -379,9 +379,10 @@ dbdr: dry run: 1 check(s) failed; no file was written
 |---|---|---|
 | `login` | the server accepts the login | the same |
 | `version` | the server's version, and whether dbdr is tested on it; PostgreSQL older than 10 fails | the destination's version against the source's, read from the manifest beside the dump: a destination older than the source fails (PostgreSQL by major, ClickHouse by year and month). Portable dumps pass on any pair. With no manifest the pair is not checked, and the line says so |
-| `grants` | Postgres: `SELECT` on every selected table and sequence, `USAGE` on its schema. ClickHouse: `SELECT` on every table the login can see | Postgres: may create the database if it is not there, `CREATE` on it if a schema is applied, `INSERT` on the tables to load. ClickHouse: `CREATE DATABASE`, `CREATE TABLE` and `INSERT` on the database, as the run needs |
+| `grants` | Postgres: `SELECT` on every selected table and sequence, `USAGE` on its schema, and no row-level security policy that would filter the login's rows. ClickHouse: `SELECT` on every table the login can see | Postgres: may create the database if it is not there, `CREATE` on it if a schema is applied, `INSERT` on the tables to load, and ownership of those that have triggers to switch off. ClickHouse: `CREATE DATABASE`, `CREATE TABLE` and `INSERT` on the database, as the run needs |
 | `tables` | fails when `--require-table`, `--include-table` or `--exclude-table` would refuse the dump | |
 | `disk` | the selected tables' size on the server against the free space where the output would go, plus the largest spool file of a native dump | ClickHouse: the uncompressed size to load against the server's free disk. PostgreSQL does not tell a client its free disk, so the line is a note |
+| `roles` | | Postgres: the server has every role the schema file names, and the login may make its owner roles an owner |
 | `empty` | | every table to be loaded is empty, native or portable; with `--append`, tables that hold rows are a note |
 
 Limits of the checks, so that a pass is read for what it is:
@@ -524,17 +525,37 @@ combined into the same dependency graph and topologically sorted, same
 algorithm as ClickHouse (Kahn's, alphabetical tie-breaking, cycles
 reported and pushed to the end).
 
-Foreign keys are not written inside `CREATE TABLE`. The schema file adds
-each one with `ALTER TABLE ... ADD CONSTRAINT` in a "Foreign keys"
-section, after every table exists and every partition is attached, the
-same layout `pg_dump` uses. So the order of the tables does not decide
-whether the file can be applied, and tables whose foreign keys form a
-cycle restore; the dump names such a cycle in a note, in the file and on
-the terminal. With `--add-drop-statement` the file drops those foreign
-keys first, so it can be applied over itself. Data is still loaded with
-the foreign keys in place: a native load into tables of a cycle that
-hold rows can be refused by them (loading data before foreign keys is
-issue #24).
+The schema file is in sections, each opened by a comment line
+`-- dbdr:section <name>`, and `dbdr restore` runs them around the load
+(issue #24):
+
+| Section | Holds | Applied |
+|---|---|---|
+| `pre-data` | schemas, extensions, types, sequences, functions, tables, views, partition attachment | before the rows |
+| `post-data` | indexes, foreign keys, triggers, row-level security | after the rows |
+| `owners` | `ALTER ... OWNER TO` | after `post-data`; left out by `--no-owner` |
+| `grants` | `REVOKE` and `GRANT` | last; left out by `--no-privileges` |
+
+So rows are loaded into tables with no foreign key to check and no
+trigger to fire: tables whose foreign keys form a cycle restore, and
+indexes are built once. Primary keys and unique constraints are part of
+`CREATE TABLE`, as are the indexes of partitioned tables and their
+partitions. Types, functions, tables and views are ordered among
+themselves by what PostgreSQL's catalog says each needs. With
+`--add-drop-statement` the file can be applied over itself.
+
+If the load fails, `post-data` and what follows have not been applied;
+the error says so and gives the command that applies them later:
+`dbdr restore --schema=... --section=post-data`. `--section=pre-data`
+applies the first part alone. A file from a dbdr older than v0.15.1 has
+no sections and is applied whole before the rows, as it was.
+
+**Roles are not dumped.** They belong to the server, not to a database.
+The file lists the roles it names, and restore checks them before it
+changes anything: a role the destination lacks, or an owner the login
+is not a member of, is refused (exit 4). Create the roles first, or
+restore with `--no-owner` and `--no-privileges`. A grant is made by the
+role that restores; who made it at the source is not carried.
 
 One ordering wrinkle Postgres has that ClickHouse doesn't: a `SERIAL`
 column's sequence must exist *before* the table (so its `DEFAULT
@@ -927,6 +948,23 @@ arguments for its full flag reference.
   it, the load is not repeated and restore exits non-zero, saying the
   table may hold part of the load. An error the server reports (bad data,
   a missing table) is never retried.
+- **Postgres: triggers do not fire for loaded rows.** The rows already
+  went through them once, at the source. When schema and data are
+  restored in one run the triggers are created after the rows. When rows
+  go into a table that already has enabled triggers, they are switched
+  off, the rows loaded and the triggers switched back on in one
+  transaction, so a load that fails or is killed never leaves one off.
+  Only the table's owner or a superuser may do that; another login is
+  refused (exit 4) unless it passes `--fire-triggers`, which loads with
+  the triggers firing. Foreign keys already on the table are checked for
+  every row either way.
+- **Postgres: values go to the column of their name.** The archive
+  records each table's column list (`<database>/columns.json`), so a
+  destination whose columns are in another order loads correctly. A
+  destination that lacks one of the columns is refused; one with an
+  extra column gets that column's default, and restore says so. An
+  archive from a dbdr older than v0.15.1 has no list and loads by
+  position.
 - **Materialized views are detached while their targets load** (see
   [`--rebuild-mv-data`](#materialized-view-data---rebuild-mv-data)).
 
@@ -1314,9 +1352,8 @@ against real servers, on these images:
 | PostgreSQL 18 with pgvector 0.8.1 | `pgvector/pgvector:0.8.1-pg18` | job "integration (PostgreSQL 18 with pgvector)" |
 
 A `vector` column and its `hnsw` index restore with identical checksums
-in the native format, once the extension exists at the destination:
-dbdr does not dump `CREATE EXTENSION` (see Known limitations), so create
-the database and the extension there first. The portable format has no
+in the native format. The schema file creates the extension, which the
+destination server must have installed. The portable format has no
 vector type and carries the column as text, with a warning. Other
 versions are not tested; the oldest ClickHouse dbdr has been run against
 by hand is 24.8.
@@ -1350,40 +1387,40 @@ by hand is 24.8.
   it without `--only=schema`. Use `--format=native` (paired with
   `--only=schema`) in the meantime.
 - **Postgres: objects a schema dump leaves out.** A schema dump writes
-  tables (with their columns, defaults, generated and identity columns,
-  primary keys, unique, check and foreign-key constraints, indexes,
-  partitioning and inheritance), views, materialized views, and the
-  sequences that columns own. It does **not** write:
-  - extensions (`CREATE EXTENSION`), and so the types they bring;
-  - functions, procedures and aggregates;
-  - triggers;
-  - standalone sequences (not owned by a column);
-  - enum, domain, range and composite types;
-  - row-level security policies;
-  - foreign tables;
-  - grants (`GRANT ... ON`), and ownership: every object is created as
-    the role that runs the restore.
+  schemas, extensions, enum, domain, composite and range types,
+  sequences, functions, procedures, aggregates, tables (with columns,
+  defaults, generated and identity columns, constraints, indexes,
+  partitioning and inheritance), views, materialized views, triggers,
+  row-level security policies, the options of tables and views (a view's
+  `security_invoker`, a table's `fillfactor`), owners and grants. It does
+  **not** write:
+  - rules other than a view's own, event triggers, publications;
+  - indexes on materialized views, statistics objects;
+  - operators, casts and collations;
+  - aggregates that are ordered-set or moving, or that have a sort
+    operator, and range types with a canonical function;
+  - foreign servers and foreign tables;
+  - default privileges (`ALTER DEFAULT PRIVILEGES`).
 
-  A table that uses a left-out type cannot be created until that type
-  exists at the destination. Every dump counts these objects: each kind
-  that the source has is printed on the terminal and written into the
-  schema file's header, with every object by name. `--strict-schema`
-  makes their presence an error, and nothing is written. Until dbdr
-  dumps them (issue #23), `pg_dump --schema-only` is the way to carry
-  them.
+  Each of these that the source has is printed on the terminal and
+  written into the schema file's header, by name. `--strict-schema`
+  makes their presence an error, and nothing is written.
+
+  Not written and **not** reported: comments (`COMMENT ON`),
+  tablespaces, that a table is `UNLOGGED`, column collations,
+  subscriptions and security labels, and the roles themselves. `pg_dump` and `pg_dumpall`
+  write these.
+- **Postgres: row-level security.** dbdr reads with `row_security = off`,
+  so a table whose policies would filter the login's rows is refused,
+  by name and before anything is written (exit 4), rather than dumped in
+  part. Dump as a role that owns the table or has `BYPASSRLS`, or leave
+  the table out with `--exclude-table`. A table with `FORCE ROW LEVEL
+  SECURITY` refuses its owner too. There is no option to dump the
+  filtered rows.
 - **Postgres:** `--format=native` chunking splits on the table's primary
   key (or first usable unique index) only; a table with neither falls
   back to a single unchunked fetch, same tradeoff as ClickHouse's
   unsupported-key-type case above.
-- **Postgres:** a `SERIAL` or identity column's default/generation
-  expression is deparsed by Postgres itself (`pg_get_expr`), which
-  schema-qualifies the sequence name only when it isn't resolvable
-  through the connection's current `search_path` at dump time. In the
-  overwhelmingly common case (default `search_path`, sequence in the same
-  schema as its table) this round-trips correctly regardless of the
-  restore target's `search_path`, but a customized `search_path` at dump
-  time could in principle produce an unqualified reference that only
-  resolves under a matching `search_path` at restore time.
 
 ## Development
 
@@ -1395,7 +1432,9 @@ go test ./...
 
 `make it` (or `scripts/integration.sh`) runs the integration round trips.
 It starts throwaway ClickHouse and Postgres containers on `127.0.0.1`, so it
-needs Docker. It loads the book's
+needs Docker. `scripts/ci-local.sh` runs everything CI runs, the
+integration jobs in a Linux container as on GitHub; run it before a push.
+The harness loads the book's
 [`shop` fixture](book/volume-1-inside-dbdr/shop-database.sql), then dumps and
 restores it seven ways: ClickHouse sql, native and portable to ClickHouse
 and to Postgres, plus Postgres native and portable to Postgres and to

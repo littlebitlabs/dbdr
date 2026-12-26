@@ -49,3 +49,13 @@ type TableProfiler interface {
 	ServerVersion(ctx context.Context) (string, error)
 	ProfileTable(ctx context.Context, cfg *config.Config, database, table string, checksum bool) (rows int64, sum string, err error)
 }
+
+// RoleChecker is implemented by a backend whose schema files name
+// server-wide roles that no dump creates (PostgreSQL). A restore asks it
+// before it changes anything.
+type RoleChecker interface {
+	// CheckRoles returns the roles of roles the server does not have,
+	// and the roles of owners that exist but that the login could not
+	// make the owner of an object.
+	CheckRoles(ctx context.Context, roles, owners []string) (missing, notMember []string, err error)
+}

@@ -58,6 +58,23 @@ func DefaultPort(t DatabaseType, tlsEnabled bool) int {
 }
 
 // Config holds all settings for a single dump run.
+// Column is a column of a table as a native archive records it.
+type Column struct {
+	Name string `json:"name"`
+	Type string `json:"type"`
+}
+
+// NativeColumnsEntry is the name, inside a database's folder of a native
+// archive, of the entry that records each table's column list.
+const NativeColumnsEntry = "columns.json"
+
+// NativeColumnsFile is what that entry holds: for each table, by the
+// name its .native entry has, the columns its rows carry, in order.
+type NativeColumnsFile struct {
+	Version int                 `json:"version"`
+	Tables  map[string][]Column `json:"tables"`
+}
+
 type Config struct {
 	// Database is the database currently being dumped. For a multi-database
 	// run, the caller sets this to each entry of Databases in turn before
@@ -101,6 +118,16 @@ type Config struct {
 	// ManifestChecksums is --manifest-checksums: have the server compute
 	// a checksum of every dumped table, for the manifest.
 	ManifestChecksums bool
+
+	// FireTriggers is restore's --fire-triggers: load rows with the
+	// destination's triggers firing, instead of switching them off for
+	// the load.
+	FireTriggers bool
+
+	// DumpColumns is, for a native archive being restored, the column
+	// list the archive recorded for each table, keyed by
+	// "<database>/<table>". A table with no entry is loaded by position.
+	DumpColumns map[string][]Column
 
 	// DryRun is --dry-run: connect, check that the run could go ahead,
 	// write nothing.
@@ -206,7 +233,7 @@ func Parse(args []string) (*Config, error) {
 	fs.StringVar(&schemaOutput, "schema-output", "", "With --only=data and --format=native or portable: also write the schema to this path in the same run (schema.sql for native, .dbschema for portable). On Postgres both files then come from one snapshot")
 
 	var strictSchema bool
-	fs.BoolVar(&strictSchema, "strict-schema", false, "Postgres: fail, before writing anything, if the database has objects a schema dump leaves out (extensions, functions, triggers, types, policies, grants, owners, ...); by default they are listed and the dump goes on")
+	fs.BoolVar(&strictSchema, "strict-schema", false, "Postgres: fail, before writing anything, if the database has objects a schema dump leaves out (rules, casts, operators, foreign tables, default privileges, ...); by default they are listed and the dump goes on")
 
 	var compress string
 	fs.StringVar(&compress, "compress", string(CompressionNone), "Compress the output as it's written: none, gzip, or zip")
@@ -573,10 +600,10 @@ need to touch them):
                            patterns. What is left out is listed. A schema dump is
                            refused if something kept depends on something left out
   --strict-schema          Postgres: fail, before writing anything, if the database has
-                           objects a schema dump leaves out (extensions, functions,
-                           triggers, standalone sequences, types, policies, foreign
-                           tables, grants, owners). By default they are listed, by
-                           name, on the terminal and in the schema file's header
+                           objects a schema dump leaves out (rules, casts, operators,
+                           foreign tables, default privileges and others; the README
+                           lists them). By default they are listed, by name, on the
+                           terminal and in the schema file's header
   --password-file          Read the password from this file (one line; readable by its
                            owner only). Cannot be combined with DBDR_PASSWORD
   --split-insert-size      Rows per multi-row INSERT statement; unset (or 0) means

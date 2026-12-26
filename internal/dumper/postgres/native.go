@@ -35,6 +35,7 @@ package postgres
 import (
 	"archive/zip"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"github.com/littlebitlabs/dbdr/internal/exitcode"
@@ -93,6 +94,9 @@ func (d *Dumper) DumpNative(ctx context.Context, zipPath string, cfg *config.Con
 	}
 
 	ordered, _ := topoSort(entities)
+	if err := checkRowSecurity(ctx, conn, cfg.Database, ordered); err != nil {
+		return nil, err
+	}
 
 	f, err := compress.CreatePrivate(zipPath)
 	if err != nil {
@@ -137,6 +141,7 @@ func (d *Dumper) DumpNative(ctx context.Context, zipPath string, cfg *config.Con
 		}
 	}()
 
+	columns := config.NativeColumnsFile{Version: 1, Tables: map[string][]config.Column{}}
 	for _, e := range ordered {
 		if !e.hasData() {
 			continue
@@ -155,9 +160,25 @@ func (d *Dumper) DumpNative(ctx context.Context, zipPath string, cfg *config.Con
 
 		if err := dumpEntityNative(ctx, conn, spool, e, cfg, entryWriter); err != nil {
 			_ = zw.Close()
-			return written, fmt.Errorf("%s: %w", e.qualifiedName(), err)
+			return written, fmt.Errorf("%s: %w", e.qualifiedName(), explainRowSecurity(err))
 		}
 		written = append(written, entryName)
+		columns.Tables[e.Schema+"."+e.Name] = dumpColumns(e)
+	}
+
+	// Each table's column list, so that a load names the columns it
+	// fills and does not go by their position at the destination
+	// (issue #24). An entry of its own: a dbdr from before it looks
+	// only at the .native entries.
+	if len(columns.Tables) > 0 {
+		cw, err := zw.CreateHeader(&zip.FileHeader{Name: cfg.Database + "/" + config.NativeColumnsEntry, Method: zip.Deflate, Modified: time.Now()})
+		if err == nil {
+			err = json.NewEncoder(cw).Encode(columns)
+		}
+		if err != nil {
+			_ = zw.Close()
+			return written, fmt.Errorf("write the column lists to %q: %w", zipPath, err)
+		}
 	}
 
 	if err := zw.Close(); err != nil {
@@ -567,7 +588,13 @@ func (d *Dumper) RestoreNative(ctx context.Context, cfg *config.Config, database
 	if err != nil {
 		return fmt.Errorf("load %s: read the table's columns: %w", target, err)
 	}
-	query := copyFromQuery(target, cols)
+	query, extra, err := copyFromQueryFor(target, cols, cfg.DumpColumns[database+"/"+table])
+	if err != nil {
+		return err
+	}
+	if len(extra) > 0 {
+		fmt.Fprintf(os.Stderr, " (the dump has no value for %s: left to the column default)", strings.Join(extra, ", "))
+	}
 
 	hadRows, err := hasRows(ctx, conn, target)
 	if err != nil {
@@ -580,9 +607,14 @@ func (d *Dumper) RestoreNative(ctx context.Context, cfg *config.Config, database
 	}
 
 	for attempt := 1; ; attempt++ {
-		err := copyFromOpen(ctx, conn, query, open)
+		err := withTriggersOff(ctx, conn, cfg, schema, name, func() error {
+			return copyFromOpen(ctx, conn, query, open)
+		})
 		if err == nil {
 			return nil
+		}
+		if exitcode.Of(err) == exitcode.Refused {
+			return err
 		}
 		fail := func(why string) error {
 			return fmt.Errorf("load %s (attempt %d/%d): %w; %s", target, attempt, maxAttempts, err, why)

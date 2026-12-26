@@ -82,6 +82,19 @@ Postgres doesn't hide tables like this. A role that can't read a table
 still sees it in the catalog, and its dump fails with
 `permission denied`.
 
+**Row-level security.** A role with `SELECT` on a table whose policies
+apply to it would read only the rows they allow. dbdr refuses such a
+table by name before it writes anything (status 4). Give the backup role
+`BYPASSRLS`, which only a superuser can grant and which lets it read
+every row of every table it has `SELECT` on:
+
+```sql
+ALTER ROLE dumper BYPASSRLS;
+```
+
+Or dump as the tables' owner, or leave the table out with
+`--exclude-table`.
+
 ## A user for restoring
 
 **ClickHouse.** For a portable restore into a new database, grant on
@@ -133,6 +146,16 @@ $ dbdr restore -e=postgres -un=restorer -db=shop_from_ch -s=p.dbschema -d=p.dbda
 shop=# select pg_get_userbyid(datdba) from pg_database where datname = 'shop_from_ch';
  restorer
 ```
+
+A Postgres schema file also sets owners and grants. Giving an object to
+another role takes a superuser, or a login that is a member of that
+role. A restorer that is neither uses `--no-owner --no-privileges` and
+owns what it creates. Some extensions can only be created by a
+superuser.
+
+Rows loaded into a table that already has triggers need the login to own
+that table, so that the triggers can be switched off for the load; see
+`--fire-triggers` for the alternative.
 
 Restoring *into an existing database* owned by someone else needs the
 usual `CREATE` on its schemas and `INSERT` on its tables. Avoid it if

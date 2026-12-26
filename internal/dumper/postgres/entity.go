@@ -47,6 +47,11 @@ type entity struct {
 
 	Columns []column // tables only
 
+	// Options is pg_class.reloptions, "name=value" each: a table's
+	// storage parameters, a view's security_invoker, security_barrier
+	// and check_option.
+	Options []string
+
 	ViewDef string // views/matviews only: pg_get_viewdef() body
 
 	// Constraints holds PRIMARY KEY/UNIQUE/CHECK constraints, name plus
@@ -78,6 +83,13 @@ type entity struct {
 	SeqOwnerTable  string
 	SeqOwnerColumn string
 
+	// A sequence no column owns (SeqOwnerTable == "") also carries
+	// these two. SeqCache is its CACHE size. SeqNeverCalled says
+	// nextval() has not been called on it yet, so the first call still
+	// has to return the start value.
+	SeqCache       int64
+	SeqNeverCalled bool
+
 	// PrimaryKey is the ordered PK column list, or the first usable unique
 	// index's columns if there's no PK. Used as the chunking key for
 	// --format=native; empty means "no usable key, fetch unchunked".
@@ -102,6 +114,11 @@ type entity struct {
 	// dependsOn holds the qualified names (see key()) of entities that
 	// must be created before this one.
 	dependsOn map[string]struct{}
+
+	// createDeps is dependsOn without the tables this one's foreign
+	// keys reference. Foreign keys are added after every table exists,
+	// so they do not decide the order tables are created in.
+	createDeps map[string]struct{}
 }
 
 // key identifies this entity as a dependency-graph node -- schema-
@@ -124,6 +141,23 @@ func (e *entity) addDependency(key string) {
 		e.dependsOn = map[string]struct{}{}
 	}
 	e.dependsOn[key] = struct{}{}
+}
+
+// standalone reports whether e is a sequence no column owns.
+func (e *entity) standalone() bool {
+	return e.Kind == kindSequence && e.SeqOwnerTable == ""
+}
+
+// indexesAfterData reports whether e's indexes are created after its
+// rows are loaded, which is faster than keeping them up to date row by
+// row. Primary keys and unique constraints are not indexes in this
+// sense; they are part of CREATE TABLE.
+//
+// A partitioned table and a partition keep their indexes with the
+// table: ATTACH PARTITION pairs a partition's indexes with its
+// parent's, and that needs both to exist when it runs.
+func (e *entity) indexesAfterData() bool {
+	return e.Kind == kindTable && e.PartitionOf == nil && e.PartitionKey == ""
 }
 
 // isPartitioned reports whether e is a partitioned table: one that only

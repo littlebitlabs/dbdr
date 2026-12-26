@@ -82,20 +82,28 @@ That one comes from writing every `CREATE` before any `INSERT` while
 still dumping the target of a materialized view, so the view fires on
 rows the file also carries: the mistake Chapter 1 warns about.
 
-Eleven more cases cover one fixed bug each, with their own small
+Twelve more cases cover one fixed bug each, with their own small
 databases: `ch-null-key`, `pg-null-key`, `ch-native-memory`,
 `ch-native-failed-read`, `ch-native-faults`, `ch-mv-history`,
 `ch-restore-beside`, `pg-restore-beside`, `pg-partitions`,
-`pg-generated` and `pg-fk-cycle`. Nine cover a feature each:
+`pg-generated`, `pg-fk-cycle` and `pg-row-security`. Eleven cover a feature each:
 `pg-password-file`, `pg-left-out`, `ch-writes-during-dump`,
 `table-filter`, `pg-snapshot`, `manifest-verify`, `exit-codes`,
-`dry-run` and `pg-vector`. `dry-run` mounts a filesystem of a few MiB to
+`dry-run`, `pg-objects`, `pg-load-order` and `pg-vector`. `pg-objects`
+compares the restored catalog with the source's, line by line
+(`scripts/pg-catalog-listing.sql`). `dry-run` mounts a filesystem of a few MiB to
 show a dump that would not fit; where it cannot (no `hdiutil`, no
 passwordless `sudo`) it skips that one check, unless
-`IT_REQUIRE_SMALL_DISK=1`, as CI sets. The last needs pgvector in the Postgres image and is
+`IT_REQUIRE_SMALL_DISK=1`, as CI sets. `pg-vector` needs pgvector in the Postgres image and is
 skipped without it; CI runs the whole harness a second time on
 `pgvector/pgvector:0.8.1-pg18` with `IT_REQUIRE_VECTOR=1`, which turns
 the skip into a failure.
+
+`scripts/ci-local.sh` runs all of CI on your machine before a push. The
+harness runs in a Linux container there, as it does on GitHub: a check
+that used macOS's `stat -f` once passed locally and failed after the
+push.
+
 Moving the harness into Go tests behind a build tag is still open.
 
 ## Testing the retry path

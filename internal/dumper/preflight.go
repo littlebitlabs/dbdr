@@ -54,6 +54,12 @@ type RestorePlan struct {
 	// from, read from its manifest; empty if there is none.
 	SourceEngine  string
 	SourceVersion string
+
+	// Roles is the roles the schema file names in the statements this
+	// restore would run, and OwnerRoles the ones among them it would
+	// make an owner.
+	Roles      []string
+	OwnerRoles []string
 }
 
 // Preflighter is implemented by a backend that can check, without

@@ -22,7 +22,6 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -146,6 +145,11 @@ func (d *Dumper) snapshot(ctx context.Context, database string) (*pgx.Conn, erro
 
 	conn, err := d.ensureDB(ctx, database)
 	if err != nil {
+		return nil, err
+	}
+	// A dump must hold every row of every table it holds: a query a
+	// row-level security policy would filter is refused (bug 0019).
+	if err := rowSecurityOff(ctx, conn); err != nil {
 		return nil, err
 	}
 	if _, err := conn.Exec(ctx, "BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY"); err != nil {
@@ -307,179 +311,6 @@ func (d *Dumper) Dump(ctx context.Context, w io.Writer, cfg *config.Config) erro
 		return fmt.Errorf("postgres: --format=sql data dump is not implemented yet; use --format=native (paired with --schema-only) instead")
 	}
 	return d.dumpSchema(ctx, w, cfg)
-}
-
-func (d *Dumper) dumpSchema(ctx context.Context, w io.Writer, cfg *config.Config) error {
-	conn, err := d.snapshot(ctx, cfg.Database)
-	if err != nil {
-		return err
-	}
-
-	entities, err := introspect(ctx, conn)
-	if err != nil {
-		return fmt.Errorf("postgres: introspect database %q: %w", cfg.Database, err)
-	}
-	if entities, err = applyTableFilter(entities, cfg, true); err != nil {
-		return err
-	}
-
-	// What the database has and this file will not: said on the
-	// terminal and in the file's header, by name, and with
-	// --strict-schema an error before anything is written (issue #39).
-	missing, err := introspectLeftOut(ctx, conn)
-	if err != nil {
-		return fmt.Errorf("postgres: database %q: %w", cfg.Database, err)
-	}
-	if cfg.StrictSchema {
-		if err := leftOutError(cfg.Database, missing); err != nil {
-			return err
-		}
-	}
-
-	fmt.Fprintf(w, "-- dbdr: Postgres dump of database %q\n", cfg.Database)
-	fmt.Fprintf(w, "-- generated: %s\n", time.Now().Format(time.RFC3339))
-	fmt.Fprintf(w, "-- entities: %d\n", len(entities))
-	if len(missing) > 0 {
-		fmt.Fprintf(os.Stderr, "note: database %q has objects this schema dump does not write (--strict-schema makes this an error):\n", cfg.Database)
-		fmt.Fprintf(w, "--\n-- NOT IN THIS FILE: the source database has these objects, and dbdr does\n")
-		fmt.Fprintf(w, "-- not dump them. Recreate them yourself (pg_dump --schema-only writes them).\n")
-		for _, line := range leftOutLines(missing) {
-			cfg.Report.AddLeftOut(cfg.Database, line)
-			fmt.Fprintf(os.Stderr, "  %s\n", line)
-			fmt.Fprintf(w, "--   %s\n", strings.ReplaceAll(line, "\n", " "))
-		}
-		fmt.Fprintf(w, "--\n")
-	}
-
-	// Postgres has no CREATE DATABASE IF NOT EXISTS -- Exec() special-cases
-	// this statement (creating the database via the maintenance connection
-	// and treating "already exists" as success) to stay idempotent like
-	// the other backends despite the raw SQL text differing. See Exec.
-	fmt.Fprintf(w, "-- note: Postgres has no CREATE DATABASE IF NOT EXISTS; dbdr restore\n")
-	fmt.Fprintf(w, "-- makes this idempotent on its own (see README), but replaying this file\n")
-	fmt.Fprintf(w, "-- with a different SQL client against an existing database will error here.\n")
-	fmt.Fprintln(w)
-	fmt.Fprintf(w, "CREATE DATABASE %s;\n\n", quoteIdent(cfg.Database))
-
-	if len(entities) == 0 {
-		fmt.Fprintf(w, "-- database %q has no tables, views, or materialized views\n", cfg.Database)
-		return nil
-	}
-
-	writeSchemaCreates(w, entities)
-
-	ordered, cyclic := topoSort(entities)
-	if len(cyclic) > 0 {
-		// A cycle no longer stops the file from being applied: foreign
-		// keys are added after every table exists (bug 0018). It still
-		// matters for data, which is loaded with the foreign keys in
-		// place, so it is said here and on the terminal.
-		note := fmt.Sprintf("dependency cycle among: %v (created in alphabetical order; their foreign keys are added after every table exists, and a data load into them can be refused by those foreign keys)", cyclic)
-		fmt.Fprintf(w, "-- note: %s\n\n", note)
-		fmt.Fprintf(os.Stderr, "note: %s\n", note)
-	}
-
-	fmt.Fprintf(w, "-- note: materialized views are created WITH NO DATA and populated by\n")
-	fmt.Fprintf(w, "-- `dbdr restore`'s Finalize step after base table data is loaded --\n")
-	fmt.Fprintf(w, "-- Postgres has no live-trigger repopulation the way ClickHouse does, and\n")
-	fmt.Fprintf(w, "-- COPY is rejected against a materialized view (see README).\n\n")
-
-	if cfg.AddDropStatement {
-		writeDropPreamble(w, ordered)
-	}
-
-	for _, e := range ordered {
-		if err := writeSchema(w, e, cfg.AddDropStatement); err != nil {
-			return fmt.Errorf("postgres: write schema for %s: %w", e.qualifiedName(), err)
-		}
-	}
-
-	// Partitions and inheritance children are created above as complete
-	// tables of their own; here each goes back under its parent, so the
-	// restored database is partitioned as the source was (bug 0016).
-	if attach := attachStatements(ordered); len(attach) > 0 {
-		fmt.Fprintf(w, "-- ----------------------------\n")
-		fmt.Fprintf(w, "-- Attach partitions and inheritance children to their parents\n")
-		fmt.Fprintf(w, "-- ----------------------------\n")
-		for _, stmt := range attach {
-			fmt.Fprintf(w, "%s;\n", stmt)
-		}
-		fmt.Fprintln(w)
-	}
-
-	// Foreign keys go in once every table exists and every partition is
-	// attached, so neither the order of the tables nor a cycle among
-	// them decides whether the file can be applied (bug 0018). A foreign
-	// key on a partitioned table reaches its partitions from here.
-	if fks := foreignKeyStatements(ordered); len(fks) > 0 {
-		fmt.Fprintf(w, "-- ----------------------------\n")
-		fmt.Fprintf(w, "-- Foreign keys\n")
-		fmt.Fprintf(w, "-- ----------------------------\n")
-		for _, stmt := range fks {
-			fmt.Fprintf(w, "%s;\n", stmt)
-		}
-		fmt.Fprintln(w)
-	}
-
-	// ALTER SEQUENCE ... OWNED BY needs the owning table to already exist
-	// (the opposite ordering requirement from the sequence's own CREATE,
-	// which must precede the table for its DEFAULT nextval() to resolve)
-	// -- see ownedByStatement. Deferred to its own pass here, after every
-	// table above has been created, same convention pg_dump itself uses.
-	var seqEntities []*entity
-	for _, e := range ordered {
-		if e.Kind == kindSequence {
-			seqEntities = append(seqEntities, e)
-		}
-	}
-	if len(seqEntities) > 0 {
-		fmt.Fprintf(w, "-- ----------------------------\n")
-		fmt.Fprintf(w, "-- Link sequences to their owning column (needs the table to already exist)\n")
-		fmt.Fprintf(w, "-- ----------------------------\n")
-		for _, e := range seqEntities {
-			fmt.Fprintf(w, "%s;\n", ownedByStatement(e))
-		}
-		fmt.Fprintln(w)
-	}
-
-	// GENERATED ... AS IDENTITY columns get their backing sequence created
-	// implicitly by CREATE TABLE itself (unlike a classic owned/SERIAL
-	// sequence, there's no separate CREATE SEQUENCE to emit) -- but COPY
-	// doesn't advance that sequence's counter the way a normal INSERT
-	// would, so without this, a restored table's next real INSERT can
-	// collide with an id that's already present (verified live). Restore
-	// its dump-time value with the same deferred setval() approach as
-	// owned sequences above.
-	idSeqs, err := introspectIdentitySequences(ctx, conn)
-	if err != nil {
-		return fmt.Errorf("postgres: introspect identity sequences: %w", err)
-	}
-	// Only for the tables this file creates: with --include-table or
-	// --exclude-table, a setval() for a table that was left out would
-	// name a sequence the restore never made.
-	inFile := make(map[string]bool, len(ordered))
-	for _, e := range ordered {
-		inFile[e.key()] = true
-	}
-	n := 0
-	for _, s := range idSeqs {
-		if inFile[s.TableKey] {
-			idSeqs[n] = s
-			n++
-		}
-	}
-	idSeqs = idSeqs[:n]
-	if len(idSeqs) > 0 {
-		fmt.Fprintf(w, "-- ----------------------------\n")
-		fmt.Fprintf(w, "-- Restore identity column sequence counters (COPY doesn't advance them)\n")
-		fmt.Fprintf(w, "-- ----------------------------\n")
-		for _, s := range idSeqs {
-			fmt.Fprintf(w, "SELECT setval(%s, %d, true);\n", quoteLiteral(s.SeqName), s.LastValue)
-		}
-		fmt.Fprintln(w)
-	}
-
-	return nil
 }
 
 // Finalize refreshes every materialized view left in the WITH NO DATA

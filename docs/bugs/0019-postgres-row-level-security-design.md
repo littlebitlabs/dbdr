@@ -1,7 +1,8 @@
 # 0019 — A Postgres dump taken by a role under row-level security holds only the rows its policies allow (design)
 
 Research: [0019 research](0019-postgres-row-level-security-research.md).
-**Not approved. Nothing here is implemented.**
+**Approved on 2026-12-26 with the recommended options (1a, 2a) and
+implemented; see "As implemented" at the end.**
 
 ## Fix: turn row security off for the dump's session
 
@@ -90,3 +91,17 @@ README "Known limitations" and the least-privilege chapter: a backup
 role needs `BYPASSRLS`, or ownership, for tables with row-level
 security; what the error looks like; `--exclude-table` as the way to
 leave such a table out on purpose.
+
+## As implemented
+
+- `checkRowSecurity` and `rowSecurityOff` in
+  `internal/dumper/postgres/load.go`; both data formats call the check
+  before they create a file. A schema dump reads no row and is not
+  refused.
+- `dbdr verify` by a role under a policy fails that table with the
+  server's message and exits 7 (`verify_failed`), like every other
+  difference it finds, and not 4.
+- `--dry-run` of a restore says when policies apply to the login on a
+  table it would load, as a note.
+- Checked by the integration case `pg-row-security` and by
+  `TestExplainRowSecurity`.

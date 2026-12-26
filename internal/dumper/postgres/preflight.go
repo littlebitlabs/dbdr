@@ -121,12 +121,35 @@ func (d *Dumper) PreflightDump(ctx context.Context, cfg *config.Config) ([]dumpe
 	}
 
 	sort.Strings(denied)
+	// Tables a row-level security policy would filter for this login: a
+	// dump refuses them (bug 0019), so the dry run fails on them too.
+	var filtered []string
+	if !cfg.SchemaOnly {
+		byPolicy, err := rowFilteredTables(ctx, conn)
+		if err != nil {
+			return nil, est, err
+		}
+		for key, e := range selected {
+			if e.hasData() && byPolicy[key] {
+				filtered = append(filtered, key)
+			}
+		}
+		sort.Strings(filtered)
+	}
 	g := dumper.Check{Name: "grants", Status: dumper.CheckOK,
 		Detail: fmt.Sprintf("the login may read all %d selected object(s) of database %q", len(selected), cfg.Database)}
+	var problems []string
 	if len(denied) > 0 {
+		problems = append(problems, fmt.Sprintf("the login lacks SELECT (or USAGE on the schema) on %d object(s) of database %q: %s",
+			len(denied), cfg.Database, strings.Join(denied, ", ")))
+	}
+	if len(filtered) > 0 {
+		problems = append(problems, fmt.Sprintf("row-level security would filter the rows this login reads from %d table(s) of database %q: %s. %s",
+			len(filtered), cfg.Database, strings.Join(filtered, ", "), rowSecurityAdvice))
+	}
+	if len(problems) > 0 {
 		g.Status = dumper.CheckFail
-		g.Detail = fmt.Sprintf("the login lacks SELECT (or USAGE on the schema) on %d object(s) of database %q: %s",
-			len(denied), cfg.Database, strings.Join(denied, ", "))
+		g.Detail = strings.Join(problems, "; ")
 	}
 	return append(checks, g), est, nil
 }
@@ -154,6 +177,29 @@ func (d *Dumper) PreflightRestore(ctx context.Context, cfg *config.Config, plan 
 		return nil, fmt.Errorf("look up database %q: %w", plan.Database, err)
 	}
 
+	// Roles the schema file names: checked first, and whether or not
+	// the database exists, because roles belong to the server.
+	if len(plan.Roles) > 0 {
+		r := dumper.Check{Name: "roles", Status: dumper.CheckOK,
+			Detail: fmt.Sprintf("the server has all %d role(s) the schema file names", len(plan.Roles))}
+		missing, notMember, err := d.CheckRoles(ctx, plan.Roles, plan.OwnerRoles)
+		if err != nil {
+			return nil, err
+		}
+		var why []string
+		if len(missing) > 0 {
+			why = append(why, "the server has no role "+strings.Join(missing, ", "))
+		}
+		if len(notMember) > 0 {
+			why = append(why, "the login is neither a superuser nor a member of "+strings.Join(notMember, ", ")+", so it cannot make them an owner")
+		}
+		if len(why) > 0 {
+			r.Status = dumper.CheckFail
+			r.Detail = strings.Join(why, "; ") + ". Create the roles first, or restore with --no-owner and/or --no-privileges"
+		}
+		checks = append(checks, r)
+	}
+
 	g := dumper.Check{Name: "grants", Status: dumper.CheckOK}
 	e := dumper.Check{Name: "empty", Status: dumper.CheckOK}
 	switch {
@@ -175,7 +221,14 @@ func (d *Dumper) PreflightRestore(ctx context.Context, cfg *config.Config, plan 
 	if err != nil {
 		return nil, err
 	}
-	var problems, nonEmpty, present []string
+	var problems, nonEmpty, present, notes []string
+	// Row-level security at the destination: a row a policy rejects
+	// stops the load with an error, so nothing is lost silently; said
+	// here so that it is not a surprise (bug 0019).
+	byPolicy, err := rowFilteredTables(ctx, conn)
+	if err != nil {
+		return nil, err
+	}
 	if plan.AppliesSchema {
 		var mayCreate bool
 		if err := conn.QueryRow(ctx, "SELECT has_database_privilege(current_database(), 'CREATE')").Scan(&mayCreate); err != nil {
@@ -213,6 +266,29 @@ func (d *Dumper) PreflightRestore(ctx context.Context, cfg *config.Config, plan 
 			problems = append(problems, "no INSERT on "+t)
 			continue
 		}
+		// Triggers that would fire for the loaded rows are switched off
+		// for the load, which only the table's owner or a superuser may
+		// do (issue #24).
+		if !cfg.FireTriggers {
+			trigs, err := loadTriggers(ctx, conn, schema, name)
+			if err != nil {
+				return nil, fmt.Errorf("read the triggers of %s: %w", t, err)
+			}
+			var mayAlter bool
+			if err := conn.QueryRow(ctx, `SELECT (SELECT rolsuper FROM pg_roles WHERE rolname = current_user) OR pg_has_role(c.relowner, 'USAGE')
+				FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = $1 AND c.relname = $2`, schema, name).Scan(&mayAlter); err != nil {
+				return nil, err
+			}
+			switch {
+			case len(trigs) > 0 && !mayAlter:
+				problems = append(problems, fmt.Sprintf("%s has %d trigger(s) that would fire for every loaded row, and the login does not own the table, so it cannot switch them off for the load (--fire-triggers loads with them firing)", t, len(trigs)))
+			case len(trigs) > 0:
+				notes = append(notes, fmt.Sprintf("%d trigger(s) on %s are switched off for the load", len(trigs), t))
+			}
+		}
+		if byPolicy[schema+"."+name] {
+			notes = append(notes, fmt.Sprintf("row-level security policies apply to this login on %s: a row a policy rejects stops the load", t))
+		}
 		has, err := hasRows(ctx, conn, quoteIdent(schema)+"."+quoteIdent(name))
 		if err != nil {
 			return nil, fmt.Errorf("check %s for rows: %w", t, err)
@@ -227,6 +303,10 @@ func (d *Dumper) PreflightRestore(ctx context.Context, cfg *config.Config, plan 
 		g.Detail = strings.Join(problems, "; ")
 	} else {
 		g.Detail = fmt.Sprintf("the login may create and load what this restore needs in database %q", plan.Database)
+		if len(notes) > 0 {
+			g.Status = dumper.CheckNote
+			g.Detail += "; " + strings.Join(notes, "; ")
+		}
 	}
 	switch {
 	case len(nonEmpty) > 0 && plan.Append:

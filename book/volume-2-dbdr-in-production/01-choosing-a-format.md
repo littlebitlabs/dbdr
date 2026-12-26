@@ -49,8 +49,9 @@ after it.
 | Views | yes | yes | n/a | **left out** |
 | Materialized views | yes | `WITH NO DATA`, refreshed after load | n/a | **left out** |
 | A materialized view's target table | schema and rows (rows rebuilt by trigger with `--rebuild-mv-data`) | n/a | rows (left out with `--rebuild-mv-data`) | schema and rows |
-| Sequences and their values | n/a | yes, with `setval` (column-owned ones; standalone sequences are **left out**) | n/a | **left out** |
-| Postgres extensions, functions, triggers, enum/domain/range/composite types, row-level policies, foreign tables, grants, owners | n/a | **left out**; the dump lists the ones the source has, by name, on the terminal and in the file's header, and `--strict-schema` fails instead | n/a | **left out** |
+| Sequences and their values | n/a | yes, with `setval` | n/a | **left out** |
+| Postgres extensions, functions, triggers, enum/domain/range/composite types, row-level policies, grants, owners | n/a | yes (create the roles they name at the destination first) | n/a | **left out** |
+| Postgres rules, casts, operators, collations, statistics, event triggers, publications, foreign tables, default privileges, indexes on materialized views | n/a | **left out**; the dump lists the ones the source has, by name, on the terminal and in the file's header, and `--strict-schema` fails instead | n/a | **left out** |
 | Constraints and indexes | as declared | as declared | n/a | sort key only, as a plain index |
 | Column defaults | as declared | as declared | n/a | only `now()`, `true`, `false`, `0`, `1`; the rest are dropped with a warning |
 | Column comments | as declared | not written | n/a | yes |

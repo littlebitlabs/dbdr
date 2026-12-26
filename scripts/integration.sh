@@ -33,6 +33,9 @@
 #        manifest-verify                               (issue #21)
 #        exit-codes                                    (issue #31)
 #        dry-run                                       (issue #29)
+#        pg-objects                                    (issue #23)
+#        pg-load-order                                 (issue #24)
+#        pg-row-security                               (bug 0019)
 #        pg-vector   (needs pgvector in the Postgres image; issue #32)
 #
 # Environment overrides:
@@ -41,10 +44,13 @@
 #   IT_REQUIRE_VECTOR=1  fail pg-vector, not skip it, if the Postgres
 #                        image has no pgvector (CI sets it for the
 #                        pgvector/pgvector image)
-#   IT_PORT_BASE  first of 7 host ports to use (default 39000); the 7th is
+#   IT_PORT_BASE  first of 7 host ports to use (default 19000); the 7th is
 #                 the fault proxy's (scripts/faultproxy), used by two cases
+#   IT_NAME       prefix of the container names (default dbdr-it). With
+#                 another prefix and port base, two runs can go side by
+#                 side, as scripts/ci-local.sh does
 #
-# Containers are named dbdr-it-*; only those are ever started or removed.
+# Containers are named $IT_NAME-*; only those are ever started or removed.
 # Every server listens on 127.0.0.1 only and has no TLS, so dbdr runs with
 # --tls=disable and the password below is a throwaway test value.
 
@@ -55,7 +61,11 @@ FIXTURE="$ROOT/book/volume-1-inside-dbdr/shop-database.sql"
 
 CH_IMAGE="${CH_IMAGE:-clickhouse/clickhouse-server:26.10.40.7}"
 PG_IMAGE="${PG_IMAGE:-postgres:17.10-alpine}"
-BASE="${IT_PORT_BASE:-39000}"
+# Below the ports Linux (32768 and up) and macOS (49152 and up) hand to
+# outgoing connections: one of those, even closed a minute ago, keeps a
+# server from listening on its port.
+BASE="${IT_PORT_BASE:-19000}"
+IT_NAME="${IT_NAME:-dbdr-it}"
 
 CH_SRC_TCP=$((BASE + 0)); CH_SRC_HTTP=$((BASE + 1))
 CH_DST_TCP=$((BASE + 2)); CH_DST_HTTP=$((BASE + 3))
@@ -70,21 +80,22 @@ CASES=()
 for arg in "$@"; do
   case "$arg" in
     --keep) KEEP=1 ;;
-    -h|--help) sed -n '2,49p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,57p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) CASES+=("$arg") ;;
   esac
 done
 ALL_CASES=(ch-sql ch-native ch-portable-ch ch-portable-pg pg-native pg-portable-pg pg-portable-ch
   ch-native-memory ch-native-failed-read ch-null-key pg-null-key ch-native-faults
   ch-mv-history ch-restore-beside pg-restore-beside pg-partitions
-  pg-generated pg-fk-cycle pg-password-file pg-left-out ch-writes-during-dump table-filter pg-snapshot manifest-verify exit-codes dry-run pg-vector)
+  pg-generated pg-fk-cycle pg-password-file pg-left-out ch-writes-during-dump table-filter pg-snapshot manifest-verify exit-codes dry-run
+  pg-objects pg-load-order pg-row-security pg-vector)
 [ ${#CASES[@]} -eq 0 ] && CASES=("${ALL_CASES[@]}")
 for c in "${CASES[@]}"; do
   [[ " ${ALL_CASES[*]} " == *" $c "* ]] || { echo "unknown case: $c" >&2; exit 2; }
 done
 
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/dbdr-it.XXXXXX")"
-CONTAINERS=(dbdr-it-ch-src dbdr-it-ch-dst dbdr-it-pg-src dbdr-it-pg-dst)
+CONTAINERS=($IT_NAME-ch-src $IT_NAME-ch-dst $IT_NAME-pg-src $IT_NAME-pg-dst)
 
 PROXY_PID=""
 stop_proxy() {
@@ -115,19 +126,19 @@ start_servers() {
   for side in src dst; do
     local tcp http
     if [ "$side" = src ]; then tcp=$CH_SRC_TCP http=$CH_SRC_HTTP; else tcp=$CH_DST_TCP http=$CH_DST_HTTP; fi
-    docker run -d --name "dbdr-it-ch-$side" \
+    docker run -d --name "$IT_NAME-ch-$side" \
       -p "127.0.0.1:$tcp:9000" -p "127.0.0.1:$http:8123" \
       -e CLICKHOUSE_USER=default -e CLICKHOUSE_PASSWORD="$PASSWORD" \
       -e CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT=1 \
       --ulimit nofile=262144:262144 "$CH_IMAGE" >/dev/null
   done
-  docker run -d --name dbdr-it-pg-src -p "127.0.0.1:$PG_SRC:5432" \
+  docker run -d --name $IT_NAME-pg-src -p "127.0.0.1:$PG_SRC:5432" \
     -e POSTGRES_PASSWORD="$PASSWORD" "$PG_IMAGE" >/dev/null
-  docker run -d --name dbdr-it-pg-dst -p "127.0.0.1:$PG_DST:5432" \
+  docker run -d --name $IT_NAME-pg-dst -p "127.0.0.1:$PG_DST:5432" \
     -e POSTGRES_PASSWORD="$PASSWORD" "$PG_IMAGE" >/dev/null
 
-  for c in dbdr-it-ch-src dbdr-it-ch-dst; do wait_for "$c" ch_q "$c" "SELECT 1"; done
-  for c in dbdr-it-pg-src dbdr-it-pg-dst; do wait_for "$c" pg_q "$c" postgres "SELECT 1"; done
+  for c in $IT_NAME-ch-src $IT_NAME-ch-dst; do wait_for "$c" ch_q "$c" "SELECT 1"; done
+  for c in $IT_NAME-pg-src $IT_NAME-pg-dst; do wait_for "$c" pg_q "$c" postgres "SELECT 1"; done
 }
 
 wait_for() {
@@ -156,8 +167,8 @@ load_fixture() {
   # The fixture holds both halves; split it at the Postgres banner.
   awk '/^-- Postgres$/{exit} {print}' "$FIXTURE" | sed '$d' > "$WORK/shop-clickhouse.sql"
   awk 'p{print} /^-- Postgres$/{p=1}' "$FIXTURE" | sed '1d' > "$WORK/shop-postgres.sql"
-  ch_multi dbdr-it-ch-src < "$WORK/shop-clickhouse.sql"
-  docker exec -i dbdr-it-pg-src psql -X -q -v ON_ERROR_STOP=1 -U postgres -d postgres \
+  ch_multi $IT_NAME-ch-src < "$WORK/shop-clickhouse.sql"
+  docker exec -i $IT_NAME-pg-src psql -X -q -v ON_ERROR_STOP=1 -U postgres -d postgres \
     < "$WORK/shop-postgres.sql" >/dev/null
 }
 
@@ -180,7 +191,7 @@ start_proxy() {
     if (exec 3<>"/dev/tcp/127.0.0.1/$PROXY") 2>/dev/null; then return 0; fi
     sleep 0.1
   done
-  echo "fault proxy did not start" >&2; return 1
+  echo "fault proxy did not start; its log:" >&2; cat "$WORK/faultproxy.log" >&2; return 1
 }
 
 # expect_fail <label> <text the output must contain> <command...>
@@ -216,8 +227,8 @@ restore_ch_dst() { "$WORK/dbdr" restore -un=default -pn="$CH_DST_TCP" --http-por
 restore_pg_dst() { "$WORK/dbdr" restore -e=postgres -un=postgres -pn="$PG_DST" --tls=disable "$@"; }
 
 reset_destinations() {
-  ch_q dbdr-it-ch-dst "DROP DATABASE IF EXISTS shop SYNC" >/dev/null
-  pg_q dbdr-it-pg-dst postgres "DROP DATABASE IF EXISTS shop WITH (FORCE)" >/dev/null
+  ch_q $IT_NAME-ch-dst "DROP DATABASE IF EXISTS shop SYNC" >/dev/null
+  pg_q $IT_NAME-pg-dst postgres "DROP DATABASE IF EXISTS shop WITH (FORCE)" >/dev/null
 }
 
 # ---------------------------------------------------------------- totals
@@ -322,9 +333,9 @@ ch_totals_portable_from_pg() {
 # sources so a broken fixture load can't pass as a matching round trip.
 check_fixture_totals() {
   local got
-  got="$(ch_q dbdr-it-ch-src "SELECT count(), sum(qty), uniqExact(order_date), uniqExact(product_id), uniqExact(customer) FROM shop.orders" | tr '\t' ' ')"
+  got="$(ch_q $IT_NAME-ch-src "SELECT count(), sum(qty), uniqExact(order_date), uniqExact(product_id), uniqExact(customer) FROM shop.orders" | tr '\t' ' ')"
   expect_eq "fixture (clickhouse) orders/units/days/products/customers" "250000 1749985 250 4 500" "$got"
-  got="$(pg_q dbdr-it-pg-src shop "SELECT count(*) || ' ' || sum(qty) || ' ' || count(DISTINCT placed_at::date) || ' ' || count(DISTINCT product_id) || ' ' || count(DISTINCT customer_id) FROM orders")"
+  got="$(pg_q $IT_NAME-pg-src shop "SELECT count(*) || ' ' || sum(qty) || ' ' || count(DISTINCT placed_at::date) || ' ' || count(DISTINCT product_id) || ' ' || count(DISTINCT customer_id) FROM orders")"
   expect_eq "fixture (postgres) orders/units/days/products/customers" "250000 1749985 250 4 500" "$got"
 }
 
@@ -354,15 +365,15 @@ compare() {
 
 case_ch-sql() {
   dbdr_ch_src -db=shop --split-insert-size=10000 -o="$WORK/ch.sql"
-  ch_multi dbdr-it-ch-dst < "$WORK/ch.sql"
-  compare ch-sql "$(ch_totals_full dbdr-it-ch-src)" "$(ch_totals_full dbdr-it-ch-dst)"
+  ch_multi $IT_NAME-ch-dst < "$WORK/ch.sql"
+  compare ch-sql "$(ch_totals_full $IT_NAME-ch-src)" "$(ch_totals_full $IT_NAME-ch-dst)"
 }
 
 case_ch-native() {
   dbdr_ch_src -db=shop --only=schema -o="$WORK/ch_schema.sql"
   dbdr_ch_src -db=shop --only=data -fmt=native --fetch-batch-size=50000 -o="$WORK/ch_data.zip"
   restore_ch_dst -s="$WORK/ch_schema.sql" -d="$WORK/ch_data.zip"
-  compare ch-native "$(ch_totals_full dbdr-it-ch-src)" "$(ch_totals_full dbdr-it-ch-dst)"
+  compare ch-native "$(ch_totals_full $IT_NAME-ch-src)" "$(ch_totals_full $IT_NAME-ch-dst)"
 }
 
 ch_portable_dump() {
@@ -373,20 +384,20 @@ ch_portable_dump() {
 case_ch-portable-ch() {
   ch_portable_dump
   restore_ch_dst -s="$WORK/ch.dbschema" -d="$WORK/ch.dbdata"
-  compare ch-portable-ch "$(ch_totals_portable dbdr-it-ch-src)" "$(ch_totals_portable dbdr-it-ch-dst)"
+  compare ch-portable-ch "$(ch_totals_portable $IT_NAME-ch-src)" "$(ch_totals_portable $IT_NAME-ch-dst)"
 }
 
 case_ch-portable-pg() {
   ch_portable_dump
   restore_pg_dst -s="$WORK/ch.dbschema" -d="$WORK/ch.dbdata"
-  compare ch-portable-pg "$(ch_totals_portable dbdr-it-ch-src)" "$(pg_totals_portable_from_ch dbdr-it-pg-dst)"
+  compare ch-portable-pg "$(ch_totals_portable $IT_NAME-ch-src)" "$(pg_totals_portable_from_ch $IT_NAME-pg-dst)"
 }
 
 case_pg-native() {
   dbdr_pg_src -db=shop --only=schema -o="$WORK/pg_schema.sql"
   dbdr_pg_src -db=shop --only=data -fmt=native -o="$WORK/pg_data.zip"
   restore_pg_dst -s="$WORK/pg_schema.sql" -d="$WORK/pg_data.zip"
-  compare pg-native "$(pg_totals_full dbdr-it-pg-src)" "$(pg_totals_full dbdr-it-pg-dst)"
+  compare pg-native "$(pg_totals_full $IT_NAME-pg-src)" "$(pg_totals_full $IT_NAME-pg-dst)"
 }
 
 pg_portable_dump() {
@@ -397,13 +408,13 @@ pg_portable_dump() {
 case_pg-portable-pg() {
   pg_portable_dump
   restore_pg_dst -s="$WORK/pg.dbschema" -d="$WORK/pg.dbdata"
-  compare pg-portable-pg "$(pg_totals_portable dbdr-it-pg-src)" "$(pg_totals_portable dbdr-it-pg-dst)"
+  compare pg-portable-pg "$(pg_totals_portable $IT_NAME-pg-src)" "$(pg_totals_portable $IT_NAME-pg-dst)"
 }
 
 case_pg-portable-ch() {
   pg_portable_dump
   restore_ch_dst -s="$WORK/pg.dbschema" -d="$WORK/pg.dbdata"
-  compare pg-portable-ch "$(pg_totals_portable dbdr-it-pg-src)" "$(ch_totals_portable_from_pg dbdr-it-ch-dst)"
+  compare pg-portable-ch "$(pg_totals_portable $IT_NAME-pg-src)" "$(ch_totals_portable_from_pg $IT_NAME-ch-dst)"
 }
 
 # ------------------------------------------------- cases for fixed bugs
@@ -413,15 +424,15 @@ case_pg-portable-ch() {
 
 ch_fresh() { # ch_fresh <database>...  -- drop on both sides, create at the source
   for db in "$@"; do
-    ch_q dbdr-it-ch-src "DROP DATABASE IF EXISTS $db SYNC"; ch_q dbdr-it-ch-dst "DROP DATABASE IF EXISTS $db SYNC"
-    ch_q dbdr-it-ch-src "CREATE DATABASE $db"
+    ch_q $IT_NAME-ch-src "DROP DATABASE IF EXISTS $db SYNC"; ch_q $IT_NAME-ch-dst "DROP DATABASE IF EXISTS $db SYNC"
+    ch_q $IT_NAME-ch-src "CREATE DATABASE $db"
   done
 }
 pg_fresh() { # pg_fresh <database>...
   for db in "$@"; do
-    pg_q dbdr-it-pg-src postgres "DROP DATABASE IF EXISTS $db WITH (FORCE)" >/dev/null
-    pg_q dbdr-it-pg-dst postgres "DROP DATABASE IF EXISTS $db WITH (FORCE)" >/dev/null
-    pg_q dbdr-it-pg-src postgres "CREATE DATABASE $db" >/dev/null
+    pg_q $IT_NAME-pg-src postgres "DROP DATABASE IF EXISTS $db WITH (FORCE)" >/dev/null
+    pg_q $IT_NAME-pg-dst postgres "DROP DATABASE IF EXISTS $db WITH (FORCE)" >/dev/null
+    pg_q $IT_NAME-pg-src postgres "CREATE DATABASE $db" >/dev/null
   done
 }
 pg_load() { docker exec -i "$1" psql -X -q -v ON_ERROR_STOP=1 -U postgres -d "$2" >/dev/null; }
@@ -431,7 +442,7 @@ pg_load() { docker exec -i "$1" psql -X -q -v ON_ERROR_STOP=1 -U postgres -d "$2
 # numeric key with two distinct values, and (for contrast) a good key.
 case_ch-native-memory() {
   ch_fresh it_mem
-  ch_multi dbdr-it-ch-src <<'SQL'
+  ch_multi $IT_NAME-ch-src <<'SQL'
 CREATE TABLE it_mem.textkey (k String, id UInt64, pad String) ENGINE = MergeTree ORDER BY k;
 CREATE TABLE it_mem.twovalues (k UInt8, id UInt64, pad String) ENGINE = MergeTree ORDER BY k;
 CREATE TABLE it_mem.goodkey (id UInt64, pad String) ENGINE = MergeTree ORDER BY id;
@@ -448,7 +459,7 @@ SQL
   [ -z "$(ls -A "$WORK" | grep '\.range\.tmp$' || true)" ] || { echo "FAIL ch-native-memory: spool file left behind" >&2; return 1; }
   restore_ch_dst -s="$WORK/mem.sql" -d="$WORK/mem.zip"
   local q="SELECT * FROM (SELECT 'textkey', count(), sum(cityHash64(*)) FROM it_mem.textkey UNION ALL SELECT 'twovalues', count(), sum(cityHash64(*)) FROM it_mem.twovalues UNION ALL SELECT 'goodkey', count(), sum(cityHash64(*)) FROM it_mem.goodkey) ORDER BY 1"
-  compare ch-native-memory "$(ch_q dbdr-it-ch-src "$q")" "$(ch_q dbdr-it-ch-dst "$q")"
+  compare ch-native-memory "$(ch_q $IT_NAME-ch-src "$q")" "$(ch_q $IT_NAME-ch-dst "$q")"
 }
 
 # Bug 0011: a read the server fails part-way must fail the dump, at once,
@@ -456,7 +467,7 @@ SQL
 # a proxy hop that speaks HTTP/1.0 to the server.
 case_ch-native-failed-read() {
   ch_fresh it_read
-  ch_multi dbdr-it-ch-src <<SQL
+  ch_multi $IT_NAME-ch-src <<SQL
 CREATE TABLE it_read.t (id UInt64, pad String) ENGINE = MergeTree ORDER BY id;
 INSERT INTO it_read.t SELECT number, repeat(toString(cityHash64(number)), 6) FROM numbers(300000);
 DROP USER IF EXISTS it_limited;
@@ -484,7 +495,7 @@ SQL
 # Counts are compared, not a hash of the rows: a hash hides this loss.
 case_ch-null-key() {
   ch_fresh it_null
-  ch_multi dbdr-it-ch-src <<'SQL'
+  ch_multi $IT_NAME-ch-src <<'SQL'
 CREATE TABLE it_null.n (k Nullable(UInt32), v UInt32) ENGINE = MergeTree ORDER BY k SETTINGS allow_nullable_key = 1;
 CREATE TABLE it_null.f (k Float64, v UInt32) ENGINE = MergeTree ORDER BY k;
 CREATE TABLE it_null.two (a UInt32, b Nullable(UInt32), v UInt32) ENGINE = MergeTree ORDER BY (a, b) SETTINGS allow_nullable_key = 1;
@@ -493,25 +504,25 @@ INSERT INTO it_null.f SELECT if(number % 10 = 0, nan, number), number FROM numbe
 INSERT INTO it_null.two SELECT number, if(number % 10 = 0, NULL, number), number FROM numbers(3000);
 SQL
   local q="SELECT * FROM (SELECT 'n', count(), countIf(k IS NULL), sum(v) FROM it_null.n UNION ALL SELECT 'f', count(), countIf(isNaN(k)), sum(v) FROM it_null.f UNION ALL SELECT 'two', count(), countIf(b IS NULL), sum(v) FROM it_null.two) ORDER BY 1"
-  local want; want="$(ch_q dbdr-it-ch-src "$q")"
+  local want; want="$(ch_q $IT_NAME-ch-src "$q")"
   expect_eq "ch-null-key fixture" "f 300000 30000 44999850000|n 300000 30000 44999850000|two 3000 300 4498500" "$(echo "$want" | tr '\t' ' ' | paste -sd'|' -)"
 
   dbdr_ch_src -db=it_null --only=schema -o="$WORK/null.sql"
   dbdr_ch_src -db=it_null --only=data -fmt=native --fetch-batch-size=50000 -o="$WORK/null.zip"
   restore_ch_dst -s="$WORK/null.sql" -d="$WORK/null.zip"
-  compare "ch-null-key (native)" "$want" "$(ch_q dbdr-it-ch-dst "$q")"
+  compare "ch-null-key (native)" "$want" "$(ch_q $IT_NAME-ch-dst "$q")"
 
-  ch_q dbdr-it-ch-dst "DROP DATABASE it_null SYNC"
+  ch_q $IT_NAME-ch-dst "DROP DATABASE it_null SYNC"
   dbdr_ch_src -db=it_null --only=schema -fmt=portable -o="$WORK/null.dbschema"
   dbdr_ch_src -db=it_null --only=data -fmt=portable --fetch-batch-size=50000 -o="$WORK/null.dbdata"
   restore_ch_dst -s="$WORK/null.dbschema" -d="$WORK/null.dbdata"
-  compare "ch-null-key (portable)" "$want" "$(ch_q dbdr-it-ch-dst "$q")"
+  compare "ch-null-key (portable)" "$want" "$(ch_q $IT_NAME-ch-dst "$q")"
 
   # The SQL format walks the whole key, so a NULL in the second key
   # column (table two) is covered here too. Small tables: an SQL dump is
   # replayed one statement at a time.
   ch_fresh it_nullsql
-  ch_multi dbdr-it-ch-src <<'SQL'
+  ch_multi $IT_NAME-ch-src <<'SQL'
 CREATE TABLE it_nullsql.n (k Nullable(UInt32), v UInt32) ENGINE = MergeTree ORDER BY k SETTINGS allow_nullable_key = 1;
 CREATE TABLE it_nullsql.f (k Float64, v UInt32) ENGINE = MergeTree ORDER BY k;
 CREATE TABLE it_nullsql.two (a UInt32, b Nullable(UInt32), v UInt32) ENGINE = MergeTree ORDER BY (a, b) SETTINGS allow_nullable_key = 1;
@@ -521,38 +532,38 @@ INSERT INTO it_nullsql.two SELECT intDiv(number, 100), if(number % 10 = 0, NULL,
 SQL
   local qs="${q//it_null./it_nullsql.}"
   dbdr_ch_src -db=it_nullsql --fetch-batch-size=500 --split-insert-size=500 -o="$WORK/nullsql.sql"
-  ch_multi dbdr-it-ch-dst < "$WORK/nullsql.sql"
-  compare "ch-null-key (sql)" "$(ch_q dbdr-it-ch-src "$qs")" "$(ch_q dbdr-it-ch-dst "$qs")"
+  ch_multi $IT_NAME-ch-dst < "$WORK/nullsql.sql"
+  compare "ch-null-key (sql)" "$(ch_q $IT_NAME-ch-src "$qs")" "$(ch_q $IT_NAME-ch-dst "$qs")"
 }
 
 case_pg-null-key() {
   pg_fresh it_null
-  pg_load dbdr-it-pg-src it_null <<'SQL'
+  pg_load $IT_NAME-pg-src it_null <<'SQL'
 CREATE TABLE t (k int UNIQUE, v int NOT NULL);
 INSERT INTO t SELECT CASE WHEN g % 10 = 0 THEN NULL ELSE g END, g FROM generate_series(1, 300000) g;
 ANALYZE t;
 SQL
   local q="SELECT count(*) || ' ' || count(*) FILTER (WHERE k IS NULL) || ' ' || sum(v) FROM t"
-  local want; want="$(pg_q dbdr-it-pg-src it_null "$q")"
+  local want; want="$(pg_q $IT_NAME-pg-src it_null "$q")"
   expect_eq "pg-null-key fixture" "300000 30000 45000150000" "$want"
 
   dbdr_pg_src -db=it_null --only=schema -o="$WORK/pgnull.sql"
   dbdr_pg_src -db=it_null --only=data -fmt=native --fetch-batch-size=50000 -o="$WORK/pgnull.zip"
   restore_pg_dst -s="$WORK/pgnull.sql" -d="$WORK/pgnull.zip"
-  compare "pg-null-key (native)" "$want" "$(pg_q dbdr-it-pg-dst it_null "$q")"
+  compare "pg-null-key (native)" "$want" "$(pg_q $IT_NAME-pg-dst it_null "$q")"
 
-  pg_q dbdr-it-pg-dst postgres "DROP DATABASE it_null WITH (FORCE)" >/dev/null
+  pg_q $IT_NAME-pg-dst postgres "DROP DATABASE it_null WITH (FORCE)" >/dev/null
   dbdr_pg_src -db=it_null --only=schema -fmt=portable -o="$WORK/pgnull.dbschema"
   dbdr_pg_src -db=it_null --only=data -fmt=portable --fetch-batch-size=50000 -o="$WORK/pgnull.dbdata"
   restore_pg_dst -s="$WORK/pgnull.dbschema" -d="$WORK/pgnull.dbdata"
-  compare "pg-null-key (portable)" "$want" "$(pg_q dbdr-it-pg-dst it_null "$q")"
+  compare "pg-null-key (portable)" "$want" "$(pg_q $IT_NAME-pg-dst it_null "$q")"
 }
 
 # Bug 0010: a load that hits a network fault ends with every row exactly
 # once, or with a non-zero exit. Never with success and doubled rows.
 case_ch-native-faults() {
   ch_fresh it_fault
-  ch_multi dbdr-it-ch-src <<'SQL'
+  ch_multi $IT_NAME-ch-src <<'SQL'
 CREATE TABLE it_fault.big (id UInt64, pad String) ENGINE = MergeTree ORDER BY id;
 INSERT INTO it_fault.big SELECT number, repeat(toString(cityHash64(number)), 2) FROM numbers(2000000);
 SQL
@@ -566,26 +577,26 @@ SQL
   start_proxy "$CH_DST_HTTP" drop-reply
   "${through_proxy[@]}" -d="$WORK/fault.zip"
   grep -q "dropped the server's reply" "$WORK/faultproxy.log" || { echo "FAIL ch-native-faults: the proxy injected no fault" >&2; return 1; }
-  expect_eq "ch-native-faults (reply dropped)" "$want" "$(ch_q dbdr-it-ch-dst "$q" | tr '\t' ' ')"
+  expect_eq "ch-native-faults (reply dropped)" "$want" "$(ch_q $IT_NAME-ch-dst "$q" | tr '\t' ' ')"
   echo "ok   ch-native-faults (reply dropped: emptied, retried, every row once)"
 
-  ch_q dbdr-it-ch-dst "TRUNCATE TABLE it_fault.big"
+  ch_q $IT_NAME-ch-dst "TRUNCATE TABLE it_fault.big"
   : > "$WORK/faultproxy.log"
   start_proxy "$CH_DST_HTTP" cut-mid 20000000
   "${through_proxy[@]}" -d="$WORK/fault.zip"
   grep -q "cut the connection" "$WORK/faultproxy.log" || { echo "FAIL ch-native-faults: the proxy injected no fault" >&2; return 1; }
-  expect_eq "ch-native-faults (cut mid-load)" "$want" "$(ch_q dbdr-it-ch-dst "$q" | tr '\t' ' ')"
+  expect_eq "ch-native-faults (cut mid-load)" "$want" "$(ch_q $IT_NAME-ch-dst "$q" | tr '\t' ' ')"
   echo "ok   ch-native-faults (cut mid-load: emptied, retried, every row once)"
 
-  ch_q dbdr-it-ch-dst "TRUNCATE TABLE it_fault.big"
+  ch_q $IT_NAME-ch-dst "TRUNCATE TABLE it_fault.big"
   start_proxy "$CH_DST_HTTP" cut-mid 20000000
   expect_fail "ch-native-faults (cut mid-load, no retries)" "may now hold part of this load" \
     "${through_proxy[@]}" --fetch-retries=0 -d="$WORK/fault.zip"
 
   # A table that held rows before the load cannot be put back, so the
   # fault is not retried: non-zero exit, not doubled rows.
-  ch_q dbdr-it-ch-dst "TRUNCATE TABLE it_fault.big"
-  ch_q dbdr-it-ch-dst "INSERT INTO it_fault.big VALUES (9000000000, 'kept')"
+  ch_q $IT_NAME-ch-dst "TRUNCATE TABLE it_fault.big"
+  ch_q $IT_NAME-ch-dst "INSERT INTO it_fault.big VALUES (9000000000, 'kept')"
   start_proxy "$CH_DST_HTTP" drop-reply
   expect_fail "ch-native-faults (reply dropped, --append onto rows)" "held rows before the load" \
     "${through_proxy[@]}" --append -d="$WORK/fault.zip"
@@ -597,7 +608,7 @@ SQL
 # native dump and restore, and the views must still work afterwards.
 case_ch-mv-history() {
   ch_fresh it_mv
-  ch_multi dbdr-it-ch-src <<'SQL'
+  ch_multi $IT_NAME-ch-src <<'SQL'
 CREATE TABLE it_mv.src (ts DateTime, k UInt32, v UInt64) ENGINE = MergeTree ORDER BY (ts, k);
 CREATE TABLE it_mv.hourly (h DateTime, k UInt32, v UInt64) ENGINE = SummingMergeTree ORDER BY (h, k);
 CREATE TABLE it_mv.daily (d Date, v UInt64) ENGINE = SummingMergeTree ORDER BY d;
@@ -607,11 +618,11 @@ INSERT INTO it_mv.src SELECT toDateTime('2026-01-01 00:00:00') + number * 60, nu
 SQL
   # 30 days went in; keep only the last one in the source, as a TTL would.
   # (No real TTL on the table: it would also expire the restored rows.)
-  ch_q dbdr-it-ch-src "ALTER TABLE it_mv.src DELETE WHERE ts < toDateTime('2026-01-30 00:00:00') SETTINGS mutations_sync = 2"
-  ch_q dbdr-it-ch-src "OPTIMIZE TABLE it_mv.hourly FINAL"; ch_q dbdr-it-ch-src "OPTIMIZE TABLE it_mv.daily FINAL"
+  ch_q $IT_NAME-ch-src "ALTER TABLE it_mv.src DELETE WHERE ts < toDateTime('2026-01-30 00:00:00') SETTINGS mutations_sync = 2"
+  ch_q $IT_NAME-ch-src "OPTIMIZE TABLE it_mv.hourly FINAL"; ch_q $IT_NAME-ch-src "OPTIMIZE TABLE it_mv.daily FINAL"
 
   local q="SELECT * FROM (SELECT 'src', count(), sum(v), sum(cityHash64(toString(tuple(*)))) FROM it_mv.src UNION ALL SELECT 'hourly', count(), sum(v), sum(cityHash64(toString(tuple(*)))) FROM (SELECT h, k, sum(v) AS v FROM it_mv.hourly GROUP BY h, k) UNION ALL SELECT 'daily', count(), sum(v), sum(cityHash64(toString(tuple(*)))) FROM (SELECT d, sum(v) AS v FROM it_mv.daily GROUP BY d)) ORDER BY 1"
-  local want; want="$(ch_q dbdr-it-ch-src "$q")"
+  local want; want="$(ch_q $IT_NAME-ch-src "$q")"
   expect_eq "ch-mv-history fixture (rows, sum per table)" "daily 30 43200|hourly 5040 43200|src 1440 1440" \
     "$(echo "$want" | cut -f1-3 | tr '\t' ' ' | paste -sd'|' -)"
 
@@ -620,23 +631,23 @@ SQL
   restore_ch_dst -s="$WORK/mv.sql" -d="$WORK/mv.zip" 2>"$WORK/mv.log" || { cat "$WORK/mv.log" >&2; return 1; }
   grep -q "detached materialized view it_mv.mv_hourly" "$WORK/mv.log" && grep -q "attached materialized view it_mv.mv_daily again" "$WORK/mv.log" \
     || { echo "FAIL ch-mv-history: the views were not detached and attached again" >&2; cat "$WORK/mv.log" >&2; return 1; }
-  compare ch-mv-history "$want" "$(ch_q dbdr-it-ch-dst "$q")"
+  compare ch-mv-history "$want" "$(ch_q $IT_NAME-ch-dst "$q")"
 
   # The views work again: one new row reaches each rollup exactly once.
-  ch_q dbdr-it-ch-dst "INSERT INTO it_mv.src VALUES ('2026-02-02 10:00:00', 1, 1000)"
+  ch_q $IT_NAME-ch-dst "INSERT INTO it_mv.src VALUES ('2026-02-02 10:00:00', 1, 1000)"
   expect_eq "ch-mv-history (one new row reaches each rollup once)" "44200 44200" \
-    "$(ch_q dbdr-it-ch-dst "SELECT (SELECT sum(v) FROM it_mv.hourly), (SELECT sum(v) FROM it_mv.daily)" | tr '\t' ' ')"
+    "$(ch_q $IT_NAME-ch-dst "SELECT (SELECT sum(v) FROM it_mv.hourly), (SELECT sum(v) FROM it_mv.daily)" | tr '\t' ' ')"
   echo "ok   ch-mv-history (views fire once after the restore)"
 
   # --rebuild-mv-data: the rollups are left out, said so, and rebuilt
   # from what the source still holds.
-  ch_q dbdr-it-ch-dst "DROP DATABASE it_mv SYNC"
+  ch_q $IT_NAME-ch-dst "DROP DATABASE it_mv SYNC"
   dbdr_ch_src -db=it_mv --only=data -fmt=native --rebuild-mv-data -o="$WORK/mvr.zip" 2>"$WORK/mvr.log"
   grep -q "it_mv.hourly: data not dumped" "$WORK/mvr.log" && grep -q "it_mv.daily: data not dumped" "$WORK/mvr.log" \
     || { echo "FAIL ch-mv-history: --rebuild-mv-data did not name the tables it left out" >&2; cat "$WORK/mvr.log" >&2; return 1; }
   restore_ch_dst -s="$WORK/mv.sql" -d="$WORK/mvr.zip"
   expect_eq "ch-mv-history (--rebuild-mv-data rebuilds from the source)" "1440 1440 1440" \
-    "$(ch_q dbdr-it-ch-dst "SELECT (SELECT sum(v) FROM it_mv.src), (SELECT sum(v) FROM it_mv.hourly), (SELECT sum(v) FROM it_mv.daily)" | tr '\t' ' ')"
+    "$(ch_q $IT_NAME-ch-dst "SELECT (SELECT sum(v) FROM it_mv.src), (SELECT sum(v) FROM it_mv.hourly), (SELECT sum(v) FROM it_mv.daily)" | tr '\t' ' ')"
   echo "ok   ch-mv-history (--rebuild-mv-data)"
 }
 
@@ -644,8 +655,8 @@ SQL
 # not loaded into, and a schema with DROP statements can be applied twice.
 case_ch-restore-beside() {
   ch_fresh it_shop
-  ch_q dbdr-it-ch-dst "DROP DATABASE IF EXISTS it_shop_test SYNC"
-  ch_multi dbdr-it-ch-src <<'SQL'
+  ch_q $IT_NAME-ch-dst "DROP DATABASE IF EXISTS it_shop_test SYNC"
+  ch_multi $IT_NAME-ch-src <<'SQL'
 CREATE TABLE it_shop.orders (id UInt64, qty UInt32) ENGINE = MergeTree ORDER BY id;
 CREATE TABLE it_shop.totals (d UInt8, qty UInt64) ENGINE = SummingMergeTree ORDER BY d;
 CREATE MATERIALIZED VIEW it_shop.mv_totals TO it_shop.totals AS SELECT toUInt8(id % 7) AS d, sum(qty) AS qty FROM it_shop.orders GROUP BY d;
@@ -653,55 +664,55 @@ CREATE VIEW it_shop.big_orders AS SELECT * FROM it_shop.orders WHERE qty > 5;
 INSERT INTO it_shop.orders SELECT number, number % 10 FROM numbers(50000);
 SQL
   local q="SELECT (SELECT count() FROM DB.orders), (SELECT sum(qty) FROM DB.orders), (SELECT sum(qty) FROM DB.totals), (SELECT sum(cityHash64(*)) FROM DB.orders)"
-  local want; want="$(ch_q dbdr-it-ch-src "${q//DB/it_shop}")"
+  local want; want="$(ch_q $IT_NAME-ch-src "${q//DB/it_shop}")"
 
   dbdr_ch_src -db=it_shop --only=schema --add-drop-statement -o="$WORK/shop.sql"
   dbdr_ch_src -db=it_shop --only=data -fmt=native -o="$WORK/shop.zip"
   restore_ch_dst -s="$WORK/shop.sql" -d="$WORK/shop.zip"
-  compare "ch-restore-beside (restore)" "$want" "$(ch_q dbdr-it-ch-dst "${q//DB/it_shop}")"
+  compare "ch-restore-beside (restore)" "$want" "$(ch_q $IT_NAME-ch-dst "${q//DB/it_shop}")"
 
   # A copy beside it: same tables under another name, made by hand.
-  sed 's/it_shop/it_shop_test/g' "$WORK/shop.sql" | ch_multi dbdr-it-ch-dst
+  sed 's/it_shop/it_shop_test/g' "$WORK/shop.sql" | ch_multi $IT_NAME-ch-dst
   restore_ch_dst -db=it_shop_test -d="$WORK/shop.zip"
-  compare "ch-restore-beside (-db=it_shop_test)" "$want" "$(ch_q dbdr-it-ch-dst "${q//DB/it_shop_test}")"
-  compare "ch-restore-beside (it_shop untouched)" "$want" "$(ch_q dbdr-it-ch-dst "${q//DB/it_shop}")"
+  compare "ch-restore-beside (-db=it_shop_test)" "$want" "$(ch_q $IT_NAME-ch-dst "${q//DB/it_shop_test}")"
+  compare "ch-restore-beside (it_shop untouched)" "$want" "$(ch_q $IT_NAME-ch-dst "${q//DB/it_shop}")"
 
   expect_fail "ch-restore-beside (second restore)" "already hold rows" restore_ch_dst -d="$WORK/shop.zip"
-  compare "ch-restore-beside (refusal changed nothing)" "$want" "$(ch_q dbdr-it-ch-dst "${q//DB/it_shop}")"
+  compare "ch-restore-beside (refusal changed nothing)" "$want" "$(ch_q $IT_NAME-ch-dst "${q//DB/it_shop}")"
   expect_fail "ch-restore-beside (-db against a schema file)" "cannot rename a same-engine schema" \
     restore_ch_dst -db=it_shop_test -s="$WORK/shop.sql" -d="$WORK/shop.zip"
 
   # The schema with DROP statements applies over an existing database,
   # views included, and the data then loads into the empty tables.
   restore_ch_dst -s="$WORK/shop.sql" -d="$WORK/shop.zip"
-  compare "ch-restore-beside (schema with drops, applied again)" "$want" "$(ch_q dbdr-it-ch-dst "${q//DB/it_shop}")"
+  compare "ch-restore-beside (schema with drops, applied again)" "$want" "$(ch_q $IT_NAME-ch-dst "${q//DB/it_shop}")"
 }
 
 case_pg-restore-beside() {
   pg_fresh it_shop
-  pg_q dbdr-it-pg-dst postgres "DROP DATABASE IF EXISTS it_shop_test WITH (FORCE)" >/dev/null
-  pg_load dbdr-it-pg-src it_shop <<'SQL'
+  pg_q $IT_NAME-pg-dst postgres "DROP DATABASE IF EXISTS it_shop_test WITH (FORCE)" >/dev/null
+  pg_load $IT_NAME-pg-src it_shop <<'SQL'
 CREATE TABLE orders (id int PRIMARY KEY, qty int NOT NULL);
 INSERT INTO orders SELECT g, g % 10 FROM generate_series(1, 50000) g;
 SQL
   local q="SELECT count(*) || ' ' || sum(qty) || ' ' || sum(hashtext(orders::text)::bigint) FROM orders"
-  local want; want="$(pg_q dbdr-it-pg-src it_shop "$q")"
+  local want; want="$(pg_q $IT_NAME-pg-src it_shop "$q")"
 
   dbdr_pg_src -db=it_shop --only=schema -o="$WORK/pgshop.sql"
   dbdr_pg_src -db=it_shop --only=data -fmt=native -o="$WORK/pgshop.zip"
   restore_pg_dst -s="$WORK/pgshop.sql" -d="$WORK/pgshop.zip"
-  compare "pg-restore-beside (restore)" "$want" "$(pg_q dbdr-it-pg-dst it_shop "$q")"
+  compare "pg-restore-beside (restore)" "$want" "$(pg_q $IT_NAME-pg-dst it_shop "$q")"
 
-  pg_q dbdr-it-pg-dst postgres "CREATE DATABASE it_shop_test" >/dev/null
-  pg_load dbdr-it-pg-dst it_shop_test <<'SQL'
+  pg_q $IT_NAME-pg-dst postgres "CREATE DATABASE it_shop_test" >/dev/null
+  pg_load $IT_NAME-pg-dst it_shop_test <<'SQL'
 CREATE TABLE orders (id int PRIMARY KEY, qty int NOT NULL);
 SQL
   restore_pg_dst -db=it_shop_test -d="$WORK/pgshop.zip"
-  compare "pg-restore-beside (-db=it_shop_test)" "$want" "$(pg_q dbdr-it-pg-dst it_shop_test "$q")"
-  compare "pg-restore-beside (it_shop untouched)" "$want" "$(pg_q dbdr-it-pg-dst it_shop "$q")"
+  compare "pg-restore-beside (-db=it_shop_test)" "$want" "$(pg_q $IT_NAME-pg-dst it_shop_test "$q")"
+  compare "pg-restore-beside (it_shop untouched)" "$want" "$(pg_q $IT_NAME-pg-dst it_shop "$q")"
 
   expect_fail "pg-restore-beside (second restore)" "already hold rows" restore_pg_dst -d="$WORK/pgshop.zip"
-  compare "pg-restore-beside (refusal changed nothing)" "$want" "$(pg_q dbdr-it-pg-dst it_shop "$q")"
+  compare "pg-restore-beside (refusal changed nothing)" "$want" "$(pg_q $IT_NAME-pg-dst it_shop "$q")"
   expect_fail "pg-restore-beside (-db against a schema file)" "cannot rename a same-engine schema" \
     restore_pg_dst -db=it_shop_test -s="$WORK/pgshop.sql"
 }
@@ -713,8 +724,8 @@ SQL
 # old-style inheritance pair.
 case_pg-partitions() {
   pg_fresh it_part
-  ch_q dbdr-it-ch-dst "DROP DATABASE IF EXISTS it_part SYNC"
-  pg_load dbdr-it-pg-src it_part <<'SQL'
+  ch_q $IT_NAME-ch-dst "DROP DATABASE IF EXISTS it_part SYNC"
+  pg_load $IT_NAME-pg-src it_part <<'SQL'
 CREATE TABLE ref (id int PRIMARY KEY) PARTITION BY HASH (id);
 CREATE TABLE ref0 PARTITION OF ref FOR VALUES WITH (modulus 2, remainder 0);
 CREATE TABLE ref1 PARTITION OF ref FOR VALUES WITH (modulus 2, remainder 1);
@@ -744,38 +755,38 @@ UNION ALL SELECT 'bound ' || c.relname || ' of ' || i.inhparent::regclass || ' '
 UNION ALL SELECT 'indexes ' || count(*) || ' valid ' || bool_and(ix.indisvalid) FROM pg_index ix JOIN pg_class c ON c.oid = ix.indrelid WHERE c.relnamespace = 'public'::regnamespace
 UNION ALL SELECT 'constraints ' || count(*) FROM pg_constraint WHERE connamespace = 'public'::regnamespace AND contype <> 'n'
 ORDER BY 1"
-  local want; want="$(pg_q dbdr-it-pg-src it_part "$q")"
+  local want; want="$(pg_q $IT_NAME-pg-src it_part "$q")"
   [[ "$want" == *"ev rows/own/distinct 200000 0 200000"* ]] || { echo "FAIL pg-partitions: fixture is not as expected" >&2; echo "$want" >&2; return 1; }
 
   dbdr_pg_src -db=it_part --only=schema -o="$WORK/part.sql"
   dbdr_pg_src -db=it_part --only=data -fmt=native --fetch-batch-size=20000 -o="$WORK/part.zip"
   restore_pg_dst -s="$WORK/part.sql" -d="$WORK/part.zip"
-  compare "pg-partitions (native)" "$want" "$(pg_q dbdr-it-pg-dst it_part "$q")"
+  compare "pg-partitions (native)" "$want" "$(pg_q $IT_NAME-pg-dst it_part "$q")"
 
   expect_eq "pg-partitions (a new row is routed, and its id follows on)" "200001 ev_2026_b" \
-    "$(pg_q dbdr-it-pg-dst it_part "INSERT INTO ev (ts, r, note) VALUES ('2026-03-03', 2, 'new') RETURNING id || ' ' || tableoid::regclass" | head -1)"
+    "$(pg_q $IT_NAME-pg-dst it_part "INSERT INTO ev (ts, r, note) VALUES ('2026-03-03', 2, 'new') RETURNING id || ' ' || tableoid::regclass" | head -1)"
   echo "ok   pg-partitions (new row routed to the right partition)"
 
   # The data alone, into a schema that pg_dump made.
-  pg_q dbdr-it-pg-dst postgres "DROP DATABASE it_part WITH (FORCE)" >/dev/null
-  pg_q dbdr-it-pg-dst postgres "CREATE DATABASE it_part" >/dev/null
-  docker exec dbdr-it-pg-src pg_dump -U postgres --schema-only it_part | pg_load dbdr-it-pg-dst it_part
+  pg_q $IT_NAME-pg-dst postgres "DROP DATABASE it_part WITH (FORCE)" >/dev/null
+  pg_q $IT_NAME-pg-dst postgres "CREATE DATABASE it_part" >/dev/null
+  docker exec $IT_NAME-pg-src pg_dump -U postgres --schema-only it_part | pg_load $IT_NAME-pg-dst it_part
   restore_pg_dst -d="$WORK/part.zip"
-  compare "pg-partitions (native data into a pg_dump schema)" "$want" "$(pg_q dbdr-it-pg-dst it_part "$q")"
+  compare "pg-partitions (native data into a pg_dump schema)" "$want" "$(pg_q $IT_NAME-pg-dst it_part "$q")"
 
   # Portable: the partitioned table travels as one table, every row once.
   local pq="SELECT (SELECT count(*) FROM ev) || ' ' || (SELECT count(DISTINCT id) FROM ev) || ' ' || (SELECT sum(id) FROM ev) || ' ' || (SELECT count(*) FROM ONLY base) || ' ' || (SELECT count(*) FROM child) || ' ' || (SELECT count(*) FROM ref)"
-  local pwant; pwant="$(pg_q dbdr-it-pg-src it_part "$pq")"
+  local pwant; pwant="$(pg_q $IT_NAME-pg-src it_part "$pq")"
   dbdr_pg_src -db=it_part --only=schema -fmt=portable -o="$WORK/part.dbschema"
   dbdr_pg_src -db=it_part --only=data -fmt=portable --fetch-batch-size=20000 -o="$WORK/part.dbdata"
-  pg_q dbdr-it-pg-dst postgres "DROP DATABASE it_part WITH (FORCE)" >/dev/null
+  pg_q $IT_NAME-pg-dst postgres "DROP DATABASE it_part WITH (FORCE)" >/dev/null
   restore_pg_dst -s="$WORK/part.dbschema" -d="$WORK/part.dbdata"
-  expect_eq "pg-partitions (portable to postgres)" "$pwant" "$(pg_q dbdr-it-pg-dst it_part "$pq")"
+  expect_eq "pg-partitions (portable to postgres)" "$pwant" "$(pg_q $IT_NAME-pg-dst it_part "$pq")"
   expect_eq "pg-partitions (portable to postgres: partitions are not separate tables)" "0" \
-    "$(pg_q dbdr-it-pg-dst it_part "SELECT count(*) FROM pg_class WHERE relname IN ('ev_2025', 'ev_def', 'ref0') AND relkind = 'r'")"
+    "$(pg_q $IT_NAME-pg-dst it_part "SELECT count(*) FROM pg_class WHERE relname IN ('ev_2025', 'ev_def', 'ref0') AND relkind = 'r'")"
   restore_ch_dst -s="$WORK/part.dbschema" -d="$WORK/part.dbdata"
   expect_eq "pg-partitions (portable to clickhouse)" "$pwant" \
-    "$(ch_q dbdr-it-ch-dst "SELECT (SELECT count() FROM it_part.ev), (SELECT uniqExact(id) FROM it_part.ev), (SELECT sum(id) FROM it_part.ev), (SELECT count() FROM it_part.base), (SELECT count() FROM it_part.child), (SELECT count() FROM it_part.ref)" | tr '\t' ' ')"
+    "$(ch_q $IT_NAME-ch-dst "SELECT (SELECT count() FROM it_part.ev), (SELECT uniqExact(id) FROM it_part.ev), (SELECT sum(id) FROM it_part.ev), (SELECT count() FROM it_part.base), (SELECT count() FROM it_part.child), (SELECT count() FROM it_part.ref)" | tr '\t' ' ')"
   echo "ok   pg-partitions (portable: one table, every row once, on both engines)"
 }
 
@@ -786,10 +797,10 @@ ORDER BY 1"
 case_pg-generated() {
   pg_fresh it_gen
   local virtual=""
-  if [ "$(pg_q dbdr-it-pg-src it_gen "SELECT current_setting('server_version_num')::int >= 180000")" = "t" ]; then
+  if [ "$(pg_q $IT_NAME-pg-src it_gen "SELECT current_setting('server_version_num')::int >= 180000")" = "t" ]; then
     virtual=', v int GENERATED ALWAYS AS (a * 2) VIRTUAL'
   fi
-  pg_load dbdr-it-pg-src it_gen <<SQL
+  pg_load $IT_NAME-pg-src it_gen <<SQL
 CREATE TABLE g (id int PRIMARY KEY, a int NOT NULL, total int GENERATED ALWAYS AS (a + id) STORED, b int DEFAULT 7, label text GENERATED ALWAYS AS ('n' || a::text) STORED NOT NULL$virtual);
 CREATE TABLE plain (id int GENERATED ALWAYS AS IDENTITY PRIMARY KEY, n int DEFAULT 0);
 INSERT INTO g (id, a) SELECT x, x % 100 FROM generate_series(1, 60000) x;
@@ -801,34 +812,34 @@ UNION ALL SELECT 'plain ' || count(*) || ' ' || sum(n) || ' ' || sum(id) FROM pl
 UNION ALL SELECT 'generated ' || string_agg(attname::text || '=' || attgenerated::text || '/' || attnotnull::text, ',' ORDER BY attnum) FROM pg_attribute WHERE attrelid = 'g'::regclass AND attnum > 0 AND attgenerated <> ''
 UNION ALL SELECT 'expr ' || string_agg(pg_get_expr(adbin, adrelid), ',' ORDER BY adnum) FROM pg_attrdef WHERE adrelid = 'g'::regclass
 ORDER BY 1"
-  local want; want="$(pg_q dbdr-it-pg-src it_gen "$q")"
+  local want; want="$(pg_q $IT_NAME-pg-src it_gen "$q")"
   [[ "$want" == *"generated total=s/"* ]] || { echo "FAIL pg-generated: fixture is not as expected" >&2; echo "$want" >&2; return 1; }
 
   dbdr_pg_src -db=it_gen --only=schema -o="$WORK/gen.sql"
   dbdr_pg_src -db=it_gen --only=data -fmt=native --fetch-batch-size=20000 -o="$WORK/gen.zip"
   restore_pg_dst -s="$WORK/gen.sql" -d="$WORK/gen.zip"
-  compare "pg-generated (native)" "$want" "$(pg_q dbdr-it-pg-dst it_gen "$q")"
+  compare "pg-generated (native)" "$want" "$(pg_q $IT_NAME-pg-dst it_gen "$q")"
   expect_eq "pg-generated (a new row's value is computed)" "70001 n1" \
-    "$(pg_q dbdr-it-pg-dst it_gen "INSERT INTO g (id, a) VALUES (70000, 1) RETURNING total || ' ' || label" | head -1)"
+    "$(pg_q $IT_NAME-pg-dst it_gen "INSERT INTO g (id, a) VALUES (70000, 1) RETURNING total || ' ' || label" | head -1)"
   echo "ok   pg-generated (new row computed by the destination)"
 
   # The data alone, into a schema that pg_dump made.
-  pg_q dbdr-it-pg-dst postgres "DROP DATABASE it_gen WITH (FORCE)" >/dev/null
-  pg_q dbdr-it-pg-dst postgres "CREATE DATABASE it_gen" >/dev/null
-  docker exec dbdr-it-pg-src pg_dump -U postgres --schema-only it_gen | pg_load dbdr-it-pg-dst it_gen
+  pg_q $IT_NAME-pg-dst postgres "DROP DATABASE it_gen WITH (FORCE)" >/dev/null
+  pg_q $IT_NAME-pg-dst postgres "CREATE DATABASE it_gen" >/dev/null
+  docker exec $IT_NAME-pg-src pg_dump -U postgres --schema-only it_gen | pg_load $IT_NAME-pg-dst it_gen
   restore_pg_dst -d="$WORK/gen.zip"
-  compare "pg-generated (native data into a pg_dump schema)" "$want" "$(pg_q dbdr-it-pg-dst it_gen "$q")"
+  compare "pg-generated (native data into a pg_dump schema)" "$want" "$(pg_q $IT_NAME-pg-dst it_gen "$q")"
 
   # Portable: the column travels as an ordinary one, and the dump says so.
   local pq="SELECT count(*) || ' ' || sum(total) || ' ' || sum(a) FROM g"
-  local pwant; pwant="$(pg_q dbdr-it-pg-src it_gen "$pq")"
+  local pwant; pwant="$(pg_q $IT_NAME-pg-src it_gen "$pq")"
   dbdr_pg_src -db=it_gen --only=schema -fmt=portable -o="$WORK/gen.dbschema" 2>"$WORK/gen.err"
   grep -q "g.total: generated column, carried as plain values" "$WORK/gen.err" \
     || { echo "FAIL pg-generated: the portable dump did not say the column is carried as plain values" >&2; cat "$WORK/gen.err" >&2; return 1; }
   dbdr_pg_src -db=it_gen --only=data -fmt=portable --fetch-batch-size=20000 -o="$WORK/gen.dbdata"
-  pg_q dbdr-it-pg-dst postgres "DROP DATABASE it_gen WITH (FORCE)" >/dev/null
+  pg_q $IT_NAME-pg-dst postgres "DROP DATABASE it_gen WITH (FORCE)" >/dev/null
   restore_pg_dst -s="$WORK/gen.dbschema" -d="$WORK/gen.dbdata"
-  expect_eq "pg-generated (portable to postgres, as plain values)" "$pwant" "$(pg_q dbdr-it-pg-dst it_gen "$pq")"
+  expect_eq "pg-generated (portable to postgres, as plain values)" "$pwant" "$(pg_q $IT_NAME-pg-dst it_gen "$pq")"
   echo "ok   pg-generated (portable: carried as plain values, and the dump says so)"
 }
 
@@ -839,7 +850,7 @@ ORDER BY 1"
 # pair do hold rows.
 case_pg-fk-cycle() {
   pg_fresh it_fk
-  pg_load dbdr-it-pg-src it_fk <<'SQL'
+  pg_load $IT_NAME-pg-src it_fk <<'SQL'
 CREATE TABLE a (id int PRIMARY KEY, b_id int);
 CREATE TABLE b (id int PRIMARY KEY, a_id int REFERENCES a(id));
 ALTER TABLE a ADD CONSTRAINT a_b_fk FOREIGN KEY (b_id) REFERENCES b(id) DEFERRABLE INITIALLY DEFERRED;
@@ -858,23 +869,23 @@ SQL
   local q="SELECT 'fk ' || conrelid::regclass || ' ' || conname || ' ' || pg_get_constraintdef(oid) || ' parent=' || (conparentid <> 0) FROM pg_constraint WHERE contype = 'f' AND connamespace = 'public'::regnamespace
 UNION ALL SELECT 'rows ' || (SELECT count(*) FROM tree) || ' ' || (SELECT count(*) FROM zparent) || ' ' || (SELECT count(*) || ' ' || sum(p) FROM child) || ' ' || (SELECT count(*) FROM pt)
 ORDER BY 1"
-  local want; want="$(pg_q dbdr-it-pg-src it_fk "$q")"
+  local want; want="$(pg_q $IT_NAME-pg-src it_fk "$q")"
   [[ "$want" == *"fk a a_b_fk"* && "$want" == *"fk b b_a_id_fkey"* ]] || { echo "FAIL pg-fk-cycle: fixture is not as expected" >&2; echo "$want" >&2; return 1; }
 
   dbdr_pg_src -db=it_fk --only=schema -o="$WORK/fk.sql" 2>"$WORK/fk.err"
-  grep -q "dependency cycle among" "$WORK/fk.err" \
+  grep -q "foreign-key cycle among" "$WORK/fk.err" \
     || { echo "FAIL pg-fk-cycle: the dump did not report the cycle on the terminal" >&2; cat "$WORK/fk.err" >&2; return 1; }
   dbdr_pg_src -db=it_fk --only=data -fmt=native -o="$WORK/fk.zip"
   restore_pg_dst -s="$WORK/fk.sql" -d="$WORK/fk.zip"
-  compare "pg-fk-cycle (schema and data)" "$want" "$(pg_q dbdr-it-pg-dst it_fk "$q")"
+  compare "pg-fk-cycle (schema and data)" "$want" "$(pg_q $IT_NAME-pg-dst it_fk "$q")"
   expect_fail "pg-fk-cycle (a foreign key is enforced after the restore)" "violates foreign key" \
-    pg_q dbdr-it-pg-dst it_fk "INSERT INTO child VALUES (99999, 12345)"
+    pg_q $IT_NAME-pg-dst it_fk "INSERT INTO child VALUES (99999, 12345)"
 
   # With drop statements, the file can be applied over itself.
   dbdr_pg_src -db=it_fk --only=schema --add-drop-statement -o="$WORK/fkdrop.sql" 2>/dev/null
   restore_pg_dst -s="$WORK/fkdrop.sql"
   restore_pg_dst -s="$WORK/fkdrop.sql" -d="$WORK/fk.zip"
-  compare "pg-fk-cycle (schema with drops, applied twice)" "$want" "$(pg_q dbdr-it-pg-dst it_fk "$q")"
+  compare "pg-fk-cycle (schema with drops, applied twice)" "$want" "$(pg_q $IT_NAME-pg-dst it_fk "$q")"
 }
 
 # Issue #26: a dump and a restore take the password from a private file,
@@ -882,12 +893,12 @@ ORDER BY 1"
 # missing one, and the flag together with the variable are refused.
 case_pg-password-file() {
   pg_fresh it_pw
-  pg_load dbdr-it-pg-src it_pw <<'SQL'
+  pg_load $IT_NAME-pg-src it_pw <<'SQL'
 CREATE TABLE t (id int PRIMARY KEY, v text);
 INSERT INTO t SELECT g, 'v' || g FROM generate_series(1, 5000) g;
 SQL
   local q="SELECT count(*) || ' ' || sum(hashtext(t::text)::bigint) FROM t"
-  local want; want="$(pg_q dbdr-it-pg-src it_pw "$q")"
+  local want; want="$(pg_q $IT_NAME-pg-src it_pw "$q")"
   local secret="$WORK/secret"
   ( umask 077; printf '%s\n' "$PASSWORD" > "$secret" )
 
@@ -905,7 +916,7 @@ SQL
     expect_fail "pg-password-file (missing file)" "no such file" \
       restore_pg_dst -s="$WORK/pw.sql" --password-file="$WORK/nope"
   )
-  compare "pg-password-file (dump and restore with the file only)" "$want" "$(pg_q dbdr-it-pg-dst it_pw "$q")"
+  compare "pg-password-file (dump and restore with the file only)" "$want" "$(pg_q $IT_NAME-pg-dst it_pw "$q")"
 }
 
 # Issue #39: a schema dump names what the source has and it does not
@@ -913,49 +924,68 @@ SQL
 # makes that an error with nothing written.
 case_pg-left-out() {
   pg_fresh it_left
-  pg_load dbdr-it-pg-src it_left <<'SQL'
+  pg_q $IT_NAME-pg-src postgres "DROP ROLE IF EXISTS it_left_reader" >/dev/null
+  pg_load $IT_NAME-pg-src it_left <<'SQL'
 CREATE EXTENSION pg_trgm;
 CREATE TYPE mood AS ENUM ('sad', 'ok');
-CREATE DOMAIN posint AS int CHECK (VALUE > 0);
-CREATE SEQUENCE loose_seq;
-CREATE TABLE t (id int PRIMARY KEY, v text);
+CREATE TABLE t (id int PRIMARY KEY, v text, w text);
+CREATE TABLE t_log (id int, v text);
 CREATE FUNCTION touch() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
 CREATE TRIGGER t_touch BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION touch();
-ALTER TABLE t ENABLE ROW LEVEL SECURITY;
-CREATE POLICY t_all ON t USING (true);
+CREATE RULE t_keep AS ON DELETE TO t DO ALSO INSERT INTO t_log VALUES (OLD.id, OLD.v);
+CREATE MATERIALIZED VIEW t_mv AS SELECT id, v FROM t;
+CREATE INDEX t_mv_v ON t_mv (v);
+CREATE STATISTICS t_vw (dependencies) ON v, w FROM t;
+CREATE FUNCTION mood_eq_text(mood, text) RETURNS boolean LANGUAGE sql IMMUTABLE AS 'SELECT $1::text = $2';
+CREATE OPERATOR === (LEFTARG = mood, RIGHTARG = text, FUNCTION = mood_eq_text);
+CREATE FUNCTION int_to_mood(int) RETURNS mood LANGUAGE sql IMMUTABLE AS 'SELECT ''ok''::mood';
+CREATE CAST (int AS mood) WITH FUNCTION int_to_mood(int);
+CREATE AGGREGATE biggest(int) (SFUNC = int4larger, STYPE = int, SORTOP = >);
 CREATE ROLE it_left_reader;
-GRANT SELECT ON t TO it_left_reader;
+ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT ON TABLES TO it_left_reader;
 SQL
   dbdr_pg_src -db=it_left --only=schema -o="$WORK/left.sql" 2>"$WORK/left.err"
   local want
-  for want in "extension (1): pg_trgm" "enum type (1): public.mood" "domain (1): public.posint" \
-      "standalone sequence (1): public.loose_seq" "function (1): public.touch()" \
-      "trigger (1): public.t.t_touch" "row-level policy (1): public.t.t_all" "grants on (1): public.t"; do
+  for want in "rule (1): public.t.t_keep" "index on a materialized view (1): public.t_mv_v" \
+      "statistics object (1): public.t_vw" "operator (1): public.===" "cast (1): integer AS public.mood" \
+      "aggregate (ordered-set, moving, or with a sort operator) (1): public.biggest(integer)" \
+      "default privileges (1): public for role postgres"; do
     grep -qF "$want" "$WORK/left.err" || { echo "FAIL pg-left-out: the dump did not print [$want]" >&2; cat "$WORK/left.err" >&2; return 1; }
     grep -qF -- "--   $want" "$WORK/left.sql" || { echo "FAIL pg-left-out: the schema file's header lacks [$want]" >&2; head -30 "$WORK/left.sql" >&2; return 1; }
   done
-  echo "ok   pg-left-out (8 kinds named on the terminal and in the file's header)"
-  # None of pg_trgm's own functions is listed one by one.
-  if grep -q "similarity" "$WORK/left.err"; then echo "FAIL pg-left-out: an extension's own function is listed" >&2; return 1; fi
+  echo "ok   pg-left-out (7 kinds named on the terminal and in the file's header)"
+  # What dbdr writes is not on the list, and none of pg_trgm's own
+  # functions is listed one by one.
+  if grep -qE "similarity|^  (extension|enum type|function|trigger) " "$WORK/left.err"; then
+    echo "FAIL pg-left-out: an object dbdr writes, or an extension's own function, is listed" >&2; cat "$WORK/left.err" >&2; return 1
+  fi
 
   rm -f "$WORK/strict.sql"
-  expect_fail "pg-left-out (--strict-schema)" "trigger (1): public.t.t_touch" \
+  expect_fail "pg-left-out (--strict-schema)" "rule (1): public.t.t_keep" \
     dbdr_pg_src -db=it_left --only=schema --strict-schema -o="$WORK/strict.sql"
   if [ -s "$WORK/strict.sql" ]; then echo "FAIL pg-left-out: --strict-schema left a schema file behind" >&2; return 1; fi
   echo "ok   pg-left-out (--strict-schema wrote nothing)"
 
   # A database with nothing left out passes --strict-schema, without a note.
   pg_fresh it_left
-  pg_load dbdr-it-pg-src it_left <<'SQL'
-CREATE TABLE t (id int GENERATED ALWAYS AS IDENTITY PRIMARY KEY, v text);
+  pg_load $IT_NAME-pg-src it_left <<'SQL'
+CREATE EXTENSION pg_trgm;
+CREATE TYPE mood AS ENUM ('sad', 'ok');
+CREATE SEQUENCE loose_seq;
+CREATE TABLE t (id int GENERATED ALWAYS AS IDENTITY PRIMARY KEY, v text, m mood);
+CREATE FUNCTION touch() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+CREATE TRIGGER t_touch BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION touch();
+ALTER TABLE t ENABLE ROW LEVEL SECURITY;
+CREATE POLICY t_all ON t USING (true);
+GRANT SELECT ON t TO PUBLIC;
 SQL
   dbdr_pg_src -db=it_left --only=schema --strict-schema -o="$WORK/clean.sql" 2>"$WORK/clean.err"
   if grep -q "does not write" "$WORK/clean.err" || grep -q "NOT IN THIS FILE" "$WORK/clean.sql"; then
     echo "FAIL pg-left-out: a database with nothing left out got a note" >&2; cat "$WORK/clean.err" >&2; return 1
   fi
   echo "ok   pg-left-out (nothing left out: no note, --strict-schema passes)"
-  pg_q dbdr-it-pg-src postgres "DROP DATABASE it_left WITH (FORCE)" >/dev/null
-  pg_q dbdr-it-pg-src postgres "DROP ROLE IF EXISTS it_left_reader" >/dev/null
+  pg_q $IT_NAME-pg-src postgres "DROP DATABASE it_left WITH (FORCE)" >/dev/null
+  pg_q $IT_NAME-pg-src postgres "DROP ROLE IF EXISTS it_left_reader" >/dev/null
 }
 
 # Issue #25: what a dump holds when rows are inserted while it runs. The
@@ -965,7 +995,7 @@ SQL
 # of the dump here, and the rule is checked, whatever the timing.
 case_ch-writes-during-dump() {
   ch_fresh it_live
-  ch_multi dbdr-it-ch-src <<'SQL'
+  ch_multi $IT_NAME-ch-src <<'SQL'
 CREATE TABLE it_live.ev (id UInt64, v UInt32) ENGINE = MergeTree ORDER BY id;
 INSERT INTO it_live.ev SELECT number, number % 7 FROM numbers(1, 400000);
 SQL
@@ -974,7 +1004,7 @@ SQL
   (
     n=$before
     while [ -e "$WORK/live.run" ]; do
-      ch_q dbdr-it-ch-src "INSERT INTO it_live.ev SELECT number, 1 FROM numbers($((n + 1)), 20000)" || exit 1
+      ch_q $IT_NAME-ch-src "INSERT INTO it_live.ev SELECT number, 1 FROM numbers($((n + 1)), 20000)" || exit 1
       n=$((n + 20000))
     done
   ) &
@@ -984,14 +1014,14 @@ SQL
   dbdr_ch_src -db=it_live --only=data -fmt=native --fetch-batch-size=20000 -o="$WORK/live.zip"
   rm -f "$WORK/live.run"
   wait "$writer" || { echo "FAIL ch-writes-during-dump: the background inserts failed" >&2; return 1; }
-  local after; after="$(ch_q dbdr-it-ch-src "SELECT count() FROM it_live.ev")"
+  local after; after="$(ch_q $IT_NAME-ch-src "SELECT count() FROM it_live.ev")"
   [ "$after" -gt "$before" ] || { echo "FAIL ch-writes-during-dump: nothing was inserted during the dump" >&2; return 1; }
 
   restore_ch_dst -s="$WORK/live.sql" -d="$WORK/live.zip"
-  local got; got="$(ch_q dbdr-it-ch-dst "SELECT countIf(id <= $before), uniqExactIf(id, id <= $before), count() = uniqExact(id), count() >= $before, count() <= $after FROM it_live.ev" | tr '\t' ' ')"
+  local got; got="$(ch_q $IT_NAME-ch-dst "SELECT countIf(id <= $before), uniqExactIf(id, id <= $before), count() = uniqExact(id), count() >= $before, count() <= $after FROM it_live.ev" | tr '\t' ' ')"
   expect_eq "ch-writes-during-dump (rows from before the dump: all, once; no row twice; total between before and after)" \
     "$before $before 1 1 1" "$got"
-  echo "ok   ch-writes-during-dump ($before rows before, $after after, $(ch_q dbdr-it-ch-dst "SELECT count() FROM it_live.ev") in the dump)"
+  echo "ok   ch-writes-during-dump ($before rows before, $after after, $(ch_q $IT_NAME-ch-dst "SELECT count() FROM it_live.ev") in the dump)"
 }
 
 # Issue #27: --include-table and --exclude-table, on a dump and on a
@@ -1002,7 +1032,7 @@ SQL
 # does not fire while it is.
 case_table-filter() {
   ch_fresh it_filter
-  ch_multi dbdr-it-ch-src <<'SQL'
+  ch_multi $IT_NAME-ch-src <<'SQL'
 CREATE TABLE it_filter.orders (id UInt32, day Date, qty UInt32) ENGINE = MergeTree ORDER BY id;
 CREATE TABLE it_filter.scratch (id UInt32) ENGINE = MergeTree ORDER BY id;
 CREATE TABLE it_filter.daily (day Date, qty UInt64) ENGINE = SummingMergeTree ORDER BY day;
@@ -1011,7 +1041,7 @@ INSERT INTO it_filter.orders SELECT number, toDate('2026-01-01') + number % 30, 
 INSERT INTO it_filter.scratch SELECT number FROM numbers(1000);
 SQL
   local q="SELECT (SELECT count() FROM it_filter.orders), (SELECT sum(qty) FROM it_filter.orders), (SELECT sum(qty) FROM it_filter.daily)"
-  local want; want="$(ch_q dbdr-it-ch-src "$q")"
+  local want; want="$(ch_q $IT_NAME-ch-src "$q")"
 
   # A dump without the scratch table.
   dbdr_ch_src -db=it_filter --only=schema --exclude-table=scratch -o="$WORK/f.sql" 2>"$WORK/f.err"
@@ -1019,9 +1049,9 @@ SQL
     || { echo "FAIL table-filter: the dump did not name what it left out" >&2; cat "$WORK/f.err" >&2; return 1; }
   dbdr_ch_src -db=it_filter --only=data -fmt=native --exclude-table='scr*' -o="$WORK/f.zip"
   restore_ch_dst -s="$WORK/f.sql" -d="$WORK/f.zip"
-  compare "table-filter (clickhouse, dump without scratch)" "$want" "$(ch_q dbdr-it-ch-dst "$q")"
+  compare "table-filter (clickhouse, dump without scratch)" "$want" "$(ch_q $IT_NAME-ch-dst "$q")"
   expect_eq "table-filter (clickhouse, scratch is not at the destination)" "0" \
-    "$(ch_q dbdr-it-ch-dst "SELECT count() FROM system.tables WHERE database = 'it_filter' AND name = 'scratch'")"
+    "$(ch_q $IT_NAME-ch-dst "SELECT count() FROM system.tables WHERE database = 'it_filter' AND name = 'scratch'")"
 
   expect_fail "table-filter (include pattern that matches nothing)" 'no table in database "it_filter" matches nope' \
     dbdr_ch_src -db=it_filter --only=schema --include-table=orders,nope -o="$WORK/f2.sql"
@@ -1033,16 +1063,16 @@ SQL
   # One table of a full archive, restored alone: the view must not fire.
   dbdr_ch_src -db=it_filter --only=schema -o="$WORK/full.sql"
   dbdr_ch_src -db=it_filter --only=data -fmt=native -o="$WORK/full.zip"
-  ch_q dbdr-it-ch-dst "DROP DATABASE it_filter SYNC"
+  ch_q $IT_NAME-ch-dst "DROP DATABASE it_filter SYNC"
   restore_ch_dst -s="$WORK/full.sql"
   restore_ch_dst -d="$WORK/full.zip" --include-table=orders 2>"$WORK/f.err"
   grep -qF "it_filter.daily" "$WORK/f.err" && grep -qF "it_filter.scratch" "$WORK/f.err" \
     || { echo "FAIL table-filter: the restore did not name what it left out" >&2; cat "$WORK/f.err" >&2; return 1; }
   expect_eq "table-filter (clickhouse, one table restored alone; its view did not fire)" "50000 0 0" \
-    "$(ch_q dbdr-it-ch-dst "SELECT (SELECT count() FROM it_filter.orders), (SELECT count() FROM it_filter.daily), (SELECT count() FROM it_filter.scratch)" | tr '\t' ' ')"
+    "$(ch_q $IT_NAME-ch-dst "SELECT (SELECT count() FROM it_filter.orders), (SELECT count() FROM it_filter.daily), (SELECT count() FROM it_filter.scratch)" | tr '\t' ' ')"
   # ...and the rest afterwards, without doubling.
   restore_ch_dst -d="$WORK/full.zip" --exclude-table=orders
-  compare "table-filter (clickhouse, the rest restored afterwards)" "$want" "$(ch_q dbdr-it-ch-dst "$q")"
+  compare "table-filter (clickhouse, the rest restored afterwards)" "$want" "$(ch_q $IT_NAME-ch-dst "$q")"
   expect_fail "table-filter (restore: include pattern that matches nothing)" "matches nope" \
     restore_ch_dst -d="$WORK/full.zip" --include-table=nope --append
   expect_fail "table-filter (restore: filter with a same-engine schema file)" "cannot be applied to a same-engine schema file" \
@@ -1050,7 +1080,7 @@ SQL
 
   # Postgres: schemas, a sequence that goes with its table, a foreign key.
   pg_fresh it_filter
-  pg_load dbdr-it-pg-src it_filter <<'SQL'
+  pg_load $IT_NAME-pg-src it_filter <<'SQL'
 CREATE SCHEMA audit;
 CREATE TABLE orders (id int GENERATED ALWAYS AS IDENTITY PRIMARY KEY, qty int NOT NULL);
 CREATE TABLE items (id serial PRIMARY KEY, order_id int NOT NULL REFERENCES orders(id));
@@ -1062,36 +1092,36 @@ INSERT INTO scratch (v) SELECT 'x' FROM generate_series(1, 100);
 INSERT INTO audit.orders SELECT g, 'n' FROM generate_series(1, 50) g;
 SQL
   local pq="SELECT (SELECT count(*) || ' ' || sum(qty) FROM orders) || ' ' || (SELECT count(*) || ' ' || sum(order_id) FROM items) || ' ' || (SELECT count(*) FROM audit.orders)"
-  local pwant; pwant="$(pg_q dbdr-it-pg-src it_filter "$pq")"
+  local pwant; pwant="$(pg_q $IT_NAME-pg-src it_filter "$pq")"
   dbdr_pg_src -db=it_filter --only=schema --exclude-table=scratch -o="$WORK/pf.sql" 2>"$WORK/pf.err"
   grep -qF "left out by --include-table/--exclude-table (1): public.scratch" "$WORK/pf.err" \
     || { echo "FAIL table-filter: the postgres dump did not name what it left out" >&2; cat "$WORK/pf.err" >&2; return 1; }
   dbdr_pg_src -db=it_filter --only=data -fmt=native --exclude-table=scratch -o="$WORK/pf.zip"
   restore_pg_dst -s="$WORK/pf.sql" -d="$WORK/pf.zip"
-  compare "table-filter (postgres, dump without scratch)" "$pwant" "$(pg_q dbdr-it-pg-dst it_filter "$pq")"
+  compare "table-filter (postgres, dump without scratch)" "$pwant" "$(pg_q $IT_NAME-pg-dst it_filter "$pq")"
   expect_eq "table-filter (postgres, neither scratch nor its sequence is at the destination)" "0" \
-    "$(pg_q dbdr-it-pg-dst it_filter "SELECT count(*) FROM pg_class WHERE relname LIKE 'scratch%'")"
+    "$(pg_q $IT_NAME-pg-dst it_filter "SELECT count(*) FROM pg_class WHERE relname LIKE 'scratch%'")"
   expect_fail "table-filter (postgres, a foreign key to a table left out)" "table public.items depends on public.orders" \
     dbdr_pg_src -db=it_filter --only=schema --exclude-table=public.orders -o="$WORK/pf2.sql"
 
   # One schema's table out of a full archive; a bare name means every schema.
   dbdr_pg_src -db=it_filter --only=schema -o="$WORK/pfull.sql"
   dbdr_pg_src -db=it_filter --only=data -fmt=native -o="$WORK/pfull.zip"
-  pg_q dbdr-it-pg-dst postgres "DROP DATABASE it_filter WITH (FORCE)" >/dev/null
+  pg_q $IT_NAME-pg-dst postgres "DROP DATABASE it_filter WITH (FORCE)" >/dev/null
   restore_pg_dst -s="$WORK/pfull.sql"
   restore_pg_dst -d="$WORK/pfull.zip" --include-table='audit.*'
   expect_eq "table-filter (postgres, one schema's table restored alone)" "0 0 50" \
-    "$(pg_q dbdr-it-pg-dst it_filter "SELECT (SELECT count(*) FROM orders) || ' ' || (SELECT count(*) FROM items) || ' ' || (SELECT count(*) FROM audit.orders)")"
+    "$(pg_q $IT_NAME-pg-dst it_filter "SELECT (SELECT count(*) FROM orders) || ' ' || (SELECT count(*) FROM items) || ' ' || (SELECT count(*) FROM audit.orders)")"
   restore_pg_dst -d="$WORK/pfull.zip" --include-table=orders,items --exclude-table='audit.*'
-  compare "table-filter (postgres, the rest restored afterwards)" "$pwant" "$(pg_q dbdr-it-pg-dst it_filter "$pq")"
+  compare "table-filter (postgres, the rest restored afterwards)" "$pwant" "$(pg_q $IT_NAME-pg-dst it_filter "$pq")"
 
   # Portable, across engines: the scratch table is left out of the load.
   dbdr_pg_src -db=it_filter --only=schema -fmt=portable --include-table=public.orders,scratch -o="$WORK/pf.dbschema" 2>/dev/null
   dbdr_pg_src -db=it_filter --only=data -fmt=portable --include-table=public.orders,scratch -o="$WORK/pf.dbdata" 2>/dev/null
-  ch_q dbdr-it-ch-dst "DROP DATABASE IF EXISTS it_filter SYNC"
+  ch_q $IT_NAME-ch-dst "DROP DATABASE IF EXISTS it_filter SYNC"
   restore_ch_dst -s="$WORK/pf.dbschema" -d="$WORK/pf.dbdata" --exclude-table=scratch
   expect_eq "table-filter (portable to clickhouse, scratch left out on restore)" "3000 1" \
-    "$(ch_q dbdr-it-ch-dst "SELECT (SELECT count() FROM it_filter.orders), (SELECT count() FROM system.tables WHERE database = 'it_filter')" | tr '\t' ' ')"
+    "$(ch_q $IT_NAME-ch-dst "SELECT (SELECT count() FROM it_filter.orders), (SELECT count() FROM system.tables WHERE database = 'it_filter')" | tr '\t' ' ')"
 }
 
 # Issue #22: a Postgres dump reads the schema, every table and the
@@ -1102,7 +1132,7 @@ SQL
 # to the other, which a dump without a snapshot would miss or repeat.
 case_pg-snapshot() {
   pg_fresh it_snap
-  pg_load dbdr-it-pg-src it_snap <<'SQL'
+  pg_load $IT_NAME-pg-src it_snap <<'SQL'
 CREATE TABLE parent (id serial PRIMARY KEY, v int NOT NULL);
 CREATE TABLE child (id int GENERATED ALWAYS AS IDENTITY PRIMARY KEY, parent_id int NOT NULL REFERENCES parent(id));
 CREATE TABLE ledger_a (n int PRIMARY KEY);
@@ -1120,7 +1150,7 @@ SQL
     i=0
     while [ -e "$WORK/snap.run" ]; do
       i=$((i + 1))
-      pg_q dbdr-it-pg-src it_snap "BEGIN;
+      pg_q $IT_NAME-pg-src it_snap "BEGIN;
         WITH p AS (INSERT INTO parent (v) VALUES (0) RETURNING id) INSERT INTO child (parent_id) SELECT id FROM p;
         INSERT INTO ledger_b VALUES ($((20000 + i)));
         INSERT INTO ledger_a VALUES ($((20000 + i)));
@@ -1134,12 +1164,12 @@ SQL
     --schema-output="$WORK/snap.sql" -o="$WORK/snap.zip"
   rm -f "$WORK/snap.run"
   wait "$writer" || { echo "FAIL pg-snapshot: the background writer failed" >&2; return 1; }
-  local after; after="$(pg_q dbdr-it-pg-src it_snap "SELECT count(*) FROM ledger_a")"
+  local after; after="$(pg_q $IT_NAME-pg-src it_snap "SELECT count(*) FROM ledger_a")"
 
   # The foreign key is in place while the data loads: a child whose
   # parent is not in the dump would stop the restore here.
   restore_pg_dst -s="$WORK/snap.sql" -d="$WORK/snap.zip"
-  local got; got="$(pg_q dbdr-it-pg-dst it_snap "SELECT
+  local got; got="$(pg_q $IT_NAME-pg-dst it_snap "SELECT
       (SELECT count(*) FROM ledger_a) = (SELECT count(*) FROM ledger_b)
       AND NOT EXISTS (SELECT 1 FROM ledger_a a FULL JOIN ledger_b b USING (n) WHERE a.n IS NULL OR b.n IS NULL),
       (SELECT count(*) FROM parent) = (SELECT count(*) FROM child),
@@ -1151,22 +1181,22 @@ SQL
     "t t 200000 200000 t t t" "$got"
   echo "ok   pg-snapshot (one moment across tables, ranges and sequences, with writes running; $after ledger rows at the end)"
   # A row inserted after the restore does not collide with a restored id.
-  pg_q dbdr-it-pg-dst it_snap "INSERT INTO parent (v) VALUES (1); INSERT INTO child (parent_id) VALUES (1)" >/dev/null
+  pg_q $IT_NAME-pg-dst it_snap "INSERT INTO parent (v) VALUES (1); INSERT INTO child (parent_id) VALUES (1)" >/dev/null
   echo "ok   pg-snapshot (new rows after the restore get fresh ids)"
 
   # The portable pair, also from one run.
   : > "$WORK/snap.run"
-  ( i=500000; while [ -e "$WORK/snap.run" ]; do i=$((i + 1)); pg_q dbdr-it-pg-src it_snap "BEGIN; INSERT INTO ledger_b VALUES ($i); INSERT INTO ledger_a VALUES ($i); COMMIT;" >/dev/null || exit 1; done ) &
+  ( i=500000; while [ -e "$WORK/snap.run" ]; do i=$((i + 1)); pg_q $IT_NAME-pg-src it_snap "BEGIN; INSERT INTO ledger_b VALUES ($i); INSERT INTO ledger_a VALUES ($i); COMMIT;" >/dev/null || exit 1; done ) &
   writer=$!
   sleep 1
   dbdr_pg_src -db=it_snap --only=data -fmt=portable --fetch-batch-size=10000 \
     --schema-output="$WORK/snap.dbschema" -o="$WORK/snap.dbdata" 2>/dev/null
   rm -f "$WORK/snap.run"
   wait "$writer" || { echo "FAIL pg-snapshot: the background writer failed" >&2; return 1; }
-  pg_q dbdr-it-pg-dst postgres "DROP DATABASE it_snap WITH (FORCE)" >/dev/null
+  pg_q $IT_NAME-pg-dst postgres "DROP DATABASE it_snap WITH (FORCE)" >/dev/null
   restore_pg_dst -s="$WORK/snap.dbschema" -d="$WORK/snap.dbdata"
   expect_eq "pg-snapshot (portable: pairs equal)" "t" \
-    "$(pg_q dbdr-it-pg-dst it_snap "SELECT (SELECT count(*) FROM ledger_a) = (SELECT count(*) FROM ledger_b) AND (SELECT count(*) FROM parent) = (SELECT count(*) FROM child)")"
+    "$(pg_q $IT_NAME-pg-dst it_snap "SELECT (SELECT count(*) FROM ledger_a) = (SELECT count(*) FROM ledger_b) AND (SELECT count(*) FROM parent) = (SELECT count(*) FROM child)")"
   echo "ok   pg-snapshot (portable schema and data from one run)"
 }
 
@@ -1180,7 +1210,7 @@ case_manifest-verify() {
 
   # ---- Postgres, native, with checksums
   pg_fresh it_mf
-  pg_load dbdr-it-pg-src it_mf <<'SQL'
+  pg_load $IT_NAME-pg-src it_mf <<'SQL'
 CREATE TABLE orders (id int PRIMARY KEY, note text, amount numeric(10,2), at timestamptz);
 CREATE TABLE empty_one (id int PRIMARY KEY);
 CREATE TABLE ev (id int, day date NOT NULL) PARTITION BY RANGE (day);
@@ -1236,15 +1266,15 @@ PY
   grep -qF "ok   table it_mf.public.orders: 50000 rows, checksum as recorded" "$m/v.out" \
     || { echo "FAIL manifest-verify: no checksum line for orders" >&2; cat "$m/v.out" >&2; return 1; }
   echo "ok   manifest-verify (a restored postgres database verifies: rows and checksums)"
-  pg_q dbdr-it-pg-dst it_mf "UPDATE orders SET note = 'changed' WHERE id = 31337" >/dev/null
+  pg_q $IT_NAME-pg-dst it_mf "UPDATE orders SET note = 'changed' WHERE id = 31337" >/dev/null
   expect_fail "manifest-verify (one value changed after the restore)" "it_mf.public.orders: 50000 rows as recorded, but the content differs" verify_ "$mf" "${pgv[@]}"
-  pg_q dbdr-it-pg-dst it_mf "DELETE FROM ev WHERE id = 7" >/dev/null
+  pg_q $IT_NAME-pg-dst it_mf "DELETE FROM ev WHERE id = 7" >/dev/null
   expect_fail "manifest-verify (one row missing after the restore)" "rows, the manifest says" verify_ "$mf" "${pgv[@]}"
-  pg_q dbdr-it-pg-dst it_mf "DROP TABLE empty_one" >/dev/null
+  pg_q $IT_NAME-pg-dst it_mf "DROP TABLE empty_one" >/dev/null
   expect_fail "manifest-verify (a table missing after the restore)" "FAIL table it_mf.public.empty_one" verify_ "$mf" "${pgv[@]}"
 
   # Portable, loaded into ClickHouse: rows are compared across engines.
-  ch_q dbdr-it-ch-dst "DROP DATABASE IF EXISTS it_mf SYNC"
+  ch_q $IT_NAME-ch-dst "DROP DATABASE IF EXISTS it_mf SYNC"
   dbdr_pg_src -db=it_mf --only=data -fmt=portable --manifest-checksums \
     --schema-output="$m/p.dbschema" -o="$m/p.dbdata" 2>/dev/null
   restore_ch_dst -s="$m/p.dbschema" -d="$m/p.dbdata" 2>/dev/null
@@ -1256,15 +1286,15 @@ PY
 
   # ---- ClickHouse
   ch_fresh it_mf
-  ch_multi dbdr-it-ch-src <<'SQL'
+  ch_multi $IT_NAME-ch-src <<'SQL'
 CREATE TABLE it_mf.orders (id UInt32, note String) ENGINE = MergeTree ORDER BY id;
 CREATE TABLE it_mf.secret (id UInt32) ENGINE = MergeTree ORDER BY id;
 INSERT INTO it_mf.orders SELECT number, toString(number) FROM numbers(40000);
 INSERT INTO it_mf.secret SELECT number FROM numbers(500);
 DROP USER IF EXISTS it_limited;
 SQL
-  ch_q dbdr-it-ch-src "CREATE USER it_limited IDENTIFIED BY '$PASSWORD'"
-  ch_q dbdr-it-ch-src "GRANT SELECT ON it_mf.orders TO it_limited"
+  ch_q $IT_NAME-ch-src "CREATE USER it_limited IDENTIFIED BY '$PASSWORD'"
+  ch_q $IT_NAME-ch-src "GRANT SELECT ON it_mf.orders TO it_limited"
 
   dbdr_ch_src -db=it_mf --only=data -fmt=native --manifest-checksums --schema-output="$m/ch.sql" -o="$m/ch.zip" 2>/dev/null
   expect_eq "manifest-verify (clickhouse native manifest)" "orders=40000 secret=500 exact=False sums=2" \
@@ -1277,7 +1307,7 @@ SQL
   verify_ "$m/ch.zip.manifest.json" "${chv[@]}" --strict >"$m/v.out" 2>&1 \
     || { echo "FAIL manifest-verify: a restored clickhouse database did not verify" >&2; cat "$m/v.out" >&2; return 1; }
   echo "ok   manifest-verify (a restored clickhouse database verifies: rows and checksums)"
-  ch_q dbdr-it-ch-dst "ALTER TABLE it_mf.orders UPDATE note = 'x' WHERE id = 5 SETTINGS mutations_sync = 2"
+  ch_q $IT_NAME-ch-dst "ALTER TABLE it_mf.orders UPDATE note = 'x' WHERE id = 5 SETTINGS mutations_sync = 2"
   expect_fail "manifest-verify (clickhouse: one value changed)" "the content differs" verify_ "$m/ch.zip.manifest.json" "${chv[@]}"
 
   # A login that may read one table of two sees a smaller database.
@@ -1296,7 +1326,7 @@ SQL
   echo "ok   manifest-verify (--require-table passes for a login that sees both)"
   expect_fail "manifest-verify (postgres: --require-table for a table that is not there)" 'does not show nope' \
     dbdr_pg_src -db=it_mf --only=schema --require-table=orders,nope -o="$m/req.sql"
-  ch_q dbdr-it-ch-src "DROP USER it_limited"
+  ch_q $IT_NAME-ch-src "DROP USER it_limited"
 }
 
 # Issue #31: each class of error has its own exit status, and
@@ -1324,7 +1354,7 @@ PY
 case_exit-codes() {
   local x="$WORK/xc"; rm -rf "$x"; mkdir -p "$x"
   pg_fresh it_xc
-  pg_load dbdr-it-pg-src it_xc <<'SQL'
+  pg_load $IT_NAME-pg-src it_xc <<'SQL'
 CREATE TABLE big (id int PRIMARY KEY, pad text);
 CREATE TABLE small (id int PRIMARY KEY);
 INSERT INTO big SELECT g, repeat('x', 200) FROM generate_series(1, 400000) g;
@@ -1370,16 +1400,16 @@ PY
   head -c 5000 "$x/d.zip" >"$x/cut.zip"
   expect_code "a truncated archive" 6 archive restore_pg_dst -d="$x/cut.zip" --append
   dbdr_pg_src -db=it_xc --only=data -fmt=portable --schema-output="$x/p.dbschema" -o="$x/p.dbdata" 2>/dev/null
-  pg_q dbdr-it-pg-dst postgres "DROP DATABASE it_xc WITH (FORCE)" >/dev/null
+  pg_q $IT_NAME-pg-dst postgres "DROP DATABASE it_xc WITH (FORCE)" >/dev/null
   local psize; psize=$(wc -c <"$x/p.dbdata" | tr -d ' ')
   head -c $((psize / 2)) "$x/p.dbdata" >"$x/cut.dbdata"
   expect_code "a truncated portable file" 6 archive restore_pg_dst -s="$x/p.dbschema" -d="$x/cut.dbdata"
-  pg_q dbdr-it-pg-dst postgres "DROP DATABASE IF EXISTS it_xc WITH (FORCE)" >/dev/null
+  pg_q $IT_NAME-pg-dst postgres "DROP DATABASE IF EXISTS it_xc WITH (FORCE)" >/dev/null
   printf 'not a dbdr file at all' >"$x/junk.dbdata"
   expect_code "a file that is not a dump" 6 archive restore_pg_dst -s="$x/p.dbschema" -d="$x/junk.dbdata"
   expect_code "a manifest that is not one" 6 archive verify_ "$x/s.sql"
   # A portable restore counts its rows.
-  pg_q dbdr-it-pg-dst postgres "DROP DATABASE IF EXISTS it_xc WITH (FORCE)" >/dev/null
+  pg_q $IT_NAME-pg-dst postgres "DROP DATABASE IF EXISTS it_xc WITH (FORCE)" >/dev/null
   expect_code "a portable restore" 0 ok restore_pg_dst -s="$x/p.dbschema" -d="$x/p.dbdata"
   expect_eq "exit-codes (a portable restore's result has the rows it loaded)" "400010" \
     "$(python3 -c 'import json,sys; print(sum(x["rows"] for x in json.load(open(sys.argv[1]))["databases"][0]["tables"]))' "$WORK/result.json")"
@@ -1392,7 +1422,7 @@ PY
   # 5 connection lost: the server ends the dump's session part-way.
   (
     for _ in $(seq 1 400); do
-      [ "$(pg_q dbdr-it-pg-src postgres "SELECT count(pg_terminate_backend(pid)) FROM pg_stat_activity WHERE datname = 'it_xc' AND query LIKE 'COPY %' AND pid <> pg_backend_pid()")" != "0" ] && exit 0
+      [ "$(pg_q $IT_NAME-pg-src postgres "SELECT count(pg_terminate_backend(pid)) FROM pg_stat_activity WHERE datname = 'it_xc' AND query LIKE 'COPY %' AND pid <> pg_backend_pid()")" != "0" ] && exit 0
       sleep 0.05
     done
     exit 1
@@ -1444,7 +1474,7 @@ dry() {
 case_dry-run() {
   local y="$WORK/dry"; rm -rf "$y"; mkdir -p "$y"
   pg_fresh it_dry
-  pg_load dbdr-it-pg-src it_dry <<'SQL'
+  pg_load $IT_NAME-pg-src it_dry <<'SQL'
 CREATE TABLE orders (id int PRIMARY KEY, pad text);
 CREATE TABLE secret (id serial PRIMARY KEY);
 INSERT INTO orders SELECT g, repeat(md5(g::text), 8) FROM generate_series(1, 150000) g;
@@ -1452,9 +1482,9 @@ INSERT INTO secret DEFAULT VALUES;
 ANALYZE;
 DROP ROLE IF EXISTS it_reader;
 SQL
-  pg_q dbdr-it-pg-src it_dry "CREATE ROLE it_reader LOGIN PASSWORD '$PASSWORD'; GRANT SELECT ON orders TO it_reader" >/dev/null
-  pg_q dbdr-it-pg-dst postgres "DROP ROLE IF EXISTS it_reader" >/dev/null
-  pg_q dbdr-it-pg-dst postgres "CREATE ROLE it_reader LOGIN PASSWORD '$PASSWORD'" >/dev/null
+  pg_q $IT_NAME-pg-src it_dry "CREATE ROLE it_reader LOGIN PASSWORD '$PASSWORD'; GRANT SELECT ON orders TO it_reader" >/dev/null
+  pg_q $IT_NAME-pg-dst postgres "DROP ROLE IF EXISTS it_reader" >/dev/null
+  pg_q $IT_NAME-pg-dst postgres "CREATE ROLE it_reader LOGIN PASSWORD '$PASSWORD'" >/dev/null
   local as_reader=("$WORK/dbdr" -e=postgres -un=it_reader -pn="$PG_SRC" --tls=disable)
   local restore_as_reader=("$WORK/dbdr" restore -e=postgres -un=it_reader -pn="$PG_DST" --tls=disable)
 
@@ -1496,7 +1526,7 @@ SQL
   dry "a restore: the version pair is checked" 0 "ok   version [it_dry]: source postgres" \
     restore_pg_dst -s="$y/s.sql" -d="$y/d.zip"
   expect_eq "dry-run (a dry run of a restore creates nothing)" "0" \
-    "$(pg_q dbdr-it-pg-dst postgres "SELECT count(*) FROM pg_database WHERE datname = 'it_dry'")"
+    "$(pg_q $IT_NAME-pg-dst postgres "SELECT count(*) FROM pg_database WHERE datname = 'it_dry'")"
   echo "ok   dry-run (a dry run of a restore creates no database)"
   dry "a restore by a login that may not create the database" 4 "the login may not create one (it has neither CREATEDB nor superuser)" \
     "${restore_as_reader[@]}" -s="$y/s.sql" -d="$y/d.zip"
@@ -1515,36 +1545,36 @@ PY
     restore_pg_dst -s="$y/newer/s.sql" -d="$y/newer/d.zip"
 
   restore_pg_dst -s="$y/s.sql" -d="$y/d.zip" 2>/dev/null
-  local before; before="$(pg_q dbdr-it-pg-dst it_dry "SELECT count(*) FROM orders")"
+  local before; before="$(pg_q $IT_NAME-pg-dst it_dry "SELECT count(*) FROM orders")"
   dry "a restore into tables that hold rows" 4 "FAIL empty [it_dry]: 2 destination table(s) already hold rows: public.orders, public.secret" \
     restore_pg_dst -d="$y/d.zip"
   dry "the same with --append" 0 "note empty [it_dry]: 2 table(s) already hold rows and --append adds to them" \
     restore_pg_dst -d="$y/d.zip" --append
   dry "a restore by a login that may not write the tables" 4 "no INSERT on public.orders" \
     "${restore_as_reader[@]}" -d="$y/d.zip" --append
-  expect_eq "dry-run (a dry run of a restore loads no row)" "$before" "$(pg_q dbdr-it-pg-dst it_dry "SELECT count(*) FROM orders")"
+  expect_eq "dry-run (a dry run of a restore loads no row)" "$before" "$(pg_q $IT_NAME-pg-dst it_dry "SELECT count(*) FROM orders")"
   echo "ok   dry-run (a dry run of a restore loads no row)"
 
   # Portable, into ClickHouse: the destination is checked for rows too.
   dbdr_pg_src -db=it_dry --only=data -fmt=portable --schema-output="$y/p.dbschema" -o="$y/p.dbdata" 2>/dev/null
-  ch_q dbdr-it-ch-dst "DROP DATABASE IF EXISTS it_dry SYNC"
+  ch_q $IT_NAME-ch-dst "DROP DATABASE IF EXISTS it_dry SYNC"
   dry "a portable restore into clickhouse" 0 "the portable format does not depend on either version" \
     restore_ch_dst -s="$y/p.dbschema" -d="$y/p.dbdata"
   dry "clickhouse: the server's free disk is read" 0 "and the server's default disk has" \
     restore_ch_dst -s="$y/p.dbschema" -d="$y/p.dbdata"
-  expect_eq "dry-run (clickhouse: nothing was created)" "0" "$(ch_q dbdr-it-ch-dst "SELECT count() FROM system.databases WHERE name = 'it_dry'")"
+  expect_eq "dry-run (clickhouse: nothing was created)" "0" "$(ch_q $IT_NAME-ch-dst "SELECT count() FROM system.databases WHERE name = 'it_dry'")"
   restore_ch_dst -s="$y/p.dbschema" -d="$y/p.dbdata" 2>/dev/null
   dry "a portable restore into tables that hold rows" 4 "FAIL empty [it_dry]: 2 destination table(s) already hold rows: orders, secret" \
     restore_ch_dst -d="$y/p.dbdata" -db=it_dry
-  ch_q dbdr-it-ch-dst "DROP USER IF EXISTS it_limited"
-  ch_q dbdr-it-ch-dst "CREATE USER it_limited IDENTIFIED BY '$PASSWORD'"
-  ch_q dbdr-it-ch-dst "GRANT SELECT ON it_dry.* TO it_limited"
+  ch_q $IT_NAME-ch-dst "DROP USER IF EXISTS it_limited"
+  ch_q $IT_NAME-ch-dst "CREATE USER it_limited IDENTIFIED BY '$PASSWORD'"
+  ch_q $IT_NAME-ch-dst "GRANT SELECT ON it_dry.* TO it_limited"
   dry "clickhouse: a restore by a login that may not write" 4 "the login lacks CREATE DATABASE, CREATE TABLE, INSERT on \`it_dry\`.*" \
     "$WORK/dbdr" restore -un=it_limited -pn="$CH_DST_TCP" --http-port="$CH_DST_HTTP" --tls=disable -s="$y/p.dbschema" -d="$y/p.dbdata"
   dry "clickhouse: a dump" 0 "dry run passed; no file was written" \
     "$WORK/dbdr" -un=default -pn="$CH_DST_TCP" --http-port="$CH_DST_HTTP" --tls=disable -db=it_dry --only=data -fmt=native -o="$y/ch.zip"
   [ ! -e "$y/ch.zip" ] || { echo "FAIL dry-run: a dry run of a clickhouse dump wrote a file" >&2; return 1; }
-  ch_q dbdr-it-ch-dst "DROP USER it_limited"
+  ch_q $IT_NAME-ch-dst "DROP USER it_limited"
 
   # The result as JSON carries the checks.
   local rc=0
@@ -1553,22 +1583,22 @@ PY
     "$(python3 -c 'import json,sys; r=json.load(open(sys.argv[1])); print(r["exit_code"], r["error"]["class"], r["dry_run"], [c["status"] for c in r["checks"] if c["name"]=="empty"][0])' "$y/r.json")"
   expect_eq "dry-run (exit status with --result-json)" "4" "$rc"
   echo "ok   dry-run (the JSON result lists the checks)"
-  pg_q dbdr-it-pg-src it_dry "DROP OWNED BY it_reader; DROP ROLE it_reader" >/dev/null
-  pg_q dbdr-it-pg-dst it_dry "DROP ROLE it_reader" >/dev/null
+  pg_q $IT_NAME-pg-src it_dry "DROP OWNED BY it_reader; DROP ROLE it_reader" >/dev/null
+  pg_q $IT_NAME-pg-dst it_dry "DROP OWNED BY it_reader; DROP ROLE it_reader" >/dev/null
 }
 
-# Issue #32: a pgvector column, with an index on it. dbdr does not dump
-# extensions (issue #23), so a schema restore into a database without
-# the extension is refused; with the extension created first, the schema
-# and the native data restore and the checksums match. The portable
-# format has no vector type: it is carried as text, which is said.
+# Issue #32: a pgvector column, with an index on it. The schema file
+# creates the extension (issue #23), whether or not the destination
+# database has it already, and the native data's checksums match. The
+# portable format has no vector type: the column is carried as text,
+# which the dump says.
 case_pg-vector() {
-  if [ "$(pg_q dbdr-it-pg-src postgres "SELECT count(*) FROM pg_available_extensions WHERE name = 'vector'")" != "1" ]; then
+  if [ "$(pg_q $IT_NAME-pg-src postgres "SELECT count(*) FROM pg_available_extensions WHERE name = 'vector'")" != "1" ]; then
     if [ "${IT_REQUIRE_VECTOR:-0}" = 1 ]; then echo "FAIL pg-vector: $PG_IMAGE has no pgvector" >&2; return 1; fi
     echo "skip pg-vector ($PG_IMAGE has no pgvector)"; return 0
   fi
   pg_fresh it_vec
-  pg_load dbdr-it-pg-src it_vec <<'SQL'
+  pg_load $IT_NAME-pg-src it_vec <<'SQL'
 CREATE EXTENSION vector;
 CREATE TABLE items (id int PRIMARY KEY, label text NOT NULL, emb vector(3) NOT NULL);
 CREATE INDEX items_emb_hnsw ON items USING hnsw (emb vector_l2_ops);
@@ -1580,33 +1610,396 @@ UNION ALL SELECT 'type ' || format_type(atttypid, atttypmod) FROM pg_attribute W
 UNION ALL SELECT 'index ' || indexdef FROM pg_indexes WHERE tablename = 'items'
 UNION ALL SELECT 'nearest ' || string_agg(id::text, ',') FROM (SELECT id FROM items ORDER BY emb <-> '[1,2,0]', id LIMIT 5) s
 ORDER BY 1"
-  local want; want="$(pg_q dbdr-it-pg-src it_vec "$q")"
+  local want; want="$(pg_q $IT_NAME-pg-src it_vec "$q")"
   [[ "$want" == *"type vector(3)"* ]] || { echo "FAIL pg-vector: fixture is not as expected" >&2; echo "$want" >&2; return 1; }
 
   dbdr_pg_src -db=it_vec --only=schema -o="$WORK/vec.sql" 2>"$WORK/vec.err"
-  grep -qF "extension (1): vector" "$WORK/vec.err" || { echo "FAIL pg-vector: the dump did not say the extension is left out" >&2; cat "$WORK/vec.err" >&2; return 1; }
+  grep -q '^CREATE EXTENSION IF NOT EXISTS "vector"' "$WORK/vec.sql" || { echo "FAIL pg-vector: the dump does not create the extension" >&2; grep -n EXTENSION "$WORK/vec.sql" >&2; return 1; }
   dbdr_pg_src -db=it_vec --only=data -fmt=native -o="$WORK/vec.zip"
 
-  expect_fail "pg-vector (schema restore without the extension)" 'type "vector" does not exist' \
-    restore_pg_dst -s="$WORK/vec.sql"
-  pg_q dbdr-it-pg-dst postgres "DROP DATABASE IF EXISTS it_vec WITH (FORCE)" >/dev/null
-  pg_q dbdr-it-pg-dst postgres "CREATE DATABASE it_vec" >/dev/null
-  pg_q dbdr-it-pg-dst it_vec "CREATE EXTENSION vector" >/dev/null
   restore_pg_dst -s="$WORK/vec.sql" -d="$WORK/vec.zip"
-  compare "pg-vector (native, extension created first)" "$want" "$(pg_q dbdr-it-pg-dst it_vec "$q")"
+  compare "pg-vector (native, the schema file creates the extension)" "$want" "$(pg_q $IT_NAME-pg-dst it_vec "$q")"
+  pg_q $IT_NAME-pg-dst postgres "DROP DATABASE it_vec WITH (FORCE)" >/dev/null
+  pg_q $IT_NAME-pg-dst postgres "CREATE DATABASE it_vec" >/dev/null
+  pg_q $IT_NAME-pg-dst it_vec "CREATE EXTENSION vector" >/dev/null
+  restore_pg_dst -s="$WORK/vec.sql" -d="$WORK/vec.zip"
+  compare "pg-vector (native, the extension is already there)" "$want" "$(pg_q $IT_NAME-pg-dst it_vec "$q")"
 
   # Portable: no vector type. The column arrives as text, and the dump says so.
   local pq="SELECT count(*) || ' ' || sum(hashtext(emb::text)::bigint) FROM items"
-  local pwant; pwant="$(pg_q dbdr-it-pg-src it_vec "$pq")"
+  local pwant; pwant="$(pg_q $IT_NAME-pg-src it_vec "$pq")"
   dbdr_pg_src -db=it_vec --only=schema -fmt=portable -o="$WORK/vec.dbschema" 2>"$WORK/vecp.err"
   grep -q 'column "emb" has type "vector(3)" with no recognized neutral equivalent, mapped to string' "$WORK/vecp.err" \
     || { echo "FAIL pg-vector: the portable dump did not say the column is carried as text" >&2; cat "$WORK/vecp.err" >&2; return 1; }
   dbdr_pg_src -db=it_vec --only=data -fmt=portable -o="$WORK/vec.dbdata"
-  pg_q dbdr-it-pg-dst postgres "DROP DATABASE it_vec WITH (FORCE)" >/dev/null
+  pg_q $IT_NAME-pg-dst postgres "DROP DATABASE it_vec WITH (FORCE)" >/dev/null
   restore_pg_dst -s="$WORK/vec.dbschema" -d="$WORK/vec.dbdata"
   expect_eq "pg-vector (portable: same values, as text)" "$pwant text" \
-    "$(pg_q dbdr-it-pg-dst it_vec "$pq") $(pg_q dbdr-it-pg-dst it_vec "SELECT format_type(atttypid, atttypmod) FROM pg_attribute WHERE attrelid = 'items'::regclass AND attname = 'emb'")"
+    "$(pg_q $IT_NAME-pg-dst it_vec "$pq") $(pg_q $IT_NAME-pg-dst it_vec "SELECT format_type(atttypid, atttypmod) FROM pg_attribute WHERE attrelid = 'items'::regclass AND attname = 'emb'")"
   echo "ok   pg-vector (portable: the column is carried as text, and the dump says so)"
+}
+
+# rc_is <label> <want status> <text the output must contain> <command...>
+rc_is() {
+  local label="$1" want="$2" needle="$3"; shift 3
+  local out rc=0
+  out="$("$@" 2>&1)" || rc=$?
+  if [ "$rc" != "$want" ]; then
+    echo "FAIL $label: exit status $rc, want $want:" >&2; echo "$out" | tail -6 >&2; return 1
+  fi
+  if [[ "$out" != *"$needle"* ]]; then
+    echo "FAIL $label: output does not mention [$needle]:" >&2; echo "$out" | tail -6 >&2; return 1
+  fi
+  echo "ok   $label (exit $rc: $needle)"
+}
+
+# pg_roles_fresh <role>... -- the roles, new, on both servers. A role
+# belongs to a server, not to a database, so no dump carries it.
+pg_roles_fresh() {
+  local c r
+  for c in $IT_NAME-pg-src $IT_NAME-pg-dst; do
+    for r in "$@"; do
+      pg_q "$c" postgres "DROP ROLE IF EXISTS $r" >/dev/null
+      pg_q "$c" postgres "CREATE ROLE $r LOGIN PASSWORD '$PASSWORD'" >/dev/null
+    done
+  done
+}
+
+# pg_done <database> <role>... -- drops both on both servers.
+pg_done() {
+  local db="$1" c r; shift
+  for c in $IT_NAME-pg-src $IT_NAME-pg-dst; do
+    pg_q "$c" postgres "DROP DATABASE IF EXISTS $db WITH (FORCE)" >/dev/null
+    for r in "$@"; do pg_q "$c" postgres "DROP ROLE IF EXISTS $r" >/dev/null; done
+  done
+}
+
+# pg_listing <container> <database> -- see scripts/pg-catalog-listing.sql.
+pg_listing() {
+  docker exec -i "$1" psql -X -q -v ON_ERROR_STOP=1 -U postgres -d "$2" -At < "$ROOT/scripts/pg-catalog-listing.sql"
+}
+
+# Issue #23: extensions, types, functions, standalone sequences,
+# triggers, row-level policies, owners and grants are dumped, in an order
+# the file applies in, and a restore gives a database whose catalog does
+# not differ from the source's.
+case_pg-objects() {
+  pg_done it_obj it_obj_owner it_obj_reader it_obj_writer
+  pg_fresh it_obj
+  pg_roles_fresh it_obj_owner it_obj_reader it_obj_writer
+  pg_load $IT_NAME-pg-src it_obj <<'SQL'
+CREATE EXTENSION citext;
+CREATE SCHEMA app;
+CREATE TYPE app.mood AS ENUM ('sad', 'ok', 'it''s; fine');
+CREATE DOMAIN posint AS int DEFAULT 1 CHECK (VALUE > 0);
+CREATE TYPE pair AS (a int, b app.mood);
+CREATE TYPE floatrange AS RANGE (SUBTYPE = float8, SUBTYPE_DIFF = float8mi);
+CREATE SEQUENCE ticket_seq START 100 INCREMENT 5 CACHE 10;
+CREATE SEQUENCE unused_seq MINVALUE 7 CYCLE;
+CREATE FUNCTION slug(t text) RETURNS text LANGUAGE sql IMMUTABLE AS $f$ SELECT lower(replace(t, ' ', '-')); $f$;
+CREATE FUNCTION touch() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  -- a semicolon in a comment; and in a string below
+  NEW.note := coalesce(NEW.note, '') || ';touched';
+  RETURN NEW;
+END;
+$$;
+CREATE FUNCTION slug_ok(t text) RETURNS boolean LANGUAGE sql IMMUTABLE AS 'SELECT slug(t) <> ''''';
+CREATE DOMAIN sluggable AS text CHECK (slug_ok(VALUE));
+CREATE TABLE app.accounts (
+  id int GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  email citext NOT NULL UNIQUE,
+  feeling app.mood DEFAULT 'ok',
+  qty posint,
+  p pair,
+  span floatrange,
+  ticket int DEFAULT nextval('ticket_seq'),
+  note sluggable,
+  owner_name text DEFAULT current_user,
+  slugged text GENERATED ALWAYS AS (slug(note)) STORED
+);
+CREATE FUNCTION app.label(app.accounts) RETURNS text LANGUAGE sql STABLE AS 'SELECT $1.email::text || '' ('' || $1.qty || '')''';
+CREATE FUNCTION clamp(a int) RETURNS int LANGUAGE sql IMMUTABLE BEGIN ATOMIC SELECT CASE WHEN a > 0 THEN a ELSE 0 END; END;
+CREATE PROCEDURE app.bump(n int) LANGUAGE plpgsql AS $$ BEGIN PERFORM n; END $$;
+CREATE AGGREGATE total(int) (SFUNC = int4pl, STYPE = int, INITCOND = '0');
+CREATE VIEW app.fine AS SELECT id, email, app.label(a) AS label FROM app.accounts a WHERE feeling = 'it''s; fine';
+CREATE VIEW app.mine WITH (security_invoker = true, security_barrier = true) AS SELECT id FROM app.accounts;
+ALTER TABLE app.accounts SET (fillfactor = 80);
+CREATE TRIGGER accounts_touch BEFORE INSERT ON app.accounts FOR EACH ROW EXECUTE FUNCTION touch();
+CREATE TRIGGER accounts_off AFTER DELETE ON app.accounts FOR EACH ROW EXECUTE FUNCTION touch();
+ALTER TABLE app.accounts DISABLE TRIGGER accounts_off;
+CREATE INDEX accounts_feeling ON app.accounts (feeling);
+ALTER TABLE app.accounts ENABLE ROW LEVEL SECURITY;
+CREATE POLICY own_rows ON app.accounts FOR SELECT TO it_obj_reader USING (owner_name = current_user);
+CREATE POLICY writers ON app.accounts AS RESTRICTIVE FOR INSERT TO it_obj_writer WITH CHECK (qty > 0);
+INSERT INTO app.accounts (email, feeling, qty, p, span, note)
+  SELECT 'U' || g || '@x.io', 'it''s; fine', g, ROW(g, 'sad')::pair, floatrange(g, g + 1), 'Note ' || g FROM generate_series(1, 500) g;
+ALTER SCHEMA app OWNER TO it_obj_owner;
+ALTER TABLE app.accounts OWNER TO it_obj_owner;
+ALTER FUNCTION slug(text) OWNER TO it_obj_owner;
+ALTER TYPE app.mood OWNER TO it_obj_owner;
+ALTER SEQUENCE ticket_seq OWNER TO it_obj_owner;
+GRANT USAGE ON SCHEMA app TO it_obj_reader, it_obj_writer;
+GRANT SELECT ON app.accounts TO it_obj_reader;
+GRANT INSERT, UPDATE (note) ON app.accounts TO it_obj_writer;
+GRANT SELECT ON app.accounts TO it_obj_writer WITH GRANT OPTION;
+GRANT USAGE ON SEQUENCE ticket_seq TO it_obj_writer;
+REVOKE EXECUTE ON FUNCTION slug(text) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION slug(text) TO it_obj_reader;
+REVOKE USAGE ON TYPE app.mood FROM PUBLIC;
+GRANT USAGE ON TYPE app.mood TO it_obj_reader;
+SQL
+  local rows="SELECT count(*) || ' ' || sum(hashtext(a::text)::bigint) FROM app.accounts a"
+  local want wantrows kind
+  want="$(pg_listing $IT_NAME-pg-src it_obj)"; wantrows="$(pg_q $IT_NAME-pg-src it_obj "$rows")"
+  for kind in "extension citext" "type app.mood" "type public.floatrange" "routine public.touch()" "routine public.total(integer)" \
+      "sequence public.ticket_seq" "last=never called" "trigger CREATE TRIGGER accounts_touch" "policy app.accounts.own_rows" \
+      "it_obj_writer:SELECT*" "it_obj_writer:UPDATE" "security_invoker=true" "fillfactor=80" "generated=s" "owner=it_obj_owner"; do
+    grep -qF -- "$kind" <<<"$want" || { echo "FAIL pg-objects: the fixture's listing lacks [$kind]" >&2; echo "$want" >&2; return 1; }
+  done
+
+  # --strict-schema: nothing this database has is left out.
+  dbdr_pg_src -db=it_obj --only=schema --strict-schema -o="$WORK/obj.sql"
+  dbdr_pg_src -db=it_obj --only=data -fmt=native -o="$WORK/obj.zip"
+  restore_pg_dst -s="$WORK/obj.sql" -d="$WORK/obj.zip"
+  compare "pg-objects (catalog of the restore against the source)" "$want" "$(pg_listing $IT_NAME-pg-dst it_obj)"
+  # The rows went through the source's trigger once; restored, they are
+  # the same rows, so the trigger did not fire again for them.
+  compare "pg-objects (the rows are the source's: no trigger fired on the load)" "$wantrows" "$(pg_q $IT_NAME-pg-dst it_obj "$rows")"
+  pg_q $IT_NAME-pg-dst it_obj "INSERT INTO app.accounts (email, qty, note) VALUES ('new@x.io', 1, 'New One')" >/dev/null
+  compare "pg-objects (the restored trigger and generated column work for a new row; citext compares)" "501 New One;touched new-one;touched" \
+    "$(pg_q $IT_NAME-pg-dst it_obj "SELECT id || ' ' || note || ' ' || slugged FROM app.accounts WHERE email = 'NEW@X.IO'")"
+
+  # A role the destination lacks is found before anything is changed.
+  pg_q $IT_NAME-pg-dst postgres "DROP DATABASE it_obj WITH (FORCE)" >/dev/null
+  pg_q $IT_NAME-pg-dst postgres "DROP ROLE it_obj_owner" >/dev/null
+  rc_is "pg-objects (a role the destination lacks)" 4 "the server has no role it_obj_owner" \
+    restore_pg_dst -s="$WORK/obj.sql" -d="$WORK/obj.zip"
+  expect_eq "pg-objects (the refused restore created no database)" "0" "$(pg_q $IT_NAME-pg-dst postgres "SELECT count(*) FROM pg_database WHERE datname = 'it_obj'")"
+  rc_is "pg-objects (dry run: the same role)" 4 "the server has no role it_obj_owner" restore_pg_dst -s="$WORK/obj.sql" -d="$WORK/obj.zip" --dry-run
+  rc_is "pg-objects (--no-owner alone: the grants still name it)" 4 "it_obj_owner" restore_pg_dst -s="$WORK/obj.sql" -d="$WORK/obj.zip" --no-owner
+  restore_pg_dst -s="$WORK/obj.sql" -d="$WORK/obj.zip" --no-owner --no-privileges
+  compare "pg-objects (--no-owner --no-privileges: the restoring login owns the table, no grant)" "postgres default $wantrows" \
+    "$(pg_q $IT_NAME-pg-dst it_obj "SELECT relowner::regrole || ' ' || coalesce(relacl::text, 'default') FROM pg_class WHERE oid = 'app.accounts'::regclass") $(pg_q $IT_NAME-pg-dst it_obj "$rows")"
+
+  # In two steps: what rows need and the rows, then the rest.
+  pg_q $IT_NAME-pg-dst postgres "DROP DATABASE it_obj WITH (FORCE)" >/dev/null
+  pg_q $IT_NAME-pg-dst postgres "CREATE ROLE it_obj_owner" >/dev/null
+  restore_pg_dst -s="$WORK/obj.sql" -d="$WORK/obj.zip" --section=pre-data
+  compare "pg-objects (--section=pre-data: rows, and no trigger, policy or index yet)" "500 0 0 0" \
+    "$(pg_q $IT_NAME-pg-dst it_obj "SELECT (SELECT count(*) FROM app.accounts) || ' ' || (SELECT count(*) FROM pg_trigger WHERE NOT tgisinternal) || ' ' || (SELECT count(*) FROM pg_policies) || ' ' || (SELECT count(*) FROM pg_indexes WHERE indexname = 'accounts_feeling')")"
+  restore_pg_dst -s="$WORK/obj.sql" --section=post-data
+  compare "pg-objects (then --section=post-data)" "$want" "$(pg_listing $IT_NAME-pg-dst it_obj)"
+  rc_is "pg-objects (--section=post-data with --data)" 2 "once the rows are loaded" restore_pg_dst -s="$WORK/obj.sql" -d="$WORK/obj.zip" --section=post-data
+
+  # With drop statements the file can be applied over itself.
+  dbdr_pg_src -db=it_obj --only=schema --add-drop-statement -o="$WORK/objdrop.sql"
+  restore_pg_dst -s="$WORK/objdrop.sql"
+  restore_pg_dst -s="$WORK/objdrop.sql" -d="$WORK/obj.zip"
+  compare "pg-objects (schema with drops, applied over the restore and again with the rows)" "$want" "$(pg_listing $IT_NAME-pg-dst it_obj)"
+  compare "pg-objects (rows after the second apply)" "$wantrows" "$(pg_q $IT_NAME-pg-dst it_obj "$rows")"
+  pg_done it_obj it_obj_owner it_obj_reader it_obj_writer
+}
+
+# Issue #24: rows are loaded before the foreign keys exist, so tables
+# that reference each other restore; triggers do not fire for loaded
+# rows; and a load names its columns, so it does not depend on the order
+# of the destination's.
+case_pg-load-order() {
+  # ---- two tables that reference each other, with rows
+  pg_fresh it_cyc
+  pg_load $IT_NAME-pg-src it_cyc <<'SQL'
+CREATE TABLE a (id int PRIMARY KEY, b_id int);
+CREATE TABLE b (id int PRIMARY KEY, a_id int NOT NULL REFERENCES a(id));
+INSERT INTO a SELECT g, NULL FROM generate_series(1, 3000) g;
+INSERT INTO b SELECT g, 3001 - g FROM generate_series(1, 3000) g;
+UPDATE a SET b_id = id;
+ALTER TABLE a ALTER COLUMN b_id SET NOT NULL;
+ALTER TABLE a ADD CONSTRAINT a_b_fk FOREIGN KEY (b_id) REFERENCES b(id);
+SQL
+  local q="SELECT (SELECT count(*) || ' ' || sum(b_id) FROM a) || ' ' || (SELECT count(*) || ' ' || sum(a_id) FROM b) || ' ' || (SELECT count(*) FROM pg_constraint WHERE contype = 'f' AND convalidated)"
+  local want; want="$(pg_q $IT_NAME-pg-src it_cyc "$q")"
+  dbdr_pg_src -db=it_cyc --only=schema -o="$WORK/cyc.sql"
+  dbdr_pg_src -db=it_cyc --only=data -fmt=native -o="$WORK/cyc.zip"
+  restore_pg_dst -s="$WORK/cyc.sql" -d="$WORK/cyc.zip"
+  compare "pg-load-order (two tables that reference each other, neither deferrable)" "$want" "$(pg_q $IT_NAME-pg-dst it_cyc "$q")"
+  expect_fail "pg-load-order (the foreign keys are enforced afterwards)" "violates foreign key" \
+    pg_q $IT_NAME-pg-dst it_cyc "INSERT INTO b VALUES (99999, 99999)"
+  # A load that fails leaves the rest of the schema unapplied, and says
+  # how to apply it.
+  pg_q $IT_NAME-pg-dst postgres "DROP DATABASE it_cyc WITH (FORCE)" >/dev/null
+  python3 - "$WORK/cyc.zip" "$WORK/cyc-bad.zip" <<'PY'
+import sys, zipfile
+src, dst = zipfile.ZipFile(sys.argv[1]), zipfile.ZipFile(sys.argv[2], "w", zipfile.ZIP_DEFLATED)
+dst.comment = src.comment
+for i in src.infolist():
+    data = src.read(i.filename)
+    dst.writestr(i, data[:len(data) // 2] if i.filename.endswith("b.native") else data)
+dst.close()
+PY
+  rc_is "pg-load-order (a failed load says what was not applied)" 1 "--section=post-data" restore_pg_dst -s="$WORK/cyc.sql" -d="$WORK/cyc-bad.zip"
+  pg_done it_cyc
+
+  # ---- triggers at the destination
+  pg_done it_trg it_trg_loader
+  pg_fresh it_trg
+  pg_roles_fresh it_trg_loader
+  pg_load $IT_NAME-pg-src it_trg <<'SQL'
+CREATE TABLE audit (n bigserial PRIMARY KEY, what text);
+CREATE TABLE orders (id int PRIMARY KEY, note text);
+CREATE TABLE ev (id int, at date, PRIMARY KEY (id, at)) PARTITION BY RANGE (at);
+CREATE TABLE ev_2025 PARTITION OF ev FOR VALUES FROM ('2025-01-01') TO ('2026-01-01');
+CREATE TABLE ev_2026 PARTITION OF ev FOR VALUES FROM ('2026-01-01') TO ('2027-01-01');
+CREATE TABLE ev_2027 PARTITION OF ev FOR VALUES FROM ('2027-01-01') TO ('2028-01-01');
+CREATE FUNCTION log_it() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  INSERT INTO audit (what) VALUES (TG_NAME);
+  RETURN NULL;
+END $$;
+CREATE TRIGGER orders_audit AFTER INSERT ON orders FOR EACH ROW EXECUTE FUNCTION log_it();
+CREATE TRIGGER orders_always AFTER INSERT ON orders FOR EACH ROW EXECUTE FUNCTION log_it();
+ALTER TABLE orders ENABLE ALWAYS TRIGGER orders_always;
+CREATE TRIGGER orders_replica AFTER INSERT ON orders FOR EACH ROW EXECUTE FUNCTION log_it();
+ALTER TABLE orders ENABLE REPLICA TRIGGER orders_replica;
+CREATE TRIGGER orders_off AFTER INSERT ON orders FOR EACH ROW EXECUTE FUNCTION log_it();
+ALTER TABLE orders DISABLE TRIGGER orders_off;
+CREATE TRIGGER orders_stmt AFTER INSERT ON orders FOR EACH STATEMENT EXECUTE FUNCTION log_it();
+CREATE TRIGGER ev_audit AFTER INSERT ON ev FOR EACH ROW EXECUTE FUNCTION log_it();
+ALTER TABLE ev_2027 DISABLE TRIGGER ev_audit;
+INSERT INTO orders SELECT g, 'n' || g FROM generate_series(1, 1000) g;
+INSERT INTO ev SELECT g, DATE '2025-06-01' + (g % 2) * 365 FROM generate_series(1, 400) g;
+SQL
+  local tq="SELECT (SELECT count(*) FROM audit) || ' ' || (SELECT count(*) FROM orders) || ' ' || (SELECT count(*) FROM ev)"
+  local sq="SELECT string_agg(tgrelid::regclass || '.' || tgname || '=' || tgenabled::text, ' ' ORDER BY tgrelid::regclass::text, tgname) FROM pg_trigger WHERE NOT tgisinternal"
+  local rows="2401 1000 400" # two triggers per order, one per event, one per statement
+  local states; states="$(pg_q $IT_NAME-pg-src it_trg "$sq")"
+  expect_eq "pg-load-order (fixture)" "$rows" "$(pg_q $IT_NAME-pg-src it_trg "$tq")"
+  [[ "$states" == *"ev_2027.ev_audit=D"* ]] || { echo "FAIL pg-load-order: fixture states: $states" >&2; return 1; }
+  dbdr_pg_src -db=it_trg --only=schema -o="$WORK/trg.sql"
+  dbdr_pg_src -db=it_trg --only=data -fmt=native -o="$WORK/trg.zip"
+  dbdr_pg_src -db=it_trg --only=data -fmt=portable -o="$WORK/trg.dbdata"
+
+  # Schema and rows in one run: the triggers are created after the rows.
+  restore_pg_dst -s="$WORK/trg.sql" -d="$WORK/trg.zip"
+  compare "pg-load-order (schema and rows in one run: no trigger wrote an audit row)" "$rows" "$(pg_q $IT_NAME-pg-dst it_trg "$tq")"
+  compare "pg-load-order (every trigger is back in the state it had)" "$states" "$(pg_q $IT_NAME-pg-dst it_trg "$sq")"
+
+  # Rows alone, into a schema whose triggers are already there.
+  local empty="TRUNCATE audit, orders, ev"
+  pg_q $IT_NAME-pg-dst it_trg "$empty" >/dev/null
+  restore_pg_dst -d="$WORK/trg.zip" 2>"$WORK/trg.err"
+  grep -q "trigger(s) switched off for the load" "$WORK/trg.err" || { echo "FAIL pg-load-order: the load did not say it switched triggers off" >&2; cat "$WORK/trg.err" >&2; return 1; }
+  compare "pg-load-order (native rows into existing triggers: none fired)" "$rows" "$(pg_q $IT_NAME-pg-dst it_trg "$tq")"
+  compare "pg-load-order (their states are as before the load)" "$states" "$(pg_q $IT_NAME-pg-dst it_trg "$sq")"
+  pg_q $IT_NAME-pg-dst it_trg "$empty" >/dev/null
+  restore_pg_dst -d="$WORK/trg.dbdata" -db=it_trg
+  compare "pg-load-order (portable rows, through the partitioned table: none fired)" "$rows" "$(pg_q $IT_NAME-pg-dst it_trg "$tq")"
+  compare "pg-load-order (their states are as before that load)" "$states" "$(pg_q $IT_NAME-pg-dst it_trg "$sq")"
+
+  # --fire-triggers: every loaded row fires them, as before.
+  pg_q $IT_NAME-pg-dst it_trg "$empty" >/dev/null
+  restore_pg_dst -d="$WORK/trg.zip" --fire-triggers
+  compare "pg-load-order (--fire-triggers: 2401 audit rows loaded and 2401 more written)" "4802 1000 400" "$(pg_q $IT_NAME-pg-dst it_trg "$tq")"
+
+  # A login that does not own the table cannot switch its triggers off.
+  pg_q $IT_NAME-pg-dst it_trg "$empty" >/dev/null
+  pg_q $IT_NAME-pg-dst it_trg "GRANT SELECT, INSERT ON audit, orders TO it_trg_loader" >/dev/null
+  pg_q $IT_NAME-pg-dst it_trg "GRANT USAGE ON SEQUENCE audit_n_seq TO it_trg_loader" >/dev/null
+  local as_loader=("$WORK/dbdr" restore -e=postgres -un=it_trg_loader -pn="$PG_DST" --tls=disable -d="$WORK/trg.zip" --include-table=orders)
+  rc_is "pg-load-order (a login that does not own the table)" 4 "may not switch them off" "${as_loader[@]}"
+  compare "pg-load-order (the refused load loaded nothing)" "0 0 0" "$(pg_q $IT_NAME-pg-dst it_trg "$tq")"
+  rc_is "pg-load-order (dry run: the same login)" 4 "cannot switch them off" "${as_loader[@]}" --dry-run
+  "${as_loader[@]}" --fire-triggers
+  compare "pg-load-order (the same login with --fire-triggers)" "2001 1000 0" "$(pg_q $IT_NAME-pg-dst it_trg "$tq")"
+  pg_done it_trg it_trg_loader
+
+  # ---- the destination's columns in another order
+  pg_fresh it_col
+  pg_load $IT_NAME-pg-src it_col <<'SQL'
+CREATE TABLE t (id int PRIMARY KEY, a text, b int, c int GENERATED ALWAYS AS (b * 2) STORED, d text);
+INSERT INTO t (id, a, b, d) SELECT g, 'a' || g, g * 10, 'd' || g FROM generate_series(1, 2000) g;
+SQL
+  local cq="SELECT count(*) || ' ' || sum(id) || ' ' || sum(b) || ' ' || sum(c) || ' ' || count(*) FILTER (WHERE a = 'a' || id AND d = 'd' || id) FROM t"
+  local cwant; cwant="$(pg_q $IT_NAME-pg-src it_col "$cq")"
+  dbdr_pg_src -db=it_col --only=data -fmt=native -o="$WORK/col.zip"
+  pg_q $IT_NAME-pg-dst postgres "CREATE DATABASE it_col" >/dev/null
+  pg_q $IT_NAME-pg-dst it_col "CREATE TABLE t (d text, extra text DEFAULT 'dflt', b int, c int GENERATED ALWAYS AS (b * 2) STORED, a text, id int PRIMARY KEY)" >/dev/null
+  restore_pg_dst -d="$WORK/col.zip" 2>"$WORK/col.err"
+  grep -q "the dump has no value for extra" "$WORK/col.err" || { echo "FAIL pg-load-order: the load did not say a column got its default" >&2; cat "$WORK/col.err" >&2; return 1; }
+  compare "pg-load-order (destination columns in another order, and one more, which got its default)" "$cwant 2000" \
+    "$(pg_q $IT_NAME-pg-dst it_col "$cq") $(pg_q $IT_NAME-pg-dst it_col "SELECT count(*) FROM t WHERE extra = 'dflt'")"
+
+  pg_q $IT_NAME-pg-dst it_col "DROP TABLE t" >/dev/null
+  pg_q $IT_NAME-pg-dst it_col "CREATE TABLE t (id int PRIMARY KEY, b int, c int, d text)" >/dev/null
+  rc_is "pg-load-order (a destination that lacks a column)" 4 "the destination table has no column a" restore_pg_dst -d="$WORK/col.zip"
+  expect_eq "pg-load-order (the refused load loaded nothing)" "0" "$(pg_q $IT_NAME-pg-dst it_col "SELECT count(*) FROM t")"
+
+  # An archive from a dbdr that recorded no column list loads by position.
+  python3 - "$WORK/col.zip" "$WORK/col-old.zip" <<'PY'
+import sys, zipfile
+src, dst = zipfile.ZipFile(sys.argv[1]), zipfile.ZipFile(sys.argv[2], "w", zipfile.ZIP_DEFLATED)
+dst.comment = src.comment
+assert "it_col/columns.json" in src.namelist(), "the archive has no column list"
+for i in src.infolist():
+    if not i.filename.endswith("columns.json"):
+        dst.writestr(i, src.read(i.filename))
+dst.close()
+PY
+  pg_q $IT_NAME-pg-dst it_col "DROP TABLE t" >/dev/null
+  pg_q $IT_NAME-pg-dst it_col "CREATE TABLE t (id int PRIMARY KEY, a text, b int, c int GENERATED ALWAYS AS (b * 2) STORED, d text)" >/dev/null
+  restore_pg_dst -d="$WORK/col-old.zip"
+  compare "pg-load-order (an archive with no column list still loads, by position)" "$cwant" "$(pg_q $IT_NAME-pg-dst it_col "$cq")"
+  pg_done it_col
+}
+
+# Bug 0019: a dump by a role that row-level security applies to is
+# refused, by table name and before anything is written, instead of
+# holding only the rows the policy lets the role see.
+case_pg-row-security() {
+  pg_done it_rls it_rls_dumper it_rls_owner
+  pg_fresh it_rls
+  pg_roles_fresh it_rls_dumper it_rls_owner
+  pg_load $IT_NAME-pg-src it_rls <<'SQL'
+CREATE TABLE accounts (id int PRIMARY KEY, tenant text NOT NULL, v int);
+CREATE TABLE plain (id int PRIMARY KEY, v text);
+INSERT INTO accounts SELECT g, CASE WHEN g % 4 = 0 THEN 'it_rls_dumper' ELSE 'other' END, g FROM generate_series(1, 1000) g;
+INSERT INTO plain SELECT g, 'p' || g FROM generate_series(1, 300) g;
+ALTER TABLE accounts ENABLE ROW LEVEL SECURITY;
+CREATE POLICY own ON accounts USING (tenant = current_user);
+ALTER TABLE accounts OWNER TO it_rls_owner;
+ALTER TABLE plain OWNER TO it_rls_owner;
+GRANT SELECT ON accounts, plain TO it_rls_dumper;
+SQL
+  expect_eq "pg-row-security (fixture: the role sees 250 of 1000 rows)" "250" \
+    "$(docker exec -e PGPASSWORD="$PASSWORD" $IT_NAME-pg-src psql -X -h 127.0.0.1 -U it_rls_dumper -d it_rls -Atc 'SELECT count(*) FROM accounts')"
+  local r="$WORK/rls"; rm -rf "$r"; mkdir -p "$r"
+  local as_dumper=("$WORK/dbdr" -e=postgres -un=it_rls_dumper -pn="$PG_SRC" --tls=disable -db=it_rls)
+  local as_owner=("$WORK/dbdr" -e=postgres -un=it_rls_owner -pn="$PG_SRC" --tls=disable -db=it_rls)
+  local tables='import json,sys; print(" ".join(sorted("%s=%d" % (t["name"].split(".")[-1], t["rows"]) for t in json.load(open(sys.argv[1]))["databases"][0]["tables"])))'
+
+  rc_is "pg-row-security (native dump by a role under a policy)" 4 "public.accounts" "${as_dumper[@]}" --only=data -fmt=native -o="$r/d.zip"
+  rc_is "pg-row-security (portable dump by the same role; it says what to do)" 4 "BYPASSRLS" "${as_dumper[@]}" --only=data -fmt=portable -o="$r/d.dbdata"
+  expect_eq "pg-row-security (a refused dump leaves no file and no manifest)" "" "$(ls "$r")"
+  rc_is "pg-row-security (dry run)" 4 "row-level security would filter" "${as_dumper[@]}" --only=data -fmt=native -o="$r/d.zip" --dry-run
+
+  "${as_dumper[@]}" --only=data -fmt=native --exclude-table=accounts -o="$r/rest.zip"
+  compare "pg-row-security (with the table left out, the rest is dumped)" "plain=300" "$(python3 -c "$tables" "$r/rest.zip.manifest.json")"
+  # A schema dump reads no row, so it is not refused.
+  "${as_dumper[@]}" --only=schema -o="$r/s.sql"
+  grep -q 'CREATE POLICY "own"' "$r/s.sql" || { echo "FAIL pg-row-security: the schema dump lacks the policy" >&2; return 1; }
+  "${as_owner[@]}" --only=data -fmt=native -o="$r/o.zip"
+  compare "pg-row-security (the owner's dump holds every row)" "accounts=1000 plain=300" "$(python3 -c "$tables" "$r/o.zip.manifest.json")"
+
+  pg_q $IT_NAME-pg-src it_rls "ALTER TABLE accounts FORCE ROW LEVEL SECURITY" >/dev/null
+  rc_is "pg-row-security (FORCE ROW LEVEL SECURITY: the owner is refused too)" 4 "public.accounts" "${as_owner[@]}" --only=data -fmt=native -o="$r/f.zip"
+  pg_q $IT_NAME-pg-src it_rls "ALTER TABLE accounts NO FORCE ROW LEVEL SECURITY" >/dev/null
+
+  # verify by the role under the policy: an error, not a count of the
+  # rows it may see. By the owner: it matches.
+  rc_is "pg-row-security (verify by the role under the policy)" 7 "row-level security" \
+    verify_ -e=postgres -un=it_rls_dumper -pn="$PG_SRC" --tls=disable "$r/o.zip.manifest.json"
+  verify_ -e=postgres -un=it_rls_owner -pn="$PG_SRC" --tls=disable "$r/o.zip.manifest.json"
+  pg_done it_rls it_rls_dumper it_rls_owner
 }
 
 # ---------------------------------------------------------------- main

@@ -2,9 +2,9 @@
 // dbdr's integration tests (scripts/integration.sh). It is a test tool:
 // it listens on 127.0.0.1 only and is never part of a dbdr release.
 //
-//	faultproxy -listen=39010 -upstream=39003 -mode=drop-reply
-//	faultproxy -listen=39010 -upstream=39003 -mode=cut-mid -after=20000000
-//	faultproxy -listen=39010 -upstream=39001 -mode=http10
+//	faultproxy -listen=19010 -upstream=19003 -mode=drop-reply
+//	faultproxy -listen=19010 -upstream=19003 -mode=cut-mid -after=20000000
+//	faultproxy -listen=19010 -upstream=19001 -mode=http10
 //
 // Modes:
 //

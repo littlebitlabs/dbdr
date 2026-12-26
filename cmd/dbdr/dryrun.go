@@ -314,7 +314,7 @@ func portableTableName(t schema.Table, engine config.DatabaseType) string {
 
 // dryRunRestore runs the preflight checks of a restore. The files have
 // already been opened and their format versions checked.
-func dryRunRestore(ctx context.Context, d dumper.Dumper, cfg *config.Config, rargs *restoreArgs, schemaStmts []string, portableSchema, portableData bool) error {
+func dryRunRestore(ctx context.Context, d dumper.Dumper, cfg *config.Config, rargs *restoreArgs, schemaStmts, roles, ownerRoles []string, portableSchema, portableData bool) error {
 	pf, ok := d.(dumper.Preflighter)
 	if !ok {
 		return fmt.Errorf("--dry-run is not supported for %s", cfg.DatabaseType)
@@ -327,6 +327,7 @@ func dryRunRestore(ctx context.Context, d dumper.Dumper, cfg *config.Config, rar
 		return err
 	}
 	for _, p := range plans {
+		p.Roles, p.OwnerRoles = roles, ownerRoles
 		checks, err := pf.PreflightRestore(ctx, cfg, p)
 		if err != nil {
 			return fmt.Errorf("database %q: %w", p.Database, err)

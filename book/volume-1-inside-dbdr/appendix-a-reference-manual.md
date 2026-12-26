@@ -103,6 +103,10 @@ Rules that `config.Parse` enforces:
 | `--database` | `-db` | the schema's name | destination database, created by a portable schema restore if it doesn't exist; required for a `.dbdata` given without a schema |
 | `--fetch-retries` | | `5` | |
 | `--append` | | off | load a native archive into tables that already hold rows |
+| `--section` | | all | Postgres: apply only `pre-data` or `post-data` of the schema file (`post-data` includes owners and grants; not with `--data`) |
+| `--no-owner` | | off | Postgres: leave out `ALTER ... OWNER TO`; the restoring login owns everything |
+| `--no-privileges` | `--no-acl` | off | Postgres: leave out `GRANT` and `REVOKE` |
+| `--fire-triggers` | | off | Postgres: load rows with the destination's triggers firing; by default they are switched off for the load |
 | `--include-table`, `--exclude-table` | | | as for a dump; on `--data` only |
 | `--dry-run` | | off | connect, change nothing, report whether the restore could run (login, version pair, grants, empty destination, ClickHouse free disk); exit 4 if a check fails |
 | `--result-json` | | | as for a dump |
@@ -158,10 +162,11 @@ file.
 | Materialized views | yes | `WITH NO DATA` | no data | **omitted** |
 | MV target tables' rows | yes, unless `--rebuild-mv-data` | n/a | yes, unless `--rebuild-mv-data` | yes |
 | Partitioned tables (PG) | n/a | parent with `PARTITION BY`, partitions attached | rows under the partitions only | one table, every row; partitions omitted |
-| Sequences | n/a | `CREATE` + `setval` | n/a | omitted |
+| Sequences, owned and standalone | n/a | `CREATE` + `setval` | n/a | omitted |
 | Constraints, indexes | in DDL | yes | n/a | `OrderKey` only, as a plain index |
 | Column comments | in DDL | not written | n/a | yes, plus origin marker |
-| Extensions, functions, triggers, standalone sequences, enum/domain/range/composite types, row-level policies, foreign tables, grants, owners (PG) | n/a | **not written**; listed by name at dump time and in the file's header; `--strict-schema` fails instead | n/a | **omitted** |
+| Extensions, functions, triggers, enum/domain/range/composite types, row-level policies, grants, owners (PG) | n/a | yes; roles themselves are not | n/a | **omitted** |
+| Rules, casts, operators, collations, statistics, event triggers, publications, foreign tables, default privileges, indexes on materialized views (PG) | n/a | **not written**; listed by name at dump time and in the file's header; `--strict-schema` fails instead | n/a | **omitted** |
 | Restorable into | same engine | same engine | same engine | any engine |
 
 ## A.8 SQL dump layout (ClickHouse)

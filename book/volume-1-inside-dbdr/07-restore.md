@@ -23,7 +23,7 @@ if rargs.SchemaPath != "" && rargs.DataPath != "" && portableSchema != portableD
 
 ```mermaid
 graph TD
-    S{"--schema"} -->|"*.sql"| E["readSQLStatements, then Exec each"]
+    S{"--schema"} -->|"*.sql"| E["splitSQL, then Exec each; Postgres post-data after the rows"]
     S -->|"*.dbschema"| A["ApplyPortableSchema"]
     D{"--data"} -->|"*.zip"| N["RestoreNative for each entry"]
     D -->|"*.dbdata"| L["LoadPortableData for each file"]
@@ -41,26 +41,23 @@ a structure that is already there.
 
 ## Replaying SQL
 
-`readSQLStatements` is deliberately simple:
+`splitSQL` (`cmd/dbdr/sqlsplit.go`) cuts a schema file into statements at
+each semicolon that ends one. It knows what a semicolon can sit inside
+without ending a statement: a string (with `''`, and with backslashes in
+ClickHouse and in `E'...'`), a quoted identifier, a dollar-quoted body,
+a comment, and the body of a `BEGIN ATOMIC` function. It is not a SQL
+parser; it reads what `dbdr` writes.
 
-```go
-for _, line := range strings.Split(string(raw), "\n") {
-    if strings.HasPrefix(strings.TrimSpace(line), "--") {
-        continue
-    }
-    kept = append(kept, line)
-}
-for _, part := range strings.Split(content, ";\n") {
-    ...
-}
-```
-
-It drops comment lines and splits on a semicolon at the end of a line.
-That is exactly what `dbdr` writes, so it works for files `dbdr` wrote.
-**It is not a SQL lexer.** A string literal or a view body containing
-`;` followed by a newline would be cut in two. Before you let this
-function read SQL that people wrote by hand, make it understand
-quotes.
+It also reads two kinds of comment line that a Postgres schema file
+carries. `-- dbdr:section <name>` opens a section: `pre-data`,
+`post-data`, `owners` or `grants`. `-- dbdr:role <section> <name>` names
+a role that section's statements mention. `sqlFile.plan` turns the
+sections into two lists: the statements to run before the rows are
+loaded, and the ones to run after. A foreign key or a trigger that does
+not exist yet cannot refuse a loaded row or fire for it. The roles are
+looked up on the server before the first statement runs
+(`dumper.RoleChecker`), because one that is missing would otherwise stop
+the restore after the rows are in.
 
 Each statement goes to `Exec`. For Postgres, `Exec` also follows the
 `CREATE DATABASE` lines, as described in
@@ -93,8 +90,16 @@ Three things happen before that loop.
   (`viewsToDetach`, a pure function of the server's views and the
   archive's entries).
 
-Both interfaces are optional, checked with a type assertion. A backend
-that has no need of them implements neither.
+These interfaces are optional, checked with a type assertion. A backend
+that has no need of them implements none.
+
+Postgres does its own preparation per table, inside `RestoreNative`
+(`internal/dumper/postgres/load.go`). `copyFromQueryFor` names the
+columns from the archive's `columns.json`, so a value goes to the column
+of its name and not of its position. `withTriggersOff` switches the
+table's user triggers off, loads, and switches them back on in one
+transaction. PostgreSQL's DDL is transactional, so there is no moment at
+which a crash would leave a trigger off.
 
 `e.file` is a `*zip.File`, and its `Open` method is already an opener
 of the right type.
@@ -212,9 +217,9 @@ have a very good reason:
 
 ## Exercises
 
-**Exercise 7-1.** Make `readSQLStatements` aware of quotes: single
-quotes with `''` escapes, double-quoted identifiers, backticks, and
-Postgres dollar quoting (`$$ ... $$`). Write the tests first.
+**Exercise 7-1.** Read the cases in `sqlsplit_test.go`, then find a
+statement PostgreSQL accepts that `splitSQL` cuts in the wrong place.
+Write the failing test first.
 
 **Exercise 7-2.** Add `--dry-run` to `restore`. It should print what
 would be executed and loaded (statements, entries, files and row

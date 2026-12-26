@@ -28,14 +28,29 @@ func createStatement(e *entity) string {
 	case kindTable:
 		return createTableStatement(e)
 	case kindView:
-		return fmt.Sprintf("CREATE VIEW %s AS\n%s", e.qualifiedName(), viewBody(e.ViewDef))
+		return fmt.Sprintf("CREATE VIEW %s%s AS\n%s", e.qualifiedName(), withOptions(e.Options), viewBody(e.ViewDef))
 	case kindMatview:
-		return fmt.Sprintf("CREATE MATERIALIZED VIEW %s AS\n%s\nWITH NO DATA", e.qualifiedName(), viewBody(e.ViewDef))
+		return fmt.Sprintf("CREATE MATERIALIZED VIEW %s%s AS\n%s\nWITH NO DATA", e.qualifiedName(), withOptions(e.Options), viewBody(e.ViewDef))
 	case kindSequence:
 		return createSequenceStatement(e)
 	default:
 		return ""
 	}
+}
+
+// withOptions is the WITH clause for a relation's options. A view's
+// matter for security: without security_invoker, a view reads its
+// tables with its owner's rights and past their row-level policies.
+func withOptions(options []string) string {
+	if len(options) == 0 {
+		return ""
+	}
+	parts := make([]string, len(options))
+	for i, o := range options {
+		name, value, _ := strings.Cut(o, "=")
+		parts[i] = quoteIdent(name) + "=" + quoteLiteral(value)
+	}
+	return " WITH (" + strings.Join(parts, ", ") + ")"
 }
 
 func createTableStatement(e *entity) string {
@@ -61,12 +76,28 @@ func createTableStatement(e *entity) string {
 	if e.PartitionKey != "" {
 		b.WriteString(" PARTITION BY " + e.PartitionKey)
 	}
+	b.WriteString(withOptions(e.Options))
 
-	for _, idx := range e.IndexDefs {
-		b.WriteString(";\n")
-		b.WriteString(idx)
+	if !e.indexesAfterData() {
+		for _, idx := range e.IndexDefs {
+			b.WriteString(";\n")
+			b.WriteString(idx)
+		}
 	}
 	return b.String()
+}
+
+// indexStatements returns the CREATE INDEX statements that run after
+// the rows are loaded, for tables in the given order (see
+// entity.indexesAfterData).
+func indexStatements(ordered []*entity) []string {
+	var out []string
+	for _, e := range ordered {
+		if e.indexesAfterData() {
+			out = append(out, e.IndexDefs...)
+		}
+	}
+	return out
 }
 
 func columnDDL(c column) string {
@@ -102,10 +133,18 @@ func createSequenceStatement(e *entity) string {
 	if e.SeqCycle {
 		cycle = " CYCLE"
 	}
+	if e.SeqCache > 1 {
+		cycle = fmt.Sprintf(" CACHE %d", e.SeqCache) + cycle
+	}
 	var b strings.Builder
-	fmt.Fprintf(&b, "CREATE SEQUENCE %s AS %s START WITH %d INCREMENT BY %d MINVALUE %d MAXVALUE %d%s;\n",
+	fmt.Fprintf(&b, "CREATE SEQUENCE %s AS %s START WITH %d INCREMENT BY %d MINVALUE %d MAXVALUE %d%s",
 		e.qualifiedName(), e.SeqDataType, e.SeqStart, e.SeqIncrement, e.SeqMin, e.SeqMax, cycle)
-	fmt.Fprintf(&b, "SELECT setval(%s, %d, true)", quoteLiteral(e.qualifiedName()), e.SeqLastValue)
+	if e.SeqNeverCalled {
+		// Nothing to restore: the first nextval() returns the start
+		// value, as it would have at the source.
+		return b.String()
+	}
+	fmt.Fprintf(&b, ";\nSELECT pg_catalog.setval(%s, %d, true)", quoteLiteral(e.qualifiedName()), e.SeqLastValue)
 	return b.String()
 }
 

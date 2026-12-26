@@ -57,6 +57,16 @@ type restoreArgs struct {
 	// Tables is --include-table / --exclude-table: which of the
 	// archive's tables are loaded.
 	Tables *tablefilter.Filter
+
+	// Section is --section: apply only that part of a sectioned schema
+	// file (pre-data or post-data); "" applies all of it.
+	Section string
+	// NoOwner and NoPrivileges leave the schema file's owner and grant
+	// statements out.
+	NoOwner      bool
+	NoPrivileges bool
+	// FireTriggers loads rows with the destination's triggers firing.
+	FireTriggers bool
 }
 
 func runRestore(args []string) error {
@@ -87,6 +97,7 @@ func runRestore(args []string) error {
 		FetchRetries: rargs.FetchRetries,
 		Database:     rargs.Database,
 		Tables:       rargs.Tables,
+		FireTriggers: rargs.FireTriggers,
 	}
 	rep := &report.Run{DbdrVersion: buildVersion(), Engine: string(rargs.DatabaseType), Started: time.Now().UTC()}
 	connCfg.Report = rep
@@ -113,14 +124,25 @@ func runRestore(args []string) error {
 	// live one, when the operator had asked for a copy beside it
 	// (bug 0015). Checked before anything is connected to or changed.
 	var schemaStmts []string
+	var sqlSchema *sqlFile
 	if rargs.SchemaPath != "" && !portableSchema {
-		schemaStmts, err = readSQLStatements(rargs.SchemaPath)
+		sqlSchema, err = readSQLFile(rargs.SchemaPath, rargs.DatabaseType)
 		if err != nil {
 			return fmt.Errorf("read %s: %w", rargs.SchemaPath, err)
 		}
+		schemaStmts = sqlSchema.texts()
 		if err := checkSchemaDatabase(rargs.Database, rargs.SchemaPath, schemaStmts); err != nil {
 			return err
 		}
+		if (rargs.Section != "" || rargs.NoOwner || rargs.NoPrivileges) && !sqlSchema.hasSections() {
+			return usageError(fmt.Errorf("--section, --no-owner and --no-privileges need a schema file that is in sections, and %s has none (it is a ClickHouse schema, or was written by a dbdr older than v0.15.1)", rargs.SchemaPath))
+		}
+	}
+	if (rargs.Section != "" || rargs.NoOwner || rargs.NoPrivileges) && sqlSchema == nil {
+		return usageError(fmt.Errorf("--section, --no-owner and --no-privileges apply to a same-engine schema file; pass one with --schema"))
+	}
+	if rargs.Section == sectionPostData && rargs.DataPath != "" {
+		return usageError(fmt.Errorf("--section=post-data applies what comes after the rows; run it without --data, once the rows are loaded"))
 	}
 
 	// A same-engine schema file is SQL text; dbdr applies it statement
@@ -155,8 +177,34 @@ func runRestore(args []string) error {
 	}
 	defer d.Close()
 
+	// The statements this run applies before the rows are loaded and
+	// after, and the roles they name.
+	var before, after []string
+	var schemaRoles, ownerRoles []string
+	if sqlSchema != nil {
+		before, after = sqlSchema.plan(rargs.Section, rargs.NoOwner, rargs.NoPrivileges)
+		schemaRoles = sqlSchema.rolesNeeded(rargs.Section, rargs.NoOwner, rargs.NoPrivileges)
+		if !rargs.NoOwner && rargs.Section != sectionPreData {
+			ownerRoles = sqlSchema.Roles[sectionOwners]
+		}
+	}
+
 	if rargs.DryRun {
-		return dryRunRestore(ctx, d, connCfg, rargs, schemaStmts, portableSchema, portableData)
+		return dryRunRestore(ctx, d, connCfg, rargs, schemaStmts, schemaRoles, ownerRoles, portableSchema, portableData)
+	}
+
+	// Roles belong to the server and no dump creates them. A schema
+	// file that names one the destination lacks would stop part of the
+	// way through, with the rows already loaded; found here, nothing
+	// has been changed yet.
+	if rc, ok := d.(dumper.RoleChecker); ok && len(schemaRoles) > 0 {
+		missing, notMember, err := rc.CheckRoles(ctx, schemaRoles, ownerRoles)
+		if err != nil {
+			return err
+		}
+		if err := rolesError(rargs.SchemaPath, missing, notMember); err != nil {
+			return err
+		}
 	}
 
 	var portableDB *schema.Database // set when --schema is a .dbschema; used to locate --data's per-table files below
@@ -180,10 +228,26 @@ func runRestore(args []string) error {
 			}
 			fmt.Fprintf(os.Stderr, "schema applied in %s\n", time.Since(start).Round(time.Millisecond))
 		} else {
-			if err := restoreSchema(ctx, d, rargs.SchemaPath, schemaStmts); err != nil {
+			if err := restoreSchema(ctx, d, rargs.SchemaPath, before, len(after)); err != nil {
 				return err
 			}
 		}
+	}
+	// What the schema file keeps for after the rows: indexes, foreign
+	// keys, triggers, policies, owners, grants. If the load fails they
+	// have not been applied, and the error says how to apply them.
+	afterRows := func() error {
+		if len(after) == 0 {
+			return nil
+		}
+		return restoreSchemaAfter(ctx, d, rargs.SchemaPath, after)
+	}
+	notApplied := func(err error) error {
+		if len(after) == 0 {
+			return err
+		}
+		return fmt.Errorf("%w\nThe %d statement(s) of %s that come after the rows (indexes, foreign keys, triggers, policies, owners, grants) were not applied. Once the rows are loaded (--data alone), apply them with: dbdr restore --schema=%s --section=post-data",
+			err, len(after), rargs.SchemaPath, rargs.SchemaPath)
 	}
 
 	if rargs.DataPath != "" {
@@ -197,7 +261,7 @@ func runRestore(args []string) error {
 			}
 			rargs.Tables.Reset()
 			if err := restorePortableData(ctx, d, connCfg, rargs.DataPath, tables); err != nil {
-				return err
+				return notApplied(err)
 			}
 			// With a schema file the patterns were checked against it
 			// before anything changed; without one, only the data can
@@ -207,7 +271,7 @@ func runRestore(args []string) error {
 			}
 		} else {
 			if err := restoreData(ctx, d, connCfg, rargs.DataPath, rargs.Database, rargs.Append); err != nil {
-				return err
+				return notApplied(err)
 			}
 		}
 	}
@@ -225,11 +289,28 @@ func runRestore(args []string) error {
 	// later --data-only invocation).
 	if rargs.DataPath != "" {
 		if err := d.Finalize(ctx, connCfg); err != nil {
-			return fmt.Errorf("finalize: %w", err)
+			return notApplied(fmt.Errorf("finalize: %w", err))
 		}
 	}
 
-	return nil
+	return afterRows()
+}
+
+// rolesError is the refusal of a restore whose schema file names roles
+// the destination cannot use.
+func rolesError(schemaPath string, missing, notMember []string) error {
+	if len(missing) == 0 && len(notMember) == 0 {
+		return nil
+	}
+	var why []string
+	if len(missing) > 0 {
+		why = append(why, fmt.Sprintf("the server has no role %s", strings.Join(missing, ", ")))
+	}
+	if len(notMember) > 0 {
+		why = append(why, fmt.Sprintf("this login is neither a superuser nor a member of %s, so it cannot make them the owner of anything", strings.Join(notMember, ", ")))
+	}
+	return exitcode.Wrap(exitcode.Refused, fmt.Errorf("%s names roles this restore cannot use: %s. Roles belong to the server and no dump creates them: create them first, or restore with --no-owner and/or --no-privileges to leave those statements out. Nothing was changed",
+		schemaPath, strings.Join(why, "; ")))
 }
 
 // createDatabaseRE matches the CREATE DATABASE statement a dbdr schema
@@ -272,15 +353,41 @@ func checkSchemaDatabase(database, schemaPath string, stmts []string) error {
 	return nil
 }
 
-func restoreSchema(ctx context.Context, d dumper.Dumper, schemaPath string, stmts []string) error {
-	fmt.Fprintf(os.Stderr, "applying schema from %s (%d statement(s))...\n", schemaPath, len(stmts))
+// restoreSchema applies the statements of a schema file that run before
+// any row is loaded. later is how many statements the same run applies
+// after the rows.
+func restoreSchema(ctx context.Context, d dumper.Dumper, schemaPath string, stmts []string, later int) error {
+	if later > 0 {
+		fmt.Fprintf(os.Stderr, "applying schema from %s (%d statement(s) now, %d after the rows)...\n", schemaPath, len(stmts), later)
+	} else {
+		fmt.Fprintf(os.Stderr, "applying schema from %s (%d statement(s))...\n", schemaPath, len(stmts))
+	}
 	start := time.Now()
-	for i, stmt := range stmts {
-		if err := d.Exec(ctx, stmt); err != nil {
-			return fmt.Errorf("%s: statement %d/%d: %w", schemaPath, i+1, len(stmts), err)
-		}
+	if err := execStatements(ctx, d, schemaPath, stmts); err != nil {
+		return err
 	}
 	fmt.Fprintf(os.Stderr, "schema applied in %s\n", time.Since(start).Round(time.Millisecond))
+	return nil
+}
+
+// restoreSchemaAfter applies the statements that run after the rows.
+func restoreSchemaAfter(ctx context.Context, d dumper.Dumper, schemaPath string, stmts []string) error {
+	fmt.Fprintf(os.Stderr, "applying the rest of %s (%d statement(s): indexes, foreign keys, triggers, policies, owners, grants)...\n", schemaPath, len(stmts))
+	start := time.Now()
+	if err := execStatements(ctx, d, schemaPath, stmts); err != nil {
+		return err
+	}
+	fmt.Fprintf(os.Stderr, "applied in %s\n", time.Since(start).Round(time.Millisecond))
+	return nil
+}
+
+func execStatements(ctx context.Context, d dumper.Dumper, schemaPath string, stmts []string) error {
+	for i, stmt := range stmts {
+		if err := d.Exec(ctx, stmt); err != nil {
+			first, _, _ := strings.Cut(stmt, "\n")
+			return fmt.Errorf("%s: statement %d/%d (%s): %w", schemaPath, i+1, len(stmts), first, err)
+		}
+	}
 	return nil
 }
 
@@ -349,8 +456,24 @@ func restoreData(ctx context.Context, d dumper.Dumper, cfg *config.Config, zipPa
 	if len(entries) == 0 {
 		return exitcode.Wrap(exitcode.Archive, fmt.Errorf("no <database>/<table>.native entries found in %s", zipPath))
 	}
+	archiveColumns, err := nativeColumnsFromZip(zr)
+	if err != nil {
+		return exitcode.Wrap(exitcode.Archive, fmt.Errorf("%s: %w", zipPath, err))
+	}
+	// Keyed by the database each entry is loaded into, which
+	// --database may have changed.
+	cfg.DumpColumns = map[string][]config.Column{}
+	archiveDB := make([]string, len(entries))
+	for i, e := range entries {
+		archiveDB[i] = e.Database
+	}
 	if err := retargetEntries(entries, database, zipPath); err != nil {
 		return err
+	}
+	for i, e := range entries {
+		if cols, ok := archiveColumns[archiveDB[i]+"/"+e.Table]; ok {
+			cfg.DumpColumns[e.Database+"/"+e.Table] = cols
+		}
 	}
 	// The whole archive, before --include-table/--exclude-table: the
 	// load guard below goes by what the archive holds, not by what this
@@ -644,6 +767,37 @@ type nativeEntry struct {
 	file     *zip.File
 }
 
+// nativeColumnsFromZip reads the column lists a native archive records
+// (one <database>/columns.json per database), keyed by
+// "<database>/<table>". An archive without any is from a dbdr that
+// recorded none, or from ClickHouse.
+func nativeColumnsFromZip(zr *zip.ReadCloser) (map[string][]config.Column, error) {
+	out := map[string][]config.Column{}
+	for _, f := range zr.File {
+		database, rest, ok := strings.Cut(f.Name, "/")
+		if !ok || rest != config.NativeColumnsEntry {
+			continue
+		}
+		r, err := f.Open()
+		if err != nil {
+			return nil, fmt.Errorf("open %s: %w", f.Name, err)
+		}
+		var cf config.NativeColumnsFile
+		err = json.NewDecoder(io.LimitReader(r, 64<<20)).Decode(&cf)
+		r.Close()
+		if err != nil {
+			return nil, fmt.Errorf("read %s: %w", f.Name, err)
+		}
+		if cf.Version != 1 {
+			return nil, fmt.Errorf("%s has version %d, and this dbdr reads version 1; use a newer dbdr", f.Name, cf.Version)
+		}
+		for table, cols := range cf.Tables {
+			out[database+"/"+table] = cols
+		}
+	}
+	return out, nil
+}
+
 // nativeEntriesFromZip finds every <database>/<table>.native entry in a
 // zip archive produced by `dbdr -do -fmt=native` (DumpNative writes
 // each dumpable table as one such entry, DEFLATE-compressed or stored
@@ -668,34 +822,18 @@ func nativeEntriesFromZip(zr *zip.ReadCloser) []nativeEntry {
 	return entries
 }
 
-// readSQLStatements reads a schema.sql produced by dbdr and splits it
-// into individual statements. dbdr always terminates a statement with
-// ";\n" and never emits multi-statement lines, so a straightforward split
-// on that boundary (after dropping full-line comments) is reliable for the
-// files this command is meant to consume -- it isn't a general SQL parser.
-func readSQLStatements(path string) ([]string, error) {
+// readSQLFile reads a same-engine schema file and cuts it into
+// statements (see splitSQL).
+func readSQLFile(path string, engine config.DatabaseType) (*sqlFile, error) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		return nil, err
 	}
-
-	var kept []string
-	for _, line := range strings.Split(string(raw), "\n") {
-		if strings.HasPrefix(strings.TrimSpace(line), "--") {
-			continue
-		}
-		kept = append(kept, line)
+	dialect := clickhouseDialect
+	if engine == config.Postgres {
+		dialect = postgresDialect
 	}
-	content := strings.Join(kept, "\n")
-
-	var stmts []string
-	for _, part := range strings.Split(content, ";\n") {
-		part = strings.TrimSpace(part)
-		if part != "" {
-			stmts = append(stmts, part)
-		}
-	}
-	return stmts, nil
+	return splitSQL(string(raw), dialect), nil
 }
 
 func parseRestoreArgs(args []string) (*restoreArgs, error) {
@@ -747,6 +885,14 @@ func parseRestoreArgs(args []string) (*restoreArgs, error) {
 	var appendRows bool
 	fs.BoolVar(&appendRows, "append", false, "Load a native --data archive into tables that already hold rows (refused without this)")
 
+	var section string
+	fs.StringVar(&section, "section", "", "postgres: apply only this part of --schema: pre-data (what rows need) or post-data (indexes, foreign keys, triggers, policies, owners, grants)")
+	var noOwner, noPrivileges, noACL, fireTriggers bool
+	fs.BoolVar(&noOwner, "no-owner", false, "postgres: leave out the schema file's ALTER ... OWNER TO statements; the login that restores owns everything")
+	fs.BoolVar(&noPrivileges, "no-privileges", false, "postgres: leave out the schema file's GRANT and REVOKE statements")
+	fs.BoolVar(&noACL, "no-acl", false, "Alias for --no-privileges")
+	fs.BoolVar(&fireTriggers, "fire-triggers", false, "postgres: load rows with the destination tables' triggers firing (by default they are switched off for the load)")
+
 	if len(args) == 0 {
 		fs.Usage()
 		return nil, flag.ErrHelp
@@ -765,6 +911,16 @@ func parseRestoreArgs(args []string) (*restoreArgs, error) {
 		FetchRetries: fetchRetries,
 		Append:       appendRows,
 		DryRun:       dryRun,
+		Section:      section,
+		NoOwner:      noOwner,
+		NoPrivileges: noPrivileges || noACL,
+		FireTriggers: fireTriggers,
+	}
+	if section != "" && section != sectionPreData && section != sectionPostData {
+		return nil, fmt.Errorf("--section must be %s or %s, got %q", sectionPreData, sectionPostData, section)
+	}
+	if ra.DatabaseType != config.Postgres && (section != "" || noOwner || ra.NoPrivileges || fireTriggers) {
+		return nil, fmt.Errorf("--section, --no-owner, --no-privileges and --fire-triggers are for --engine=postgres")
 	}
 	tables, terr := tableFilter()
 	if terr != nil {
@@ -880,6 +1036,19 @@ Flags:
                            Without it the restore stops before loading anything if
                            any destination table is not empty. With it, a table that
                            held rows is never retried after a network error
+  --section                Postgres: apply only this part of a schema.sql. pre-data is
+                           what rows need (types, functions, tables); post-data is
+                           the rest (indexes, foreign keys, triggers, policies,
+                           owners, grants), for after the rows are loaded. Without
+                           it a restore applies the first, loads --data, and applies
+                           the second
+  --no-owner               Postgres: leave out the ALTER ... OWNER TO statements; the
+                           login that restores owns everything
+  --no-privileges, --no-acl
+                           Postgres: leave out the GRANT and REVOKE statements
+  --fire-triggers          Postgres: load rows with the destination tables' triggers
+                           firing. By default they are switched off for the load,
+                           which takes the table's owner or a superuser
   --fetch-retries          Retry attempts per table on a network error (default 5).
                            A native load is retried only when the table was empty
                            before it, and is emptied again first

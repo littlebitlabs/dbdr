@@ -50,6 +50,11 @@ func (d *Dumper) ProfileTable(ctx context.Context, cfg *config.Config, database,
 	if err != nil {
 		return 0, "", err
 	}
+	// A count of the rows a policy lets this login see is not the
+	// table's count: refuse rather than report it (bug 0019).
+	if err := rowSecurityOff(ctx, conn); err != nil {
+		return 0, "", err
+	}
 	schema, name := splitTableName(table)
 	target := quoteIdent(schema) + "." + quoteIdent(name)
 
@@ -70,7 +75,7 @@ func (d *Dumper) ProfileTable(ctx context.Context, cfg *config.Config, database,
 	var rows int64
 	if !checksum {
 		err := conn.QueryRow(ctx, fmt.Sprintf("SELECT count(*) FROM %s", from)).Scan(&rows)
-		return rows, "", err
+		return rows, "", explainRowSecurity(err)
 	}
 
 	for _, s := range checksumSettings {
@@ -86,7 +91,7 @@ func (d *Dumper) ProfileTable(ctx context.Context, cfg *config.Config, database,
 	var sum string
 	q := fmt.Sprintf("SELECT count(*), coalesce(sum(hashtextextended(t::text, 0)::numeric), 0)::text FROM %s t", from)
 	if err := conn.QueryRow(ctx, q).Scan(&rows, &sum); err != nil {
-		return 0, "", err
+		return 0, "", explainRowSecurity(err)
 	}
 	return rows, "pg-hashtextextended-sum:" + sum, nil
 }

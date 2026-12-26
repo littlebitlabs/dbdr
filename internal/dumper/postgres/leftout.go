@@ -18,53 +18,65 @@ type leftOut struct {
 
 // leftOutQuery lists, by kind and name, what a schema dump leaves out
 // (issue #39). Objects that belong to an extension are not listed one by
-// one: the extension is. plpgsql is in every database and is not listed.
+// one: the extension is written, and creates them.
 //
-// Ownership is reported as the roles, other than the one dbdr connected
-// as, that own a relation: a restore creates every object as the role
-// that runs it.
+// Extensions, types, functions, triggers, standalone sequences, policies,
+// owners and grants used to be on this list and are now dumped (issue
+// #23). What is left is what dbdr still does not write.
 const leftOutQuery = `
 WITH ns AS (
 	SELECT oid, nspname FROM pg_namespace
 	WHERE nspname NOT IN ('pg_catalog', 'information_schema') AND nspname NOT LIKE 'pg\_%'
 )
-SELECT 'extension' AS kind, e.extname::text AS name
-FROM pg_extension e WHERE e.extname <> 'plpgsql'
-UNION ALL
-SELECT CASE p.prokind WHEN 'p' THEN 'procedure' WHEN 'a' THEN 'aggregate' ELSE 'function' END,
-       ns.nspname || '.' || p.proname || '(' || pg_get_function_identity_arguments(p.oid) || ')'
-FROM pg_proc p JOIN ns ON ns.oid = p.pronamespace
-WHERE NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_proc'::regclass AND d.objid = p.oid AND d.deptype = 'e')
-UNION ALL
-SELECT 'trigger', ns.nspname || '.' || c.relname || '.' || t.tgname
-FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid JOIN ns ON ns.oid = c.relnamespace
-WHERE NOT t.tgisinternal
-UNION ALL
-SELECT 'standalone sequence', ns.nspname || '.' || c.relname
-FROM pg_class c JOIN ns ON ns.oid = c.relnamespace
-WHERE c.relkind = 'S'
-  AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid AND d.deptype IN ('a', 'i', 'e'))
-UNION ALL
-SELECT CASE t.typtype WHEN 'e' THEN 'enum type' WHEN 'd' THEN 'domain' WHEN 'r' THEN 'range type' ELSE 'composite type' END,
-       ns.nspname || '.' || t.typname
-FROM pg_type t JOIN ns ON ns.oid = t.typnamespace
-WHERE (t.typtype IN ('e', 'd', 'r')
-       OR (t.typtype = 'c' AND EXISTS (SELECT 1 FROM pg_class c WHERE c.oid = t.typrelid AND c.relkind = 'c')))
-  AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_type'::regclass AND d.objid = t.oid AND d.deptype = 'e')
-UNION ALL
-SELECT 'row-level policy', ns.nspname || '.' || c.relname || '.' || p.polname
-FROM pg_policy p JOIN pg_class c ON c.oid = p.polrelid JOIN ns ON ns.oid = c.relnamespace
-UNION ALL
-SELECT 'foreign table', ns.nspname || '.' || c.relname
+SELECT 'foreign table' AS kind, ns.nspname || '.' || c.relname AS name
 FROM pg_class c JOIN ns ON ns.oid = c.relnamespace WHERE c.relkind = 'f'
 UNION ALL
-SELECT 'grants on', ns.nspname || '.' || c.relname
-FROM pg_class c JOIN ns ON ns.oid = c.relnamespace
-WHERE c.relkind IN ('r', 'p', 'v', 'm', 'S') AND c.relacl IS NOT NULL
+SELECT 'aggregate (ordered-set, moving, or with a sort operator)',
+       ns.nspname || '.' || p.proname || '(' || pg_get_function_identity_arguments(p.oid) || ')'
+FROM pg_aggregate a JOIN pg_proc p ON p.oid = a.aggfnoid JOIN ns ON ns.oid = p.pronamespace
+WHERE ` + unsupportedAggregate + `
+  AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_proc'::regclass AND d.objid = p.oid AND d.deptype = 'e')
 UNION ALL
-SELECT DISTINCT 'owner other than ' || current_user, pg_get_userbyid(c.relowner)::text
-FROM pg_class c JOIN ns ON ns.oid = c.relnamespace
-WHERE c.relkind IN ('r', 'p', 'v', 'm', 'S') AND pg_get_userbyid(c.relowner) <> current_user
+SELECT 'range type with a canonical function', ns.nspname || '.' || t.typname
+FROM pg_range r JOIN pg_type t ON t.oid = r.rngtypid JOIN ns ON ns.oid = t.typnamespace
+WHERE r.rngcanonical::oid <> 0
+  AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_type'::regclass AND d.objid = t.oid AND d.deptype = 'e')
+UNION ALL
+SELECT 'rule', ns.nspname || '.' || c.relname || '.' || r.rulename
+FROM pg_rewrite r JOIN pg_class c ON c.oid = r.ev_class JOIN ns ON ns.oid = c.relnamespace
+WHERE r.rulename <> '_RETURN'
+UNION ALL
+SELECT 'index on a materialized view', ns.nspname || '.' || i.relname
+FROM pg_index ix JOIN pg_class c ON c.oid = ix.indrelid AND c.relkind = 'm'
+JOIN pg_class i ON i.oid = ix.indexrelid JOIN ns ON ns.oid = c.relnamespace
+UNION ALL
+SELECT 'operator', ns.nspname || '.' || o.oprname
+FROM pg_operator o JOIN ns ON ns.oid = o.oprnamespace
+WHERE NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_operator'::regclass AND d.objid = o.oid AND d.deptype = 'e')
+UNION ALL
+SELECT 'cast', format_type(c.castsource, NULL) || ' AS ' || format_type(c.casttarget, NULL)
+FROM pg_cast c
+WHERE c.oid >= 16384
+  AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_cast'::regclass AND d.objid = c.oid AND d.deptype IN ('e', 'i'))
+UNION ALL
+SELECT 'collation', ns.nspname || '.' || co.collname
+FROM pg_collation co JOIN ns ON ns.oid = co.collnamespace
+WHERE NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_collation'::regclass AND d.objid = co.oid AND d.deptype = 'e')
+UNION ALL
+SELECT 'statistics object', ns.nspname || '.' || s.stxname
+FROM pg_statistic_ext s JOIN ns ON ns.oid = s.stxnamespace
+UNION ALL
+SELECT 'event trigger', e.evtname::text
+FROM pg_event_trigger e
+WHERE NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_event_trigger'::regclass AND d.objid = e.oid AND d.deptype = 'e')
+UNION ALL
+SELECT 'publication', p.pubname::text FROM pg_publication p
+UNION ALL
+SELECT 'foreign server', s.srvname::text FROM pg_foreign_server s
+WHERE NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_foreign_server'::regclass AND d.objid = s.oid AND d.deptype = 'e')
+UNION ALL
+SELECT 'default privileges', coalesce(n.nspname, '(every schema)') || ' for role ' || pg_get_userbyid(d.defaclrole)
+FROM pg_default_acl d LEFT JOIN pg_namespace n ON n.oid = d.defaclnamespace
 ORDER BY 1, 2`
 
 // introspectLeftOut returns what the database has that a schema dump

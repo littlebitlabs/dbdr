@@ -18,6 +18,7 @@ import (
 
 	"github.com/littlebitlabs/dbdr/internal/compress"
 	"github.com/littlebitlabs/dbdr/internal/config"
+	"github.com/littlebitlabs/dbdr/internal/exitcode"
 	"github.com/littlebitlabs/dbdr/internal/formatver"
 	"github.com/littlebitlabs/dbdr/internal/portable"
 	"github.com/littlebitlabs/dbdr/internal/schema"
@@ -142,6 +143,9 @@ func (d *Dumper) DumpPortableData(ctx context.Context, outputBase string, cfg *c
 		return nil, err
 	}
 	schemaTables := toSchemaTables(tables)
+	if err := checkRowSecurity(ctx, conn, cfg.Database, tables); err != nil {
+		return nil, err
+	}
 
 	outputBase = compress.EnsureExt(outputBase, ".dbdata")
 	chunkSize := cfg.FetchBatchSize
@@ -549,8 +553,14 @@ func (d *Dumper) LoadPortableData(ctx context.Context, cfg *config.Config, r io.
 			return converted, nil
 		})
 
-		_, err = conn.CopyFrom(ctx, pgx.Identifier{schemaName, tableName}, colNames, src)
+		err = withTriggersOff(ctx, conn, cfg, schemaName, tableName, func() error {
+			_, err := conn.CopyFrom(ctx, pgx.Identifier{schemaName, tableName}, colNames, src)
+			return err
+		})
 		if err != nil {
+			if exitcode.Of(err) == exitcode.Refused && readErr == nil {
+				return err
+			}
 			if readErr != nil {
 				return fmt.Errorf("postgres: load %s: %w", name, readErr)
 			}

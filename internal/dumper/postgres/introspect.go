@@ -52,6 +52,12 @@ func introspect(ctx context.Context, conn *pgx.Conn) ([]*entity, error) {
 	if err := introspectDependencies(ctx, conn, entities, oidByKey); err != nil {
 		return nil, err
 	}
+	for _, e := range entities {
+		e.createDeps = make(map[string]struct{}, len(e.dependsOn))
+		for dep := range e.dependsOn {
+			e.createDeps[dep] = struct{}{}
+		}
+	}
 	if err := introspectForeignKeyDependencies(ctx, conn, entities); err != nil {
 		return nil, err
 	}
@@ -68,7 +74,8 @@ func introspectRelations(ctx context.Context, conn *pgx.Conn) ([]*entity, map[st
 		SELECT n.nspname, c.relname, c.relkind, c.oid,
 		       CASE WHEN c.relkind = 'p' THEN pg_get_partkeydef(c.oid) ELSE '' END,
 		       c.relispartition,
-		       coalesce(pg_get_expr(c.relpartbound, c.oid), '')
+		       coalesce(pg_get_expr(c.relpartbound, c.oid), ''),
+		       coalesce(c.reloptions, '{}')
 		FROM pg_class c
 		JOIN pg_namespace n ON n.oid = c.relnamespace
 		WHERE c.relkind IN ('r', 'p', 'v', 'm')
@@ -85,7 +92,8 @@ func introspectRelations(ctx context.Context, conn *pgx.Conn) ([]*entity, map[st
 		var schema, name, relkind, partKey, partBound string
 		var oid uint32
 		var isPartition bool
-		if err := rows.Scan(&schema, &name, &relkind, &oid, &partKey, &isPartition, &partBound); err != nil {
+		var options []string
+		if err := rows.Scan(&schema, &name, &relkind, &oid, &partKey, &isPartition, &partBound, &options); err != nil {
 			return nil, nil, fmt.Errorf("scan pg_class row: %w", err)
 		}
 		if systemSchemas[schema] || isTempSchema(schema) {
@@ -102,7 +110,7 @@ func introspectRelations(ctx context.Context, conn *pgx.Conn) ([]*entity, map[st
 			kind = kindMatview
 		}
 
-		e := &entity{Schema: schema, Name: name, Kind: kind, PartitionKey: partKey}
+		e := &entity{Schema: schema, Name: name, Kind: kind, PartitionKey: partKey, Options: options}
 		if isPartition {
 			e.PartitionBound = partBound
 			partitions[e.key()] = true

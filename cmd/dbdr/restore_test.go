@@ -7,6 +7,8 @@ import (
 	"reflect"
 	"sort"
 	"testing"
+
+	"github.com/littlebitlabs/dbdr/internal/config"
 )
 
 func TestReadSQLStatements(t *testing.T) {
@@ -26,10 +28,11 @@ CREATE TABLE shop.customers (id UInt32) ENGINE = MergeTree ORDER BY id;
 		t.Fatal(err)
 	}
 
-	stmts, err := readSQLStatements(path)
+	f, err := readSQLFile(path, config.ClickHouse)
 	if err != nil {
-		t.Fatalf("readSQLStatements: %v", err)
+		t.Fatalf("readSQLFile: %v", err)
 	}
+	stmts := f.texts()
 	want := []string{
 		"CREATE DATABASE IF NOT EXISTS shop",
 		"CREATE TABLE shop.customers (id UInt32) ENGINE = MergeTree ORDER BY id",

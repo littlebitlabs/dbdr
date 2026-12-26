@@ -48,3 +48,5 @@ go.work.sum
 
 # The book's example database is a fixture, not a dump; keep it tracked.
 !book/volume-1-inside-dbdr/shop-database.sql
+# A query the integration harness runs, not a dump.
+!scripts/pg-catalog-listing.sql

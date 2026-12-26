@@ -146,7 +146,7 @@ func (c *Created) RemoveAll() error   // missing files are not an error
 | `dumpCombined`, `dumpSplit` | `main.go` | SQL dumps, one file or one file per database |
 | `dumpNative`, `dumpPortable` | `main.go` | native and portable dumps |
 | `runRestore`, `parseRestoreArgs` | `restore.go` | restore entry point and flags |
-| `readSQLStatements` | `restore.go` | split a `.sql` file into statements |
+| `splitSQL` | `sqlsplit.go` | split a `.sql` file into statements and sections |
 | `nativeEntriesFromZip` | `restore.go` | `<db>/<table>.native` entries |
 | `discoverPortableDataFiles` | `restore.go` | find base and per-table `.dbdata` files |
 | `runListDatabases` | `list_databases.go` | `list-databases` |
