@@ -40,7 +40,7 @@ tested). Each bug also has a GitHub issue.
 | 31 | [#52](https://github.com/littlebitlabs/dbdr/issues/52) | A portable dump of PostgreSQL changes `numeric` values of 20 digits and more | fixed (v0.23.2) | [research](0031-portable-decimals-inexact-research.md) | [design](0031-portable-decimals-inexact-design.md) |
 | 32 | [#57](https://github.com/littlebitlabs/dbdr/issues/57) | PostgreSQL: a schema dump also writes the views and tables of an extension, such as `pg_stat_statements`, and cannot be restored | fixed (v0.24.1) | [research](0032-extension-objects-research.md) | [design](0032-extension-objects-design.md) |
 | 33 | [#58](https://github.com/littlebitlabs/dbdr/issues/58) | PostgreSQL: large objects are in no dump. The columns that hold their numbers are, and point at nothing after a restore | fixed (v0.25.1) | [research](0033-large-objects-research.md) | [design](0033-large-objects-design.md) |
-| 34 | - | PostgreSQL: a table load whose line is cut hangs, and one that is run again can double its rows, also on ClickHouse | fixed (v0.25.1) | [research](0034-interrupted-table-load-research.md) | [design](0034-interrupted-table-load-design.md) |
+| 34 | [#59](https://github.com/littlebitlabs/dbdr/issues/59) | PostgreSQL: a table load whose line is cut hangs, and one that is run again can double its rows, also on ClickHouse | fixed (v0.25.1) | [research](0034-interrupted-table-load-research.md) | [design](0034-interrupted-table-load-design.md) |
 
 Bugs 1 to 4 were found on 2026-11-27, while every transcript in the
 `book/` was checked against real ClickHouse 26.6 and Postgres 16
