@@ -53,7 +53,7 @@ func TestCheckFormatVersions_Accepts(t *testing.T) {
 			writeFile(t, "b.dbdata", append([]byte("DBDR"), 1, 2, 'v', '1', 0))},
 		"sql schema only": {writeFile(t, "s.sql", []byte("CREATE DATABASE x;")), ""},
 	} {
-		if err := newDumpFiles(nil).checkFormatVersions(tc.schema, tc.data); err != nil {
+		if err := newDumpFiles(nil).checkFormatVersions(tc.schema, tc.data, nil); err != nil {
 			t.Errorf("%s: %v", name, err)
 		}
 	}
@@ -65,7 +65,7 @@ func TestCheckFormatVersions_RefusesNewer(t *testing.T) {
 		"dbschema": {writeFile(t, "a.dbschema", []byte(`{"format_version":99,"dbdr_version":"v9.9.9","Name":"shop","Tables":[]}`)), ""},
 		"dbdata":   {"", writeFile(t, "a.dbdata", append([]byte("DBDR"), 99, 6, 'v', '9', '.', '9', '.', '9', 0))},
 	} {
-		err := newDumpFiles(nil).checkFormatVersions(tc.schema, tc.data)
+		err := newDumpFiles(nil).checkFormatVersions(tc.schema, tc.data, nil)
 		if err == nil {
 			t.Errorf("%s: a file of format version 99 was accepted", name)
 			continue

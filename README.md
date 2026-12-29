@@ -397,7 +397,8 @@ Every dump writes a manifest beside its output, named after `--output`:
 `shop.sql.manifest.json`). It is one manifest per run: a run of several
 databases lists the files and tables of all of them. It is written
 last, when every file is complete, and it is readable by its owner
-only. A dump that fails writes none.
+only. A dump that fails writes none. Keep it beside the files: a restore
+of a portable dump reads it to notice a file that is missing.
 
 ```json
 {
@@ -590,7 +591,7 @@ error.
 | 3 | `connect` | the server could not be reached, or refused the login. Nothing was read or written |
 | 4 | `refused` | dbdr declined before changing anything: the destination already holds rows, a `--require-table` table is not visible, `--strict-schema` found objects it does not write, a table pattern matches nothing, a `--dry-run` check failed |
 | 5 | `connection_lost` | an open connection broke during the run, beyond what the retries could repair |
-| 6 | `archive` | a dump file cannot be read: truncated, corrupt, not a dbdr file, of a newer format version, or encrypted to another key |
+| 6 | `archive` | a dump file cannot be read: truncated, corrupt, not a dbdr file, of a newer format version, or encrypted to another key; or a file of a portable dump is missing |
 | 7 | `verify_failed` | `dbdr verify` found a difference |
 
 A class keeps its number across releases; a new class gets a new
@@ -1238,10 +1239,29 @@ This bounds two different risks at once: a single huge table is never one
 unbroken multi-hour query (a transient failure only costs that table's
 progress, not the whole database's), and it's never one huge file that
 has to move across the dump → transport → restore workflow whole.
-`dbdr restore` doesn't need to know this happened -- point `--data` at
-the grouped file (or the base path) and every matching per-table file is
-discovered and loaded automatically by naming convention, whether or not
-`--schema` is also given.
+You don't need to name the files at restore time -- point `--data` at
+the grouped file (or the base path) and the per-table files beside it are
+found and loaded, whether or not `--schema` is also given.
+
+**A lost file ends the restore before it starts.** Before it connects,
+`dbdr restore` works out which files the dump should have, and exits with
+status 6 if one it needs is missing (`--dry-run` too). It goes by the
+best list there is:
+
+- **The manifest beside the dump** (`<--data>.manifest.json`, or that of
+  the run if it dumped several databases). Keep it with the files. A file
+  that has a fitting name but is not in the manifest, such as one left
+  from an earlier dump, is not loaded, and that is said on standard error.
+- **Without a manifest, the tables of `--schema`.** Each needs a file of
+  its own or a section in the grouped file. If the data was dumped without
+  some of the tables on purpose, restore with `--schema` alone, and then
+  with `--data` alone.
+- **With neither**, a missing file cannot be noticed. A note says so.
+
+A table left out with `--include-table`/`--exclude-table` is not missed.
+Sizes and checksums are not compared; that is what
+[`dbdr verify`](#dbdr-verify) does. The manifest is not signed, so none of
+this protects against someone who can change the dump's directory.
 
 **Origin-type markers keep a lossy mapping round-trip-exact.** Some
 source types (`UInt64`, `UInt16`, ...) have no matching type on the

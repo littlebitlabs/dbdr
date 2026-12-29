@@ -127,8 +127,22 @@ A portable data dump may be several files: the base `.dbdata`, plus one
 1. If the base file exists, it comes first.
 2. If a `.dbschema` was given, it looks for `<base>_<table>.dbdata` for
    each table the schema names. This is exact.
-3. Otherwise it globs `<base>_*.dbdata`. This is a best guess, and the
-   reason a paired schema is the better choice.
+3. Otherwise it globs `<base>_*.dbdata`. This is a best guess.
+
+Names say what is there, not what should be. A file lost on the way
+would be one match fewer, and a file left from an earlier dump one more.
+So `locatePortableData` compares the result with a list, before the
+server is connected to:
+
+1. The manifest beside the dump. A file it lists that holds a table to be
+   loaded must be there, or the restore ends with exit status 6. A file
+   it does not list is left alone, with a note.
+2. Without a manifest, the schema. Each of its tables must have its own
+   file or a section in the grouped one. The dump writes a section for an
+   empty table too, so a table with neither has lost its data.
+3. With neither, there is nothing to compare with, and a note says so.
+
+The check, the dry run and the load all use this one result.
 
 Each file goes to `LoadPortableData`, which reads table headers and
 rows from the stream and streams them into the destination's bulk

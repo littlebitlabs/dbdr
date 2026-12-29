@@ -190,7 +190,7 @@ func runRestore(args []string) (err error) {
 	// Every file is asked for its format version before the server is
 	// connected to: a file from a newer dbdr is refused while nothing
 	// has been changed yet (issue #33).
-	if err := files.checkFormatVersions(rargs.SchemaPath, rargs.DataPath); err != nil {
+	if err := files.checkFormatVersions(rargs.SchemaPath, rargs.DataPath, rargs.Tables); err != nil {
 		return exitcode.Wrap(exitcode.Archive, err)
 	}
 	// So is a chain of increments that is not whole (issue #35).
@@ -262,7 +262,6 @@ func runRestore(args []string) (err error) {
 		}()
 	}
 
-	var portableDB *schema.Database // set when --schema is a .dbschema; used to locate --data's per-table files below
 	if rargs.SchemaPath != "" {
 		if portableSchema {
 			db, err := files.loadPortableSchema(rargs.SchemaPath)
@@ -272,7 +271,6 @@ func runRestore(args []string) (err error) {
 			if err := filterPortableSchema(db, rargs.Tables, rargs.SchemaPath); err != nil {
 				return err
 			}
-			portableDB = db
 			if connCfg.Database == "" {
 				connCfg.Database = db.Name
 			}
@@ -310,12 +308,8 @@ func runRestore(args []string) (err error) {
 			if connCfg.Database == "" {
 				return usageError(fmt.Errorf("--database (or -db) is required to load %s without a paired --schema", rargs.DataPath))
 			}
-			var tables []schema.Table
-			if portableDB != nil {
-				tables = portableDB.Tables
-			}
 			rargs.Tables.Reset()
-			if err := restorePortableData(ctx, d, connCfg, files, rargs.DataPath, tables); err != nil {
+			if err := restorePortableData(ctx, d, connCfg, files); err != nil {
 				return notApplied(err)
 			}
 			// With a schema file the patterns were checked against it
@@ -717,25 +711,25 @@ func filterPortableSchema(db *schema.Database, f *tablefilter.Filter, path strin
 // checkFormatVersions refuses a restore if any of its files has a format
 // version this dbdr does not know. It reads only each file's stamp: the
 // .dbschema's two fields, the native archive's zip comment, and the
-// header of every .dbdata file the restore would load.
-func (fs *dumpFiles) checkFormatVersions(schemaPath, dataPath string) error {
-	var tables []schema.Table
+// header of every .dbdata file the restore would load. Those files are
+// located here, once, for everything that follows.
+func (fs *dumpFiles) checkFormatVersions(schemaPath, dataPath string, f *tablefilter.Filter) error {
+	var db *schema.Database
 	if isPortableSchema(schemaPath) {
-		db, err := fs.loadPortableSchema(schemaPath)
-		if err != nil {
+		var err error
+		if db, err = fs.loadPortableSchema(schemaPath); err != nil {
 			return err
 		}
-		tables = db.Tables
 	}
 	switch {
 	case dataPath == "":
 		return nil
 	case isPortableData(dataPath):
-		files, err := discoverPortableDataFiles(dataPath, tables)
-		if err != nil {
-			return fmt.Errorf("locate portable data files for %s: %w", dataPath, err)
+		var err error
+		if fs.rows, err = fs.locatePortableData(dataPath, db, f); err != nil {
+			return err
 		}
-		for _, path := range files {
+		for _, path := range fs.rows {
 			if err := fs.checkPortableDataVersion(path); err != nil {
 				return err
 			}
@@ -796,24 +790,16 @@ func (fs *dumpFiles) loadPortableSchema(path string) (*schema.Database, error) {
 	return &db, nil
 }
 
-// restorePortableData loads every .dbdata file belonging to dataPath
-// (see discoverPortableDataFiles) via the destination backend's own
+// restorePortableData loads every .dbdata file of the dump (see
+// locatePortableData) via the destination backend's own
 // bulk-insert API (LoadPortableData) -- not SQL text. A large table's
 // data lives in its own "<base>_<table>.dbdata" alongside the grouped
-// file dataPath itself names, so a single dbdr.DumpPortableData
+// file --data itself names, so a single dbdr.DumpPortableData
 // invocation can produce several files that all need loading here.
-func restorePortableData(ctx context.Context, d dumper.Dumper, cfg *config.Config, fs *dumpFiles, dataPath string, tables []schema.Table) error {
-	files, err := discoverPortableDataFiles(dataPath, tables)
-	if err != nil {
-		return fmt.Errorf("locate portable data files for %s: %w", dataPath, err)
-	}
-	if len(files) == 0 {
-		return fmt.Errorf("no portable data file found at or named after %s", dataPath)
-	}
-
-	fmt.Fprintf(os.Stderr, "loading portable data (%d file(s)) for database %q...\n", len(files), cfg.Database)
+func restorePortableData(ctx context.Context, d dumper.Dumper, cfg *config.Config, fs *dumpFiles) error {
+	fmt.Fprintf(os.Stderr, "loading portable data (%d file(s)) for database %q...\n", len(fs.rows), cfg.Database)
 	start := time.Now()
-	for _, path := range files {
+	for _, path := range fs.rows {
 		if err := loadOnePortableDataFile(ctx, d, cfg, fs, path); err != nil {
 			return err
 		}
@@ -835,8 +821,8 @@ func loadOnePortableDataFile(ctx context.Context, d dumper.Dumper, cfg *config.C
 	return nil
 }
 
-// discoverPortableDataFiles finds every .dbdata file DumpPortableData
-// may have written for one database dump: the grouped file at dataPath
+// discoverPortableDataFiles finds, by name alone, every .dbdata file
+// DumpPortableData may have written for one database dump: the grouped file at dataPath
 // itself (small tables' rows all in one file, per DumpPortableData's
 // doc) plus, for any table that was too large to fit in that group, its
 // own "<base>_<table>.dbdata" alongside it. When tables (the parsed
@@ -1151,9 +1137,11 @@ need to match whatever engine the dump was taken from.
 A portable dump's --data may be more than one file: DumpPortableData groups
 small tables into one file at the given path and splits any table over
 --fetch-batch-size into its own "<base>_<table>.dbdata" alongside it. Point
---data at the base path (or the grouped file itself) and every matching
-per-table file is discovered and loaded automatically -- nothing else to
-pass.
+--data at the base path (or the grouped file itself) and the per-table files
+beside it are found and loaded -- nothing else to pass. If one is missing,
+the restore stops before it connects, with exit status 6. It goes by the
+dump's manifest (keep it beside the files), or else by the tables of --schema;
+with neither it cannot tell, and says so.
 
 Password: never a flag, never visible in `+"`ps`"+` or shell history. Checked in
 order -- the file named by --password-file (one line, readable by its owner

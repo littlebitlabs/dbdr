@@ -2,8 +2,9 @@
 
 Research: [0020 research](0020-portable-restore-missing-file-research.md).
 Issue: [#45](https://github.com/littlebitlabs/dbdr/issues/45).
-**Not approved yet; nothing is implemented.** Three decisions for the
-reviewer are marked below.
+**Approved on 2026-12-29** with the recommended option of each of the
+three decisions marked below, and implemented the same day; see "As
+implemented" at the end.
 
 ## Fix: know which files belong to the dump, and check before connecting
 
@@ -165,3 +166,27 @@ error.
 - Book, Volume I, chapter 7, "Loading portable data".
 - Release note: a restore that used to exit 0 can now exit 6, and case 1
   of the decisions, if (a) is chosen.
+
+## As implemented
+
+`locatePortableData` in `cmd/dbdr/portablefiles.go`. It runs once, where
+the format versions are checked, and the load, the dry run and `--resume`
+use its result. It works the same for `s3://`. Differences from the text
+above:
+
+- **Which manifest.** The directory is not listed. A run of several
+  databases names its files `<output>_<database>`, so a manifest is also
+  looked for under what is left of the `--data` name before each `_`. If
+  two fit, the newer one is used: it is of the run that wrote the files
+  last. One under a shorter name that cannot be read ends the restore only
+  if no other fits.
+- **`--data` names the run, not a database** (`d.dbdata` of a run that
+  wrote `d_shop.dbdata` and `d_eu.dbdata`): refused, naming the files. It
+  used to load the files of all of them into one database.
+- **Renamed files.** If the manifest lists a file that no table of the
+  dump can have written under this name, the restore is refused. Its own
+  files would otherwise all look like leftovers.
+- **A table of the manifest that `--schema` does not have** is not
+  required, and its own file is not loaded, as before.
+- The restore does not check that a table has a section in the grouped
+  file when the manifest says that it should; the dump wrote both.

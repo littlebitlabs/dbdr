@@ -24,6 +24,7 @@
 #        pg-partitions                                 (bug 0016)
 #        pg-generated                                  (bug 0017)
 #        pg-fk-cycle                                   (bug 0018)
+#        portable-missing-file                         (bug 0020)
 #   and one per feature:
 #        pg-password-file                              (issue #26)
 #        pg-left-out                                   (issue #39)
@@ -90,7 +91,7 @@ CASES=()
 for arg in "$@"; do
   case "$arg" in
     --keep) KEEP=1 ;;
-    -h|--help) sed -n '2,67p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,65p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) CASES+=("$arg") ;;
   esac
 done
@@ -99,7 +100,8 @@ ALL_CASES=(ch-sql ch-native ch-portable-ch ch-portable-pg pg-native pg-portable-
   ch-mv-history ch-restore-beside pg-restore-beside pg-partitions
   pg-generated pg-fk-cycle pg-password-file pg-left-out ch-writes-during-dump table-filter pg-snapshot manifest-verify exit-codes dry-run
   pg-objects pg-load-order pg-row-security load-limits pg-vector ch-encrypt pg-encrypt
-  s3-formats s3-failures resume-dump resume-restore ch-incremental pg-incremental)
+  s3-formats s3-failures resume-dump resume-restore ch-incremental pg-incremental
+  portable-missing-file)
 [ ${#CASES[@]} -eq 0 ] && CASES=("${ALL_CASES[@]}")
 for c in "${CASES[@]}"; do
   [[ " ${ALL_CASES[*]} " == *" $c "* ]] || { echo "unknown case: $c" >&2; exit 2; }
@@ -2712,7 +2714,7 @@ case_resume-restore() {
   local t; t="$(res_state "$st" "list(s['finished_tables'])[0].split('/')[1]")"
   pg_q $IT_NAME-pg-dst it_res "DELETE FROM $t WHERE id = 5" >/dev/null
   rc_is "resume-restore (a finished table was changed)" 4 "something else changed it" "${cmd[@]}" -d="$d/p.dbdata"
-  cp "$d/p.dbdata" "$WORK/res-other.dbdata"
+  local f; for f in "$d"/p*.dbdata; do cp "$f" "$WORK/res-other${f#"$d/p"}"; done # all of its files (bug 0020)
   rc_is "resume-restore (another dump)" 4 "started differently" "${cmd[@]}" -d="$WORK/res-other.dbdata"
   rm -f "$st"; res_drop_dst
   pg_q $IT_NAME-pg-dst postgres "CREATE DATABASE it_res" >/dev/null
@@ -2961,6 +2963,104 @@ SQL
   rc_is "pg-incremental (encrypted, verify)" 0 "checksum as recorded" verify_ "$d/e1.zip.manifest.json" "${key[@]}" -un=postgres -pn="$PG_DST" --tls=disable
   [ ! -e "$d/x.zip" ] && [ ! -e "$d/x.zip.enc" ] || { echo "FAIL pg-incremental: a refused dump wrote a file" >&2; return 1; }
   pg_done it_inc
+}
+
+# Bug 0020: a portable restore must notice that a file of the dump is
+# missing, before it changes anything, and must not load a file that is
+# not part of the dump.
+pmf_totals() { # pmf_totals ch|pg <container> <database>
+  local t
+  for t in small nothing orders events; do
+    if [ "$1" = ch ]; then ch_q "$2" "SELECT '$t', count(), sum(id) FROM $3.$t"
+    else pg_q "$2" "$3" "SELECT '$t', count(*), coalesce(sum(id), 0) FROM $t" | tr '|' '\t'; fi
+  done
+}
+pmf_drop() { # pmf_drop ch|pg -- the destination database
+  if [ "$1" = ch ]; then ch_q $IT_NAME-ch-dst "DROP DATABASE IF EXISTS it_pmf SYNC"
+  else pg_q $IT_NAME-pg-dst postgres "DROP DATABASE IF EXISTS it_pmf WITH (FORCE)" >/dev/null; fi
+}
+pmf_there() { # is the destination database there: 0 or 1
+  if [ "$1" = ch ]; then ch_q $IT_NAME-ch-dst "SELECT count() FROM system.databases WHERE name = 'it_pmf'"
+  else pg_q $IT_NAME-pg-dst postgres "SELECT count(*) FROM pg_database WHERE datname = 'it_pmf'"; fi
+}
+pmf_engine() { # pmf_engine ch|pg <other engine's restore function> <restore function> <dump function>
+  local eng="$1" other="$2" restore="$3" dump="$4" src=$IT_NAME-$1-src dst=$IT_NAME-$1-dst
+  local k="$WORK/pmf-$eng-keys" w="$WORK/pmf-$eng" ext x f l want
+  enc_keys "$k"
+  want="$(pmf_totals "$eng" "$src" it_pmf)"
+  for ext in "" .enc; do
+    l="portable-missing-file ($eng${ext:+, encrypted})"
+    local key=() to=()
+    [ -z "$ext" ] || { key=(--decrypt-key="$k/backup.key"); to=(--encrypt-to="$k/pub/backup.pub"); }
+    rm -rf "$w"; mkdir -p "$w/full"
+    "$dump" -db=it_pmf --only=data -fmt=portable --fetch-batch-size=1000 --schema-output="$w/full/d.dbschema" -o="$w/full/d.dbdata" ${to[@]+"${to[@]}"}
+    local s="d.dbschema$ext" d="d.dbdata$ext"
+    [ -f "$w/full/d_orders.dbdata$ext" ] || { echo "FAIL $l: no file for the large table" >&2; ls "$w/full" >&2; return 1; }
+
+    # Each file missing: with and without the schema, the manifest, and in
+    # a dry run. Nothing may have been created.
+    for f in d_orders.dbdata$ext "$d"; do
+      x="$w/x"; rm -rf "$x"; cp -R "$w/full" "$x"; rm "$x/$f"
+      pmf_drop "$eng"
+      rc_is "$l, no $f, schema" 6 "$f" "$restore" -s="$x/$s" -d="$x/$d" ${key[@]+"${key[@]}"}
+      rc_is "$l, no $f" 6 "$f" "$restore" -db=it_pmf -d="$x/$d" ${key[@]+"${key[@]}"}
+      rc_is "$l, no $f, dry run" 6 "$f" "$restore" -s="$x/$s" -d="$x/$d" --dry-run ${key[@]+"${key[@]}"}
+      mv "$x/d.dbdata.manifest.json" "$w/m.json"
+      rc_is "$l, no $f, schema, no manifest" 6 "$f" "$restore" -s="$x/$s" -d="$x/$d" ${key[@]+"${key[@]}"}
+      expect_eq "$l (the refused restores created nothing)" 0 "$(pmf_there "$eng")"
+      # Nothing says what is missing: it goes on, with a note.
+      "$restore" -s="$x/$s" ${key[@]+"${key[@]}"}
+      rc_is "$l, no $f, neither" 0 "cannot tell whether every file" "$restore" -db=it_pmf -d="$x/$d" ${key[@]+"${key[@]}"}
+    done
+    x="$w/x"; rm -rf "$x"; cp -R "$w/full" "$x"; rm "$x/d_orders.dbdata$ext"
+    pmf_drop "$eng"
+    "$restore" -s="$x/$s" -d="$x/$d" --exclude-table=orders ${key[@]+"${key[@]}"}
+    if [ "$eng" = ch ]; then ch_q "$dst" "CREATE TABLE it_pmf.orders (id UInt64) ENGINE = MergeTree ORDER BY id"
+    else pg_q "$dst" it_pmf "CREATE TABLE orders (id bigint)" >/dev/null; fi
+    compare "$l, the missing table left out" "$(echo "$want" | sed $'s/^orders\t.*/orders\t0\t0/')" "$(pmf_totals "$eng" "$dst" it_pmf)"
+
+    pmf_drop "$eng"
+    "$restore" -s="$w/full/$s" -d="$w/full/$d" ${key[@]+"${key[@]}"}
+    compare "$l, complete" "$want" "$(pmf_totals "$eng" "$dst" it_pmf)"
+
+    # The same path again, with every table in the grouped file: the files
+    # of the first dump stay, and are not part of the second.
+    "$dump" -db=it_pmf --only=data -fmt=portable --fetch-batch-size=100000 --schema-output="$w/full/d.dbschema" -o="$w/full/d.dbdata" ${to[@]+"${to[@]}"}
+    [ -f "$w/full/d_orders.dbdata$ext" ] || { echo "FAIL $l: the leftover file is gone" >&2; return 1; }
+    pmf_drop "$eng"
+    rc_is "$l, leftover files" 0 "is not part of this dump" "$restore" -s="$w/full/$s" -d="$w/full/$d" ${key[@]+"${key[@]}"}
+    compare "$l, leftover files" "$want" "$(pmf_totals "$eng" "$dst" it_pmf)"
+    pmf_drop "$eng"
+    rm "$w/full/d.dbdata.manifest.json"
+    rc_is "$l, leftover files, no manifest" 6 "no manifest to say which" "$restore" -s="$w/full/$s" -d="$w/full/$d" ${key[@]+"${key[@]}"}
+  done
+  # Into the other engine.
+  rc_is "portable-missing-file ($eng, other engine)" 6 "d_orders.dbdata" "$other" -s="$w/x/d.dbschema.enc" -d="$w/x/d.dbdata.enc" --decrypt-key="$k/backup.key"
+}
+case_portable-missing-file() {
+  ch_fresh it_pmf; pg_fresh it_pmf
+  ch_multi $IT_NAME-ch-src <<'SQL'
+CREATE TABLE it_pmf.small (id UInt64) ENGINE = MergeTree ORDER BY id;
+CREATE TABLE it_pmf.nothing (id UInt64) ENGINE = MergeTree ORDER BY id;
+CREATE TABLE it_pmf.orders (id UInt64) ENGINE = MergeTree ORDER BY id;
+CREATE TABLE it_pmf.events (id UInt64) ENGINE = MergeTree ORDER BY id;
+INSERT INTO it_pmf.small SELECT number FROM numbers(10);
+INSERT INTO it_pmf.orders SELECT number FROM numbers(3000);
+INSERT INTO it_pmf.events SELECT number * 7 FROM numbers(3000);
+SQL
+  pg_load $IT_NAME-pg-src it_pmf <<'SQL'
+CREATE TABLE small (id bigint PRIMARY KEY);
+CREATE TABLE nothing (id bigint PRIMARY KEY);
+CREATE TABLE orders (id bigint PRIMARY KEY);
+CREATE TABLE events (id bigint PRIMARY KEY);
+INSERT INTO small SELECT generate_series(0, 9);
+INSERT INTO orders SELECT generate_series(0, 2999);
+INSERT INTO events SELECT 7 * generate_series(0, 2999);
+ANALYZE;
+SQL
+  pmf_engine ch restore_pg_dst restore_ch_dst dbdr_ch_src
+  pmf_engine pg restore_ch_dst restore_pg_dst dbdr_pg_src
+  ch_q $IT_NAME-ch-src "DROP DATABASE it_pmf SYNC"; pmf_drop ch; pmf_drop pg
 }
 
 # ---------------------------------------------------------------- main

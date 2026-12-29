@@ -251,14 +251,10 @@ func restorePlans(rargs *restoreArgs, files *dumpFiles, schemaStmts []string, po
 		for _, t := range tables {
 			p.Tables = append(p.Tables, portableTableName(t, rargs.DatabaseType))
 		}
-		paths, err := discoverPortableDataFiles(rargs.DataPath, tables)
-		if err != nil {
-			return nil, fmt.Errorf("locate portable data files for %s: %w", rargs.DataPath, err)
-		}
 		if portableDB == nil {
 			// No schema file says which tables the data is for; the
 			// data files name them.
-			names, err := files.portableTables(paths, rargs.DataPath)
+			names, err := files.portableTables(files.rows, rargs.DataPath)
 			if err != nil {
 				return nil, err
 			}
@@ -268,7 +264,7 @@ func restorePlans(rargs *restoreArgs, files *dumpFiles, schemaStmts []string, po
 				}
 			}
 		}
-		for _, path := range paths {
+		for _, path := range files.rows {
 			if f, err := files.get(path); err == nil {
 				p.DataBytes += f.size
 			}

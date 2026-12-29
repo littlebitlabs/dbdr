@@ -18,6 +18,7 @@ import (
 type dumpFiles struct {
 	key  *envelope.PrivateKey // --decrypt-key, or nil
 	open map[string]*dumpFile
+	rows []string // the .dbdata files to load, once checkFormatVersions has located them
 }
 
 // dumpFile is the plain content of one file of a dump.

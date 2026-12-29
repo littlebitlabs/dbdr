@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -202,9 +203,7 @@ func resumeRestore(ctx context.Context, d dumper.Dumper, cfg *config.Config, rar
 	if rargs.DataPath != "" {
 		paths := []string{rargs.DataPath}
 		if isPortableData(rargs.DataPath) {
-			if paths, err = discoverPortableDataFiles(rargs.DataPath, nil); err != nil {
-				return err
-			}
+			paths = slices.Sorted(slices.Values(files.rows))
 		}
 		var ids []string
 		for _, p := range paths {
