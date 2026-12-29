@@ -61,7 +61,7 @@ func (d *Dumper) DumpNative(ctx context.Context, zipPath string, cfg *config.Con
 		return nil, fmt.Errorf("clickhouse: not connected")
 	}
 
-	entities, err := introspect(ctx, d.conn, cfg.Database)
+	entities, err := d.entities(ctx, cfg.Database)
 	if err != nil {
 		return nil, fmt.Errorf("clickhouse: introspect database %q: %w", cfg.Database, err)
 	}
@@ -69,13 +69,16 @@ func (d *Dumper) DumpNative(ctx context.Context, zipPath string, cfg *config.Con
 		return nil, err
 	}
 	if len(entities) == 0 && !cfg.Base.Has(cfg.Database) {
-		return nil, nil
+		return nil, d.sayLeftOut(ctx, safe.Stderr, nil, cfg)
 	}
 
 	ordered, _ := topoSort(entities)
 	mvTargets := mvTargetSet(ordered)
 	warnRebuiltByViews(safe.Stderr, ordered, cfg.DumpMVData)
 	leaveElsewhere(safe.Stderr, ordered, cfg)
+	if err := d.sayLeftOut(ctx, safe.Stderr, ordered, cfg); err != nil {
+		return nil, err
+	}
 
 	if err := cfg.Resume.CheckTables(cfg.Database, shapes(ordered)); err != nil {
 		return nil, err
@@ -560,7 +563,7 @@ func fetchRangeNative(ctx context.Context, f *nativeFetcher, e *entity, predicat
 // never retried: the same query would fail the same way, and its text
 // must reach the operator as the server wrote it (bug 0011).
 type serverError struct {
-	Status  int    // HTTP status of the response
+	Status  int    // HTTP status of the response, 0 if it was not HTTP
 	Code    int    // ClickHouse error code, 0 if not known
 	Message string // the server's own text
 }
@@ -569,6 +572,9 @@ func (e *serverError) Error() string {
 	if e.Status == http.StatusOK {
 		// The query failed after the server had already answered 200.
 		return "clickhouse failed the query part-way through its response: " + e.Message
+	}
+	if e.Status == 0 { // over the native protocol
+		return "clickhouse: " + e.Message
 	}
 	return fmt.Sprintf("clickhouse http %d: %s", e.Status, e.Message)
 }

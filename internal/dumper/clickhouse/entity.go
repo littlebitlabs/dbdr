@@ -38,6 +38,13 @@ type entity struct {
 	MVTarget  string
 	Elsewhere dumper.TableRef
 	Unread    bool
+	// Refreshes: a MaterializedView with a schedule of its own, which does
+	// not run when rows are inserted.
+	Refreshes bool
+
+	// NotReadable: the server cannot SELECT from it. NoFile: a File table
+	// that nothing was written to yet, for which it gives an error.
+	NotReadable, NoFile bool
 
 	// Stored is the columns that have values in the table, if one of them
 	// is MATERIALIZED (see readMaterialized).
@@ -54,6 +61,7 @@ type entity struct {
 // readTarget finds out where the rows of a MaterializedView go.
 func (e *entity) readTarget() {
 	v, ok := readView(e.CreateQuery)
+	e.Refreshes = v.refresh != refreshNone
 	switch {
 	case !ok:
 		e.Unread = true
@@ -94,8 +102,11 @@ func (e *entity) isView() bool {
 // its own database -- dumping the view's data too would insert every row
 // twice on replay.
 func (e *entity) hasData() bool {
+	if e.NotReadable || e.NoFile {
+		return false
+	}
 	switch e.Engine {
-	case "View", "Distributed", "Dictionary", "Merge", "Buffer", "LiveView", "WindowView", "GenerateRandom", "Null":
+	case "View", "Distributed", "Alias", "Dictionary", "Merge", "Buffer", "LiveView", "WindowView", "GenerateRandom", "Null":
 		return false
 	}
 	if e.Engine == "MaterializedView" && (e.MVTarget != "" || e.Elsewhere.Table != "" || e.Unread) {
@@ -114,15 +125,20 @@ func (e *entity) hasData() bool {
 // view's CREATE statement runs, so dumping them standalone would only
 // produce an orphaned table on replay -- the MV's own data dump covers it.
 func (e *entity) isInternal() bool {
-	return strings.HasPrefix(e.Name, ".inner_id.") || strings.HasPrefix(e.Name, ".inner.")
+	return strings.HasPrefix(e.Name, ".inner_id.") || strings.HasPrefix(e.Name, ".inner.") ||
+		strings.HasPrefix(e.Name, ".tmp.inner") // while a view refreshes
 }
+
+func (e *entity) ref() dumper.TableRef { return dumper.TableRef{Database: e.Database, Table: e.Name} }
 
 func (e *entity) qualifiedName() string {
 	return e.Database + "." + e.Name
 }
 
 // mvTargetSet returns the set of table names that are the explicit
-// TO-target of some materialized view among entities.
+// TO-target of some materialized view among entities, and that inserts into
+// its source fill again. A target that a refreshable view writes to is not
+// one of them.
 func mvTargetSet(entities []*entity) map[string]bool {
 	targets := map[string]bool{}
 	for _, e := range entities {
@@ -130,7 +146,52 @@ func mvTargetSet(entities []*entity) map[string]bool {
 			targets[e.MVTarget] = true
 		}
 	}
+	for t := range refreshed(entities) {
+		delete(targets, t)
+	}
 	return targets
+}
+
+// refreshed returns the targets of refreshable views, with the views.
+func refreshed(entities []*entity) map[string][]string {
+	by := map[string][]string{}
+	for _, e := range entities {
+		if e.Refreshes && e.MVTarget != "" {
+			by[e.MVTarget] = append(by[e.MVTarget], e.Name)
+		}
+	}
+	return by
+}
+
+// lateViews returns the views that a dump made with --rebuild-mv-data has
+// to create after its rows: those that would not rebuild what it leaves
+// out, but write to something else. entities are in the order in which
+// they are created; a plain view of a late one is late as well.
+func lateViews(entities []*entity) map[string]bool {
+	on := serverViews{tables: map[dumper.TableRef]tableEngine{}}
+	dumped := map[dumper.TableRef]bool{}
+	targets := mvTargetSet(entities)
+	for _, e := range entities {
+		if e.Engine == "MaterializedView" {
+			on.views = append(on.views, newViewInfo(e.Database, e.Name, e.CreateQuery))
+		} else {
+			on.tables[e.ref()] = tableEngine{e.Engine, e.EngineFull}
+		}
+		dumped[e.ref()] = shouldDumpData(e, false, targets)
+	}
+	late := map[string]bool{}
+	for _, e := range entities {
+		switch {
+		case e.Engine == "MaterializedView" && !e.Refreshes:
+			d := on.resolve(newViewInfo(e.Database, e.Name, e.CreateQuery))
+			late[e.Name] = d.kind == outside || d.kind == kept && dumped[d.last()]
+		case e.Engine == "View":
+			for dep := range e.dependsOn {
+				late[e.Name] = late[e.Name] || late[dep]
+			}
+		}
+	}
+	return late
 }
 
 // rebuiltByViews lists, for a dump taken with --rebuild-mv-data, every
@@ -146,9 +207,20 @@ func rebuiltByViews(entities []*entity) []string {
 		}
 	}
 	mvTargets := mvTargetSet(entities)
+	schedule := refreshed(entities)
 
 	var lines []string
 	for _, e := range entities {
+		views := schedule[e.Name]
+		if e.Refreshes {
+			views = []string{e.Name}
+		}
+		if e.hasData() && len(views) > 0 {
+			sort.Strings(views)
+			lines = append(lines, fmt.Sprintf("%s.%s: data dumped (--rebuild-mv-data does not apply: %s refreshes on a schedule)",
+				e.Database, e.Name, strings.Join(views, ", ")))
+			continue
+		}
 		if !e.hasData() || shouldDumpData(e, false, mvTargets) {
 			continue
 		}
@@ -156,7 +228,7 @@ func rebuiltByViews(entities []*entity) []string {
 			lines = append(lines, fmt.Sprintf("%s.%s: data not dumped (--rebuild-mv-data: the materialized view rebuilds it on restore)", e.Database, e.Name))
 			continue
 		}
-		views := feeders[e.Name]
+		views = feeders[e.Name]
 		sort.Strings(views)
 		lines = append(lines, fmt.Sprintf("%s.%s: data not dumped (--rebuild-mv-data: filled on restore by materialized view %s)",
 			e.Database, e.Name, strings.Join(views, ", ")))
@@ -196,7 +268,7 @@ func shouldDumpData(e *entity, dumpMVData bool, mvTargets map[string]bool) bool 
 		return false
 	}
 	if e.Engine == "MaterializedView" {
-		return dumpMVData
+		return dumpMVData || e.Refreshes
 	}
 	if mvTargets[e.Name] && !dumpMVData {
 		return false
@@ -228,7 +300,7 @@ func leaveElsewhere(w io.Writer, entities []*entity, cfg *config.Config) {
 // needs.
 func nativeVersion(entities []*entity, dumpMVData bool) int {
 	for _, e := range entities {
-		if e.Engine == "MaterializedView" && dumpMVData && e.hasData() {
+		if e.Engine == "MaterializedView" && shouldDumpData(e, dumpMVData, nil) {
 			return formatver.OwnTableViews
 		}
 	}

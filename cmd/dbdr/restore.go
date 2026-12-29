@@ -197,6 +197,7 @@ func runRestore(args []string) (err error) {
 		return exitcode.Wrap(exitcode.Archive, err)
 	}
 	connCfg.PortableTable = files.resolve
+	connCfg.PortableData = portableData
 	// So is a chain of increments that is not whole (issue #35).
 	if rargs.DataPath != "" && !portableData {
 		data, err := files.nativeData(rargs.DataPath, rargs.Increments)
@@ -249,6 +250,11 @@ func runRestore(args []string) (err error) {
 			}
 		}
 	}
+	if se, ok := d.(dumper.SchemaEditor); ok && rargs.DataPath != "" {
+		for i, s := range before {
+			before[i] = se.BeforeRows(s)
+		}
+	}
 
 	if rargs.DryRun {
 		return dryRunRestore(ctx, d, connCfg, rargs, files, schemaStmts, schemaRoles, ownerRoles, portableSchema, portableData)
@@ -268,7 +274,7 @@ func runRestore(args []string) (err error) {
 		}
 	}
 
-	if rargs.DataPath != "" && !portableData {
+	if rargs.DataPath != "" {
 		if err := checkLoad(ctx, d, connCfg, files, rargs, schemaStmts); err != nil {
 			return err
 		}
@@ -507,16 +513,58 @@ func tableRefs(entries []nativeEntry) []dumper.TableRef {
 	return refs
 }
 
-// checkLoad has the backend refuse a native load that cannot be right,
-// before the schema is applied.
+// portableRefs names the tables of a portable restore for the backend, and
+// sets the database they go to. Without one there is nothing to name yet.
+func portableRefs(cfg *config.Config, files *dumpFiles, rargs *restoreArgs) ([]dumper.TableRef, error) {
+	var tables []schema.Table
+	if rargs.SchemaPath != "" {
+		db, err := files.loadPortableSchema(rargs.SchemaPath)
+		if err != nil {
+			return nil, err
+		}
+		if cfg.Database == "" {
+			cfg.Database = db.Name
+		} else if cfg.Database != db.Name {
+			cfg.RenamedFrom = db.Name
+		}
+		tables = db.Tables
+	} else {
+		var err error
+		if tables, err = files.portableTables(files.rows, rargs.DataPath); err != nil {
+			return nil, err
+		}
+	}
+	if cfg.Database == "" {
+		return nil, usageError(fmt.Errorf("--database (or -db) is required to load %s without a paired --schema", rargs.DataPath))
+	}
+	refs := make([]dumper.TableRef, len(tables))
+	for i, t := range tables {
+		refs[i] = dumper.TableRef{Database: cfg.Database, Table: portableTableName(t, cfg.DatabaseType)}
+	}
+	return refs, nil
+}
+
+// checkLoad has the backend refuse a load that cannot be right, before the
+// schema is applied.
 func checkLoad(ctx context.Context, d dumper.Dumper, cfg *config.Config, files *dumpFiles, rargs *restoreArgs, schemaStmts []string) error {
 	guard, ok := d.(dumper.LoadGuard)
 	if !ok {
 		return nil
 	}
+	if cfg.PortableData {
+		var err error
+		if files.tables, err = portableRefs(cfg, files, rargs); err != nil {
+			return err
+		}
+		_, err = guard.CheckLoad(ctx, cfg, nil, files.tables, func(dumper.TableRef) bool { return false })
+		return err
+	}
 	data, err := files.nativeData(rargs.DataPath, rargs.Increments)
 	if err != nil {
 		return err
+	}
+	if len(data.entries) > 0 && rargs.Database != "" && data.entries[0].Database != rargs.Database {
+		cfg.RenamedFrom = data.entries[0].Database
 	}
 	if err := retargetEntries(data.entries, rargs.Database, rargs.lastData()); err != nil {
 		return err
@@ -558,6 +606,29 @@ func checkTablesEmpty(ctx context.Context, rc dumper.RowChecker, cfg *config.Con
 // afterLoadTimeout bounds the work that puts the destination back after a
 // load, which must also run when the load itself was interrupted.
 const afterLoadTimeout = 2 * time.Minute
+
+// prepareLoad has the backend prepare the destination for the load. The
+// function it returns undoes that, and has to be called however the load
+// ends, with its error; it returns the error of both.
+func prepareLoad(ctx context.Context, guard dumper.LoadGuard, cfg *config.Config, tables []dumper.TableRef) (func(error) error, error) {
+	after, err := guard.BeforeLoad(ctx, cfg, tables)
+	if err != nil {
+		return nil, fmt.Errorf("prepare the destination for loading: %w", err)
+	}
+	return func(err error) error {
+		if after == nil {
+			return err
+		}
+		// The load's own context may be cancelled by now (an interrupt).
+		actx, cancel := context.WithTimeout(context.WithoutCancel(ctx), afterLoadTimeout)
+		defer cancel()
+		aerr := after(actx)
+		if err != nil && aerr != nil {
+			return fmt.Errorf("%w\nalso: %v", err, aerr)
+		}
+		return errors.Join(err, aerr)
+	}, nil
+}
 
 func restoreData(ctx context.Context, d dumper.Dumper, cfg *config.Config, files *dumpFiles, rargs *restoreArgs) (err error) {
 	zipPath := rargs.lastData()
@@ -615,25 +686,11 @@ func restoreData(ctx context.Context, d dumper.Dumper, cfg *config.Config, files
 	}
 
 	if guarded {
-		after, gerr := guard.BeforeLoad(ctx, cfg, tableRefs(archive))
+		after, gerr := prepareLoad(ctx, guard, cfg, tableRefs(archive))
 		if gerr != nil {
-			return fmt.Errorf("prepare the destination for loading: %w", gerr)
+			return gerr
 		}
-		if after != nil {
-			// Runs however the load ends. The load's own context may be
-			// cancelled by then (an interrupt), so this gets its own.
-			defer func() {
-				actx, cancel := context.WithTimeout(context.WithoutCancel(ctx), afterLoadTimeout)
-				defer cancel()
-				if aerr := after(actx); aerr != nil {
-					if err != nil {
-						err = fmt.Errorf("%w\nalso: %v", err, aerr)
-					} else {
-						err = aerr
-					}
-				}
-			}()
-		}
+		defer func() { err = after(err) }()
 	}
 
 	var replaced []dumper.TableRef
@@ -858,7 +915,17 @@ func (fs *dumpFiles) loadPortableSchema(path string) (*schema.Database, error) {
 // data lives in its own "<base>_<table>.dbdata" alongside the grouped
 // file --data itself names, so a single dbdr.DumpPortableData
 // invocation can produce several files that all need loading here.
-func restorePortableData(ctx context.Context, d dumper.Dumper, cfg *config.Config, fs *dumpFiles) error {
+func restorePortableData(ctx context.Context, d dumper.Dumper, cfg *config.Config, fs *dumpFiles) (err error) {
+	if guard, ok := d.(dumper.LoadGuard); ok {
+		if err := guard.PutBack(ctx, cfg); err != nil {
+			return err
+		}
+		after, perr := prepareLoad(ctx, guard, cfg, fs.tables)
+		if perr != nil {
+			return perr
+		}
+		defer func() { err = after(err) }()
+	}
 	fmt.Fprintf(safe.Stderr, "loading portable data (%d file(s)) for database %q...\n", len(fs.rows), cfg.Database)
 	start := time.Now()
 	for _, path := range fs.rows {

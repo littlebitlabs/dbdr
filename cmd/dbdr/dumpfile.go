@@ -36,6 +36,8 @@ type dumpFiles struct {
 
 	// Of a native dump, set by checkLoad: tables not to be loaded.
 	leaveOut []dumper.TableRef
+	// tables are those of a portable restore, as the backend names them.
+	tables []dumper.TableRef
 }
 
 // dumpFile is the plain content of one file of a dump.

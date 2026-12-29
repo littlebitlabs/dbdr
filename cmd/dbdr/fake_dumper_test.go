@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 
@@ -38,7 +39,10 @@ type fakeDumper struct {
 	checked           []string // the same for CheckLoad
 	checkedStatements []string
 	viewsFire         bool
-	applied           int // statements given to Exec
+	renamedFrom       string
+	portable          bool     // cfg.PortableData
+	statements        []string // given to Exec
+	applied           int      // statements given to Exec
 }
 
 var lastFake *fakeDumper
@@ -84,7 +88,15 @@ func (f *fakeDumper) ApplyPortableSchema(ctx context.Context, cfg *config.Config
 	return nil
 }
 func (f *fakeDumper) LoadPortableData(ctx context.Context, cfg *config.Config, r io.Reader) error {
-	return nil
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.events = append(f.events, "load portable")
+	return fakeLoadErr
+}
+
+// BeforeRows makes the fake a dumper.SchemaEditor.
+func (f *fakeDumper) BeforeRows(statement string) string {
+	return strings.Replace(statement, " AS SELECT", " EMPTY AS SELECT", 1)
 }
 func (f *fakeDumper) ListDatabases(ctx context.Context) ([]string, error) { return nil, nil }
 func (f *fakeDumper) DumpNative(ctx context.Context, zipPath string, cfg *config.Config) ([]string, error) {
@@ -97,6 +109,7 @@ func (f *fakeDumper) Exec(ctx context.Context, statement string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.applied++
+	f.statements = append(f.statements, statement)
 	return nil
 }
 func (f *fakeDumper) RestoreNative(ctx context.Context, cfg *config.Config, database, table string, open func() (io.ReadCloser, error)) error {
@@ -129,6 +142,7 @@ func (f *fakeDumper) CheckLoad(ctx context.Context, cfg *config.Config, statemen
 	defer f.mu.Unlock()
 	f.checked = append([]string{}, f.events...)
 	f.checkedStatements, f.viewsFire = statements, cfg.ViewsFire
+	f.renamedFrom, f.portable = cfg.RenamedFrom, cfg.PortableData
 	var leaveOut []dumper.TableRef
 	for _, t := range tables {
 		if fakeElsewhere[t.Database+"."+t.Table] && empty(t) {

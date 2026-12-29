@@ -81,7 +81,11 @@ One more rule applies during introspection. Tables named `.inner.` or
 `.inner_id.` are skipped. They hold the storage of materialized views
 that have no `TO` clause, and ClickHouse creates them afresh, with a
 new UUID, whenever the view's `CREATE` runs. Dumping them separately
-would leave an orphan table after every restore.
+would leave an orphan table after every restore. One whose view is not
+there is worth a line, though: it has rows that no dump holds. `leftout.go`
+looks for those, and for everything else that a dump does not hold: detached
+tables, stopped views, rows waiting in a `Buffer`. It writes the lines and
+the manifest's `left_out`.
 
 ## Introspection in Postgres
 
@@ -173,7 +177,10 @@ of them.
 func (e *entity) hasData() bool {
     switch e.Engine {
     case "View", "Distributed", "Dictionary", "Merge", "Buffer",
-        "LiveView", "WindowView", "GenerateRandom", "Null":
+        "LiveView", "WindowView", "GenerateRandom", "Null", "Alias":
+        return false
+    }
+    if e.NotReadable || e.NoFile { // the server cannot read it
         return false
     }
     if e.Engine == "MaterializedView" &&
@@ -207,6 +214,8 @@ With the default settings `dumpMVData` is true, and a materialized view
 and the table it writes to are dumped like any other table. With
 `--rebuild-mv-data` it is false: neither gets its rows dumped, and they
 are rebuilt by the view's trigger when the source rows are loaded again.
+A view with `REFRESH` is the exception. It has a schedule and no trigger, so
+its rows and its target's are dumped in both cases.
 
 A view may write to a table of another database. Its rows are in a dump of
 that database, not in this one, and `leaveElsewhere` says so in the
@@ -222,7 +231,7 @@ row arrives. So `Dump` has three layouts, chosen by flags:
 |---|---|
 | `--only=schema` or `--only=data` | a single pass of whichever was asked for |
 | (default) | each entity's `CREATE` followed at once by its own rows: an exact snapshot, with no trigger involved |
-| `--rebuild-mv-data` | every `CREATE`, then a `-- Data` banner, then every `INSERT`; materialized views and their targets have no rows and are rebuilt by the views |
+| `--rebuild-mv-data` | every `CREATE`, then a `-- Data` banner, then every `INSERT`, then the views that would fill nothing the dump left out (`lateViews`); materialized views and their targets have no rows and are rebuilt by the views |
 
 If you change either predicate, think through all three layouts, and
 run `entity_shoulddumpdata_test.go`.

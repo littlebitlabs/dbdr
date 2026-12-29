@@ -2,7 +2,10 @@ package clickhouse
 
 import (
 	"context"
+	"errors"
 	"fmt"
+
+	ch "github.com/ClickHouse/clickhouse-go/v2"
 
 	"github.com/littlebitlabs/dbdr/internal/config"
 )
@@ -30,6 +33,9 @@ func (d *Dumper) ProfileTable(ctx context.Context, cfg *config.Config, database,
 	var rows uint64
 	if !checksum {
 		err := d.conn.QueryRow(ctx, "SELECT count() FROM "+target).Scan(&rows)
+		if isNoFile(err) {
+			err = nil
+		}
 		return int64(rows), "", err
 	}
 	var sum uint64
@@ -37,4 +43,11 @@ func (d *Dumper) ProfileTable(ctx context.Context, cfg *config.Config, database,
 		return 0, "", err
 	}
 	return int64(rows), fmt.Sprintf("ch-cityhash64-sum:%d", sum), nil
+}
+
+// isNoFile reports whether err is for a table with the engine File that
+// has no file yet: it is empty, and the server gives an error.
+func isNoFile(err error) bool {
+	var ex *ch.Exception
+	return errors.As(err, &ex) && ex.Code == noFile
 }

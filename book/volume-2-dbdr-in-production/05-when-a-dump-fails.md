@@ -173,9 +173,11 @@ backup.
   you pass `--append`. The exception is a restore begun with
   `--resume=<file>`: run the same command again and it goes on, because
   its state file says which tables are whole.
-- If a restore's last lines say a materialized view is *still detached*,
-  run the `ATTACH TABLE` statements it prints before anything else. A
-  detached view does not see new rows.
+- If a restore's last lines say that materialized views are *still off*,
+  run the statements it prints (`ATTACH TABLE`, `SYSTEM START VIEW`) before
+  anything else. A view that is off does not see new rows. After a restore
+  that was killed, run it again with `--resume`; if it had none, the next
+  dump or restore of the database names what is off.
 
 ## One failure dbdr cannot see
 

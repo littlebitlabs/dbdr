@@ -8,6 +8,8 @@ import (
 	"testing"
 
 	"github.com/littlebitlabs/dbdr/internal/schema"
+
+	"github.com/littlebitlabs/dbdr/internal/config"
 )
 
 // Names that ended their quotes, or were another name, before bug 0029.
@@ -104,7 +106,7 @@ func TestUnescapeLikeTheServer(t *testing.T) {
 func TestHeaderCommentIsOneLine(t *testing.T) {
 	var b bytes.Buffer
 	e := &entity{Database: "d", Name: "x\nDROP TABLE victim;\r--", Engine: "Memory", CreateQuery: "CREATE TABLE d.x (n Int8) ENGINE = Memory"}
-	if err := writeSchema(&b, e, false); err != nil {
+	if err := writeSchema(&b, e, &config.Config{AddDropStatement: false}); err != nil {
 		t.Fatal(err)
 	}
 	for _, line := range strings.FieldsFunc(b.String(), func(r rune) bool { return r == '\n' || r == '\r' }) {

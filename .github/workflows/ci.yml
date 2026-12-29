@@ -97,3 +97,24 @@ jobs:
           IT_REQUIRE_VECTOR: "1"
           IT_REQUIRE_SMALL_DISK: "1"
         run: scripts/integration.sh
+
+  # What restore does around views depends on the ClickHouse release: its
+  # cases once more on the oldest one that dbdr is tested with.
+  integration-ch24:
+    name: integration (ClickHouse 24.8, views)
+    runs-on: ubuntu-latest
+    needs: unit
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - name: views on restore against ClickHouse 24.8
+        env:
+          CH_IMAGE: clickhouse/clickhouse-server:24.8.14.39
+        run: >-
+          scripts/integration.sh ch-view-through ch-view-refresh
+          ch-view-renamed ch-detached ch-engines portable-views

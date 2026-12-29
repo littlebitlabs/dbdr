@@ -1,6 +1,7 @@
 package resume
 
 import (
+	"slices"
 	"time"
 )
 
@@ -31,6 +32,16 @@ type restoreState struct {
 	// Detached are ClickHouse materialized views, as SQL names, that
 	// the run took off for the load.
 	Detached []string `json:"detached,omitempty"`
+	// Stopped are refreshable views that the run stopped for the load.
+	Stopped []StoppedView `json:"stopped,omitempty"`
+}
+
+// StoppedView is a ClickHouse view whose schedule is off.
+type StoppedView struct {
+	Database string `json:"database"`
+	Table    string `json:"view"`
+	// Replicated: it was stopped on every replica of its database.
+	Replicated bool `json:"replicated,omitempty"`
 }
 
 // Loaded is what is recorded of a table whose load is complete.
@@ -149,6 +160,28 @@ func (r *Restore) SetDetached(views []string) error {
 		return nil
 	}
 	r.state.Detached = views
+	return r.save()
+}
+
+// Begun reports whether a run has begun to load rows.
+func (r *Restore) Begun() bool {
+	return r != nil && (len(r.state.Tables) > 0 || r.state.Current != "")
+}
+
+// Stopped are the views an earlier run stopped and did not start again.
+func (r *Restore) Stopped() []StoppedView {
+	if r == nil {
+		return nil
+	}
+	return r.state.Stopped
+}
+
+// SetStopped is SetDetached for views that are stopped.
+func (r *Restore) SetStopped(views []StoppedView) error {
+	if r == nil {
+		return nil
+	}
+	r.state.Stopped = slices.Clone(views)
 	return r.save()
 }
 

@@ -317,14 +317,14 @@ Limits:
 - With several databases in one dump, a view in the second that cannot be
   read stops the run after the first was written.
 - `kill -9` of a restore without `--resume` leaves views off, and nothing says
-  so. A restart of the server brings them back.
+  so. A restart of the server brings them back. (Said since bug 0025.)
 - Rows are still doubled if a view writes to a `Distributed` table over a
   table in the archive, and if a view with `REFRESH ... APPEND TO` writes to a
-  table in the archive.
+  table in the archive. (Fixed with bug 0025.)
 - Restores of two databases that a view joins must not overlap.
 - Rows of an old archive under the name of a view whose target is in the
-  *same* database (the target was misread because of its name) are treated as
-  before: the view stays off only if the target is in the archive too.
+  *same* database (the target was misread because of its name) were not
+  looked at: such a restore fails. (Fixed with bug 0025.)
 
 Tests: `clickhouse/viewstatement_test.go` with the statements in
 `testdata/views`, `clickhouse/viewtarget_test.go`,

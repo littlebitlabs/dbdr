@@ -6,6 +6,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/littlebitlabs/dbdr/internal/config"
 	"github.com/littlebitlabs/dbdr/internal/safe"
 )
 
@@ -50,13 +51,16 @@ func writeDropViewsPreamble(w io.Writer, database string, entities []*entity) {
 // are skipped here even when addDrop is set: writeDropViewsPreamble
 // already drops every one of them up front, and repeating the same DROP
 // again right before the CREATE would just be a no-op duplicate.
-func writeSchema(w io.Writer, e *entity, addDrop bool) error {
+//
+// A refreshable view gets EMPTY if the file has rows too: it would run as
+// soon as it is created, and add to them or replace them (bug 0025).
+func writeSchema(w io.Writer, e *entity, cfg *config.Config) error {
 	fmt.Fprintf(w, "-- ----------------------------\n")
 	fmt.Fprintf(w, "-- %s\n", safe.Line(fmt.Sprintf("%s: %s.%s (%s)", entityLabel(e), e.Database, e.Name, e.Engine)))
 	fmt.Fprintf(w, "-- ----------------------------\n")
 
 	isViewOrMV := e.Engine == "View" || e.Engine == "MaterializedView"
-	if addDrop && !isViewOrMV {
+	if cfg.AddDropStatement && !isViewOrMV {
 		dropKind := "TABLE"
 		if e.isDictionary() {
 			dropKind = "DICTIONARY"
@@ -66,6 +70,9 @@ func writeSchema(w io.Writer, e *entity, addDrop bool) error {
 
 	stmt := strings.TrimSpace(e.CreateQuery)
 	stmt = strings.TrimSuffix(stmt, ";")
+	if e.Refreshes && !cfg.SchemaOnly {
+		stmt, _ = insertEmpty(stmt)
+	}
 	fmt.Fprintf(w, "%s;\n\n", stmt)
 
 	return nil

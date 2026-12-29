@@ -52,7 +52,7 @@ func (d *Dumper) PreflightDump(ctx context.Context, cfg *config.Config) ([]dumpe
 	}
 	checks := []dumper.Check{vc}
 
-	entities, err := introspect(ctx, d.conn, cfg.Database)
+	entities, err := d.entities(ctx, cfg.Database)
 	if err != nil {
 		return nil, est, err
 	}
@@ -200,7 +200,7 @@ func (d *Dumper) PreflightRestore(ctx context.Context, cfg *config.Config, plan 
 			}
 		}
 		var n uint64
-		if err := d.conn.QueryRow(ctx, fmt.Sprintf("SELECT count() FROM %s.%s", quoteIdent(plan.Database), quoteIdent(t))).Scan(&n); err != nil {
+		if err := d.conn.QueryRow(ctx, fmt.Sprintf("SELECT count() FROM %s.%s", quoteIdent(plan.Database), quoteIdent(t))).Scan(&n); err != nil && !isNoFile(err) {
 			return nil, fmt.Errorf("check %s.%s for rows: %w", plan.Database, t, err)
 		}
 		if n > 0 {

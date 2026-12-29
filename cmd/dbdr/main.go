@@ -179,6 +179,17 @@ func run(args []string) (err error) {
 	}
 	outcome.manifest = manifestPath
 	fmt.Fprintf(safe.Stderr, "manifest -> %s\n", manifestPath)
+	left := 0
+	for _, db := range rep.Databases {
+		for _, l := range db.LeftOut {
+			if !strings.HasSuffix(l, " (table filter)") { // asked for
+				left++
+			}
+		}
+	}
+	if left > 0 {
+		fmt.Fprintf(safe.Stderr, "%d thing(s) of the source are not in the dump; the lines above and left_out in the manifest name them\n", left)
+	}
 	if cfg.Resume != nil {
 		cfg.Resume.Succeed()
 		warnNotOneMoment(safe.Stderr, rep)

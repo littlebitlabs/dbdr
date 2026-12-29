@@ -323,3 +323,67 @@ func TestRestore_LeavesOutAnEmptyViewOfAnotherDatabase(t *testing.T) {
 		t.Errorf("BeforeLoad was given %v, want the other three", lastFake.guardTables)
 	}
 }
+
+// Bug 0025: a portable load is guarded like a native one, and what the
+// guard did is undone if it fails.
+func TestRestore_PortableLoadIsGuarded(t *testing.T) {
+	resetFake(t)
+	path := filepath.Join(t.TempDir(), "shop.dbdata")
+	if err := os.WriteFile(path, rowsFile(t, "a", "b"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	args := []string{"-e=mysql", "-un=u", "-db=shop", "--data=" + path}
+	if err := runRestore(args); err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"before", "load portable", "after"}; !reflect.DeepEqual(lastFake.events, want) {
+		t.Errorf("events %v, want %v", lastFake.events, want)
+	}
+	if want := []dumper.TableRef{{Database: "shop", Table: "a"}, {Database: "shop", Table: "b"}}; !reflect.DeepEqual(lastFake.guardTables, want) || !lastFake.portable {
+		t.Errorf("BeforeLoad was given %v (portable: %v), want %v", lastFake.guardTables, lastFake.portable, want)
+	}
+
+	resetFake(t)
+	fakeLoadErr = errors.New("disk full")
+	if err := runRestore(args); err == nil || !strings.Contains(err.Error(), "disk full") {
+		t.Errorf("got %v, want the load error", err)
+	}
+	if want := []string{"before", "load portable", "after"}; !reflect.DeepEqual(lastFake.events, want) {
+		t.Errorf("a failed load: events %v, want %v", lastFake.events, want)
+	}
+
+	resetFake(t)
+	fakeCheckErr = errors.New("a view is in the way")
+	t.Cleanup(func() { fakeCheckErr = nil })
+	if err := runRestore(args); err == nil || len(lastFake.events) != 0 {
+		t.Errorf("a refused load: %v, events %v", err, lastFake.events)
+	}
+}
+
+// Bug 0025: the backend may change a statement if rows follow it, and only
+// then; and it is told which database the archive was made of.
+func TestRestore_SchemaBeforeRows(t *testing.T) {
+	path := schemaFile(t, "CREATE DATABASE IF NOT EXISTS `shop`;\n\nCREATE MATERIALIZED VIEW shop.mv AS SELECT 1;\n")
+	zipPath := nativeZip(t, "shop/a.native")
+	for _, tc := range []struct {
+		args []string
+		want bool
+	}{{[]string{"--schema=" + path}, false}, {[]string{"--schema=" + path, "--data=" + zipPath}, true}} {
+		resetFake(t)
+		if err := runRestore(append([]string{"-e=mysql", "-un=u"}, tc.args...)); err != nil {
+			t.Fatal(err)
+		}
+		if got := strings.Contains(strings.Join(lastFake.statements, ""), "EMPTY"); got != tc.want {
+			t.Errorf("%v: applied %q", tc.args, lastFake.statements)
+		}
+	}
+	for db, want := range map[string]string{"shop": "", "copy": "shop"} {
+		resetFake(t)
+		if err := runRestore([]string{"-e=mysql", "-un=u", "-db=" + db, "--data=" + zipPath}); err != nil {
+			t.Fatal(err)
+		}
+		if lastFake.renamedFrom != want {
+			t.Errorf("--database=%s: renamed from %q, want %q", db, lastFake.renamedFrom, want)
+		}
+	}
+}

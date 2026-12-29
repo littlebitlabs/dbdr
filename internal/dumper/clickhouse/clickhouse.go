@@ -41,6 +41,8 @@ type Dumper struct {
 	facts map[string]*tableFacts
 	// span is the range of the server's Date32 and DateTime64.
 	span *span
+	// printed are the lines that say has printed.
+	printed []string
 }
 
 // New constructs an unconnected ClickHouse Dumper.
@@ -243,11 +245,14 @@ func (d *Dumper) Dump(ctx context.Context, w io.Writer, cfg *config.Config) (err
 		return fmt.Errorf("clickhouse: not connected")
 	}
 
-	entities, err := introspect(ctx, d.conn, cfg.Database)
+	entities, err := d.entities(ctx, cfg.Database)
 	if err != nil {
 		return fmt.Errorf("clickhouse: introspect database %q: %w", cfg.Database, err)
 	}
 	if entities, err = applyTableFilter(entities, cfg, !cfg.DataOnly); err != nil {
+		return err
+	}
+	if err := d.sayLeftOut(ctx, safe.Stderr, entities, cfg); err != nil {
 		return err
 	}
 	if len(entities) == 0 {
@@ -310,7 +315,7 @@ func (d *Dumper) Dump(ctx context.Context, w io.Writer, cfg *config.Config) (err
 
 	if cfg.SchemaOnly {
 		for _, e := range ordered {
-			if err := writeSchema(w, e, cfg.AddDropStatement); err != nil {
+			if err := writeSchema(w, e, cfg); err != nil {
 				return fmt.Errorf("clickhouse: write schema for %s: %w", e.Name, err)
 			}
 		}
@@ -350,7 +355,7 @@ func (d *Dumper) Dump(ctx context.Context, w io.Writer, cfg *config.Config) (err
 		// followed by its own data, matching the dependency order
 		// (source tables before the views/MVs that read from them).
 		for _, e := range ordered {
-			if err := writeSchema(w, e, cfg.AddDropStatement); err != nil {
+			if err := writeSchema(w, e, cfg); err != nil {
 				return fmt.Errorf("clickhouse: write schema for %s: %w", e.Name, err)
 			}
 			if !shouldDumpData(e, cfg.DumpMVData, mvTargets) {
@@ -366,10 +371,23 @@ func (d *Dumper) Dump(ctx context.Context, w io.Writer, cfg *config.Config) (err
 	// Trigger-repopulation mode: write every CREATE statement first, then
 	// every INSERT, so materialized views already exist by the time any
 	// source table's data loads.
-	for _, e := range ordered {
-		if err := writeSchema(w, e, cfg.AddDropStatement); err != nil {
-			return fmt.Errorf("clickhouse: write schema for %s: %w", e.Name, err)
+	//
+	// But a view whose target this dump has the rows of, or that writes
+	// outside this database, must not add to it: it comes after the rows.
+	late := lateViews(ordered)
+	schema := func(want bool) error {
+		for _, e := range ordered {
+			if late[e.Name] != want {
+				continue
+			}
+			if err := writeSchema(w, e, cfg); err != nil {
+				return fmt.Errorf("clickhouse: write schema for %s: %w", e.Name, err)
+			}
 		}
+		return nil
+	}
+	if err := schema(false); err != nil {
+		return err
 	}
 	fmt.Fprintf(w, "-- ----------------------------\n")
 	fmt.Fprintf(w, "-- Data\n")
@@ -382,8 +400,7 @@ func (d *Dumper) Dump(ctx context.Context, w io.Writer, cfg *config.Config) (err
 			return fmt.Errorf("clickhouse: write data for %s: %w", e.Name, err)
 		}
 	}
-
-	return nil
+	return schema(true)
 }
 
 // withRows returns those of entities whose rows a dump holds.

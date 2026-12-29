@@ -45,6 +45,14 @@ type LoadGuard interface {
 	BeforeLoad(ctx context.Context, cfg *config.Config, tables []TableRef) (after func(context.Context) error, err error)
 }
 
+// SchemaEditor is implemented by a backend that changes statements of a
+// schema file if the same run loads rows after them. ClickHouse uses it to
+// keep a view with a schedule from running as soon as it is created
+// (bug 0025).
+type SchemaEditor interface {
+	BeforeRows(statement string) string
+}
+
 // TableProfiler is implemented by a backend that can say which server
 // it is connected to and profile a table there: its row count and,
 // when asked, a checksum of its content. A dump uses it for the

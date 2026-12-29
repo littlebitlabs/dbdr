@@ -3,11 +3,14 @@ package clickhouse
 import (
 	"bytes"
 	"context"
+	"encoding/json"
+	"fmt"
 	"io"
 	"maps"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -38,9 +41,16 @@ type fakeServer struct {
 	detach        func(name string, w http.ResponseWriter, r *http.Request) bool // true: it has answered
 	stillRunning  int                                                            // how many times the processes check says the insert is running
 
-	own    string   // answer to the lookup of a view with a table of its own (JSONEachRow)
-	noOwn  bool     // the server shows no such table
-	tables []string // the table of each count, insert and truncate, as SQL names
+	own   string // answer to the lookup of a view with a table of its own (JSONEachRow)
+	noOwn bool   // the server shows no such table
+	// status is the state of the views that have a schedule, by SQL name.
+	status     map[string]string
+	noViews    bool     // the login lacks SYSTEM VIEWS
+	checkGrant bool     // the server knows CHECK GRANT
+	replicated string   // a database with that engine
+	detached   string   // answer to system.detached_tables (JSONEachRow)
+	noTable    bool     // the server shows no table that a view writes to
+	tables     []string // the table of each count, insert and truncate, as SQL names
 
 	columns string // answer to the lookup of a table's columns (JSONEachRow)
 
@@ -87,7 +97,48 @@ func (f *fakeServer) handler(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.WriteString(w, n)
 	case strings.Contains(stmt, "engine LIKE '%View'"):
 		f.seen = append(f.seen, "views")
-		_, _ = io.WriteString(w, f.views)
+		_, _ = io.WriteString(w, f.views+f.targets())
+	case strings.Contains(stmt, "FROM system.databases"):
+		if f.replicated != "" {
+			fmt.Fprintf(w, "{\"name\":%q}\n", f.replicated)
+		}
+	case strings.Contains(stmt, "FROM system.detached_tables"):
+		_, _ = io.WriteString(w, f.detached)
+	case strings.Contains(stmt, "FROM system.view_refreshes WHERE status"):
+		for _, name := range slices.Sorted(maps.Keys(f.status)) {
+			if db, view, _ := strings.Cut(strings.ReplaceAll(name, "`", ""), "."); f.status[name] == disabled && strings.Contains(stmt, "database = '"+db+"'") {
+				fmt.Fprintf(w, "{\"name\":%q}\n", view)
+			}
+		}
+	case strings.Contains(stmt, "FROM system.view_refreshes"):
+		m := regexp.MustCompile("database = '(.*)' AND view = '(.*)' ").FindStringSubmatch(stmt)
+		if s := f.status[tableName(m[1], m[2])]; strings.HasPrefix(s, "Running, ") { // until the next look
+			_, _ = io.WriteString(w, "Running\n")
+			f.status[tableName(m[1], m[2])] = disabled
+		} else {
+			_, _ = io.WriteString(w, s+"\n")
+		}
+	case strings.HasPrefix(stmt, "CHECK GRANT"):
+		switch {
+		case !f.checkGrant:
+			http.Error(w, "Code: 62. DB::Exception: Syntax error", 400)
+		case f.noViews:
+			_, _ = io.WriteString(w, "0\n")
+		default:
+			_, _ = io.WriteString(w, "1\n")
+		}
+	case strings.HasPrefix(stmt, "SYSTEM STOP "), strings.HasPrefix(stmt, "SYSTEM START "):
+		f.seen = append(f.seen, strings.ToLower(stmt))
+		name := stmt[strings.Index(stmt, "VIEW ")+5:]
+		switch {
+		case f.noViews:
+			w.WriteHeader(403)
+			_, _ = io.WriteString(w, "Code: 497. DB::Exception: u: Not enough privileges. (ACCESS_DENIED)")
+		case strings.HasPrefix(stmt, "SYSTEM STOP "):
+			f.status[name] = "Running, is told to stop"
+		default:
+			f.status[name] = "Scheduled"
+		}
 	case strings.Contains(stmt, "toString(uuid)"):
 		f.seen = append(f.seen, "own")
 		_, _ = io.WriteString(w, f.own)
@@ -145,6 +196,24 @@ func (f *fakeServer) handler(w http.ResponseWriter, r *http.Request) {
 	default:
 		http.Error(w, "unexpected statement: "+stmt, 400)
 	}
+}
+
+// targets are rows for the tables that the views write to and that are not
+// in f.views.
+func (f *fakeServer) targets() (rows string) {
+	if f.noTable {
+		return ""
+	}
+	for dec := json.NewDecoder(strings.NewReader(f.views)); dec.More(); {
+		var v struct{ Statement string }
+		if dec.Decode(&v) != nil {
+			return ""
+		}
+		if st, ok := readView(v.Statement); ok && st.target.Table != "" && !strings.Contains(f.views, fmt.Sprintf(`"name":%q`, st.target.Table)) {
+			rows += fmt.Sprintf("{\"database\":%q,\"name\":%q,\"engine\":\"MergeTree\"}\n", st.target.Database, st.target.Table)
+		}
+	}
+	return rows
 }
 
 // off takes a table off the fake server.
@@ -279,13 +348,13 @@ func TestNewViewInfo(t *testing.T) {
 		want   viewInfo
 	}{
 		{"CREATE MATERIALIZED VIEW d1.mv TO d1.hourly (`h` DateTime) AS SELECT h FROM d1.src",
-			viewInfo{"d1", "mv", "d1", "hourly", ""}},
+			viewInfo{"d1", "mv", "d1", "hourly", "", refreshNone}},
 		{"CREATE MATERIALIZED VIEW d1.mv TO `other db`.`t.x` AS SELECT 1 FROM d1.src",
-			viewInfo{"d1", "mv", "other db", "t.x", ""}},
+			viewInfo{"d1", "mv", "other db", "t.x", "", refreshNone}},
 		{"CREATE MATERIALIZED VIEW d1.mv TO hourly AS SELECT 1 FROM d1.src",
-			viewInfo{"d1", "mv", "d1", "hourly", ""}},
+			viewInfo{"d1", "mv", "d1", "hourly", "", refreshNone}},
 		{"CREATE MATERIALIZED VIEW d1.mv (`h` DateTime) ENGINE = SummingMergeTree ORDER BY h AS SELECT h FROM d1.src WHERE toDate(h) > '2026-01-01'",
-			viewInfo{"d1", "mv", "d1", "mv", ""}},
+			viewInfo{"d1", "mv", "d1", "mv", "", refreshNone}},
 	}
 	for _, c := range cases {
 		if got := newViewInfo("d1", "mv", c.create); got != c.want {
@@ -296,11 +365,11 @@ func TestNewViewInfo(t *testing.T) {
 
 func TestViewsToDetach(t *testing.T) {
 	ref := func(db, t string) dumper.TableRef { return dumper.TableRef{Database: db, Table: t} }
-	toHourly := viewInfo{"d1", "mv_hourly", "d1", "hourly", ""} // src -> hourly
-	toDaily := viewInfo{"d1", "mv_daily", "d1", "daily", ""}    // hourly -> daily: a chain
-	inner := viewInfo{"d1", "mv_inner", "d1", "mv_inner", ""}   // no TO table: its own target
-	elsewhere := viewInfo{"ops", "mv_copy", "d1", "hourly", ""} // in another database, same target
-	unrelated := viewInfo{"d2", "mv", "d2", "t", ""}
+	toHourly := viewInfo{"d1", "mv_hourly", "d1", "hourly", "", refreshNone} // src -> hourly
+	toDaily := viewInfo{"d1", "mv_daily", "d1", "daily", "", refreshNone}    // hourly -> daily: a chain
+	inner := viewInfo{"d1", "mv_inner", "d1", "mv_inner", "", refreshNone}   // no TO table: its own target
+	elsewhere := viewInfo{"ops", "mv_copy", "d1", "hourly", "", refreshNone} // in another database, same target
+	unrelated := viewInfo{"d2", "mv", "d2", "t", "", refreshNone}
 	all := []viewInfo{toDaily, unrelated, inner, toHourly, elsewhere}
 
 	cases := []struct {
@@ -315,7 +384,7 @@ func TestViewsToDetach(t *testing.T) {
 		{"same table name in another database", []dumper.TableRef{ref("d9", "hourly")}, nil},
 	}
 	for _, c := range cases {
-		got, err := viewsToDetach(serverViews{views: all}, newNativeLoad(&config.Config{}, c.archive))
+		got, err := viewsToDetach(onServer(all...), newNativeLoad(&config.Config{}, c.archive))
 		if err != nil || !reflect.DeepEqual(got, c.want) {
 			t.Errorf("%s:\n got %+v, %v\nwant %+v", c.name, got, err, c.want)
 		}
@@ -357,7 +426,7 @@ func TestDetachViews_FailedAttachNamesTheViewAndTheCommand(t *testing.T) {
 		t.Fatal(err)
 	}
 	err = after(context.Background())
-	if err == nil || !strings.Contains(err.Error(), "ATTACH TABLE `d1`.`mv_hourly`;") || !strings.Contains(err.Error(), "still detached") {
+	if err == nil || !strings.Contains(err.Error(), "ATTACH TABLE `d1`.`mv_hourly`;") || !strings.Contains(err.Error(), "still off") {
 		t.Fatalf("want an error with the command to run, got %v", err)
 	}
 }

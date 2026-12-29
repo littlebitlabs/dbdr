@@ -442,8 +442,10 @@ of a portable dump reads it to notice a file that is missing.
   the output file's compression. **`files`** paths are relative to the
   manifest, so a dump can be moved as a whole.
 - **`left_out`** names what the source has and the dump does not: tables
-  left out by `--include-table`/`--exclude-table`, and on Postgres the
-  kinds of object a schema dump does not write (see Known limitations).
+  left out by `--include-table`/`--exclude-table`, on Postgres the kinds of
+  object a schema dump does not write (see Known limitations), and on
+  ClickHouse what is
+  [detached, or in a table that cannot be read](#what-a-clickhouse-dump-leaves-out).
 - **`--manifest-checksums`** adds a checksum of each table's content,
   computed by the server: one more read of each table. On Postgres it is
   computed inside the dump's snapshot, so it is of exactly the rows in
@@ -591,7 +593,7 @@ error.
 | 1 | `error` | an error of no more specific class |
 | 2 | `usage` | the command line cannot be run: unknown or contradictory flags, an unreadable password or key file, an encrypted file without `--decrypt-key` |
 | 3 | `connect` | the server could not be reached, or refused the login. Nothing was read or written |
-| 4 | `refused` | dbdr declined before changing anything: the destination already holds rows, a `--require-table` table is not visible, `--strict-schema` found objects it does not write, a table pattern matches nothing, a `--dry-run` check failed |
+| 4 | `refused` | dbdr declined before changing anything: the destination already holds rows, a `--require-table` table is not visible, `--strict-schema` found objects it does not write, a table pattern matches nothing, a `--dry-run` check failed, a view cannot be [kept from writing during the load](#views-during-a-restore) |
 | 5 | `connection_lost` | an open connection broke during the run, beyond what the retries could repair |
 | 6 | `archive` | a dump file cannot be read: truncated, corrupt, not a dbdr file, of a newer format version, or encrypted to another key; or a file of a portable dump is missing |
 | 7 | `verify_failed` | `dbdr verify` found a difference |
@@ -784,7 +786,10 @@ dumped like any other table, so a backup is complete.
   the view on it exists, and nothing fires. A file made with
   `--only=data` has no `CREATE`s to order this way: replay it into a
   database whose views already exist only after detaching them
-  (`DETACH TABLE <view>`), or use `--rebuild-mv-data`.
+  (`DETACH TABLE <view>`), or use `--rebuild-mv-data`. A view with
+  `REFRESH` is written with `EMPTY`, so it does not run when it is created
+  and its first refresh is the next one of its schedule. A file with the
+  schema alone keeps the statement as the server gave it.
 - `--format=native`: `dbdr restore` detaches each materialized view whose
   target has data in the archive, loads the archive, and attaches the
   views again (also if the load fails). It prints a line for each. The
@@ -793,14 +798,67 @@ dumped like any other table, so a backup is complete.
   supported: rows written to a source table while its view is detached do
   not reach the target. A view without `TO` keeps its rows in a hidden
   table of its own (`.inner_id.<uuid>`), and restore loads them straight
-  into that, so the login needs its grants on the whole database. A
-  refreshable view (`REFRESH EVERY ...`) without `TO` is loaded with a
-  note that its next refresh replaces the rows, which may be at once. One
-  with `APPEND` would add rows to the restored ones as soon as it is back,
-  so restore refuses it before it loads anything (exit 4) and says how to
-  load it by hand.
+  into that, so the login needs its grants on the whole database.
+- `--format=portable`, restored into ClickHouse: the same, for the views that
+  are at the destination. The dump itself has no views.
 
-**A view that writes to another database** (`g.mv TO fo.tgt`): the rows
+### Views during a restore
+
+Every view that a loaded row would reach is off until the load ends: the
+rows a view wrote are in the dump, and would be there twice. For each view
+restore prints that it is off, why, and that it is on again.
+
+- **Through other tables.** A view can write to a table that keeps no rows:
+  `Distributed`, `Buffer` or `Alias` pass them on, and other views read from
+  a `Null` table. Restore follows the rows to the table that keeps them.
+- **To the outside.** A view whose rows end in `Kafka`, `URL`, `MySQL`, `S3`
+  and the like, or on another server, is off too. They went there when they
+  were first written, and cannot be taken back. If you relied on a restore
+  to fill such a target, insert the rows by hand.
+- **Views with `REFRESH`** are stopped (`SYSTEM STOP VIEW`), not detached,
+  and started afterwards. They do not run at once, but at their next
+  scheduled time. One that was stopped before the restore stays stopped.
+  The login needs `GRANT SYSTEM VIEWS ON <database>.*` and
+  `GRANT SELECT ON system.view_refreshes`; without them restore refuses
+  before it loads anything (exit 4). ClickHouse forgets that a view was
+  stopped when the server restarts. If one is found running at the end,
+  restore names it and exits 1: compare its rows with the source.
+- **A database with the engine `Replicated`** does not let a view be detached
+  for a time. If one has to be, restore refuses (exit 4): drop the view, load
+  with `--data` alone, create it again. A view with `REFRESH` is no problem
+  there; it is stopped on all replicas.
+- **After a restore that was killed**, views are still off. With `--resume`,
+  run it again. Without it, the next restore or dump names each one, with the
+  statement that puts it back (`ATTACH TABLE ...`, `SYSTEM START VIEW ...`).
+  The restore does not do it by itself, since it cannot know who took it off.
+
+With `--database=<new name>`, a view at the destination may still write to
+the old database. It is off during the load, but on again afterwards, and
+restore says that new rows go to the old database. If the archive was made
+with `--rebuild-mv-data`, that view would have to fill the new table and
+cannot: restore refuses (exit 4) and shows the `TO` to create it with.
+
+### What a ClickHouse dump leaves out
+
+A line on the terminal and an item in the manifest's `left_out` name:
+
+- each table and view that is **detached**, which the server lists apart from
+  the others, and each hidden table of a view that is not there, with its
+  number of rows. The login needs `SELECT` on `system.detached_tables`; the
+  server then lists only what the login has `SHOW TABLES` on. Without the
+  grant, `left_out` says that this was not checked;
+- rows waiting in a **`Buffer`** table (`OPTIMIZE TABLE <buffer>` writes them
+  on);
+- the rows of a **`Set`** or **`TimeSeries`** table on a server that cannot
+  read them, and of a **window view** with a table of its own;
+- an **`Alias`** of a table in a database that is not dumped. An `Alias` has
+  no rows of its own; they are in the dump of the table it names.
+
+These do not change the exit status.
+
+### Views that write to another database
+
+If a view writes to another database (`g.mv TO fo.tgt`), the rows
 belong to `fo` and are in a dump of `fo`, not in one of `g`. A dump of `g`
 alone says so, on the terminal and in the manifest's `left_out`:
 `g.mv: writes to fo.tgt; its rows are not in this dump, dump database fo as well`.
@@ -814,29 +872,36 @@ alone says so, on the terminal and in the manifest's `left_out`:
   `SHOW`, `DROP VIEW` and `CREATE TABLE` on those too (ClickHouse asks for
   `CREATE TABLE` to attach a view). Without them restore stops before it
   loads anything (exit 4). It prints a line for each view.
-- With `--rebuild-mv-data` the views fire, as that flag asks: loading `g`
-  adds to `fo.tgt`. If `fo` is restored as well, those rows are in it twice.
-  Do not use the flag for such a database. (The archive says that it was made
-  with the flag since v0.23.1. With an older one the view is detached, and
-  its target stays without those rows.)
+- That is so with `--rebuild-mv-data` too: the flag is about targets in the
+  dumped database. (Before v0.24.1 the view fired and added to `fo.tgt`.)
 - An archive made before v0.23.1 can hold the target's rows under the view's
   name. Restore refuses it (exit 4) before it changes anything. Leave the
   view out with `--exclude-table=<view>` and restore the rows from a dump of
   the other database; if there is none, the message says how to load them
-  from the archive by hand.
+  from the archive by hand. If the target is in the same database and its
+  rows are in the archive as well, they are loaded once and restore says so.
 
-**Dumps made before v0.23.1** may lack the rows of a view without `TO`, if
+Dumps made before v0.23.1 may lack the rows of a view without `TO`, if
 the word "to" is somewhere in its statement. Restore prints a line for each
 view that has no entry in the archive:
 `g.mv: its rows are not in the dump; it holds what its source gives`.
 
-**`--rebuild-mv-data`:** no materialized view's own data is dumped, and
+### `--rebuild-mv-data`
+
+With the flag, no materialized view's own data is dumped, and
 neither is the data of any table that is an explicit `TO`-target of one.
 dbdr prints a line for each table left out
 (`shop.hourly: data not dumped (... filled on restore by materialized view mv_hourly)`).
 The SQL file is written with every `CREATE` first and every `INSERT`
 after, so the views exist before any source row loads and rebuild their
-targets. Use it when the targets hold nothing the sources don't, and you
+targets. A view with `REFRESH` does not run when rows are inserted, so its
+rows and its target's are dumped with the flag too, and a line says so. An
+archive made with the flag before v0.23.1 does not say that it was: restore
+then keeps the views off, and prints which targets stay empty. A view that
+would not rebuild its target, since that one is dumped or is outside the
+database, is created after the rows.
+
+Use the flag when the targets hold nothing the sources don't, and you
 want them recomputed rather than copied. Do not use it when:
 - a target holds rows its source no longer has (the usual case for a
   rollup over a table with a TTL): they are not in the dump, and
@@ -1165,8 +1230,8 @@ arguments for its full flag reference.
   extra column gets that column's default, and restore says so. An
   archive from a dbdr older than v0.15.1 has no list and loads by
   position.
-- **Materialized views are detached while their targets load** (see
-  [`--rebuild-mv-data`](#materialized-view-data---rebuild-mv-data)).
+- **Materialized views are off while their targets load** (see
+  [Views during a restore](#views-during-a-restore)).
 
 **What a native dump checks while reading.** ClickHouse answers `200 OK`
 before a query has finished, so a query that fails part-way cannot change

@@ -12,6 +12,7 @@
 # The two integration jobs (PostgreSQL 17, and 18 with pgvector) are each
 # cut into two halves that run every case between them; CI_JOBS of the
 # four run at a time (default 2). Give Docker at least 6 GB of memory.
+# The job on ClickHouse 24.8 runs after them.
 #
 # The images are the ones ci.yml and scripts/integration.sh name. The
 # logs are kept in the directory printed at the start.
@@ -90,21 +91,25 @@ trap 'docker rmi -f "$RUNNER" >/dev/null 2>&1' EXIT
 ALL="$(sed -n '/^ALL_CASES=(/,/)/p' scripts/integration.sh | tr -d '()' | sed 's/^ALL_CASES=//' | tr -s ' \n' ' ')"
 half() { echo "$ALL" | tr ' ' '\n' | sed '/^$/d' | awk -v h="$1" 'NR % 2 == h' | tr '\n' ' '; }
 
-# integration <name> <port base> <pg image or ""> <require vector> <cases>
+# The cases that ci.yml runs on ClickHouse 24.8 too.
+CH24="$(sed -n 's/^ *CH_IMAGE: *//p' .github/workflows/ci.yml)"
+CH24_CASES="$(sed -n '/CH_IMAGE:/,$p' .github/workflows/ci.yml | grep -oE '(ch|portable)-[a-z-]+' | tr '\n' ' ')"
+
+# integration <name> <port base> <pg image or ""> <require vector> <cases> [<ch image>]
 # docker.sock is the Docker the runner itself is started by, so the
 # harness's servers are its neighbours; the network is the VM's own.
 integration() {
-  local name="$1" base="$2" image="$3" vector="$4" cases="$5"
+  local name="$1" base="$2" image="$3" vector="$4" cases="$5" ch="${6:-}"
   # shellcheck disable=SC2086
   docker run --rm --privileged --network host -v /var/run/docker.sock:/var/run/docker.sock \
     -e IT_NAME="dbdr-it-$name" -e IT_PORT_BASE="$base" -e IT_REQUIRE_SMALL_DISK=1 \
-    -e MINIO_BIN=/usr/local/bin/minio ${image:+-e PG_IMAGE="$image"} ${vector:+-e IT_REQUIRE_VECTOR=1} \
+    -e MINIO_BIN=/usr/local/bin/minio ${image:+-e PG_IMAGE="$image"} ${ch:+-e CH_IMAGE="$ch"} ${vector:+-e IT_REQUIRE_VECTOR=1} \
     "$RUNNER" scripts/integration.sh $cases
 }
 
 # Fetch the servers' images first: a registry that drops one request
 # should not cost a shard.
-for image in "$(sed -n 's/^CH_IMAGE=.*:-\(.*\)}"$/\1/p' scripts/integration.sh)" "$(sed -n 's/^PG_IMAGE=.*:-\(.*\)}"$/\1/p' scripts/integration.sh)" "$PG18"; do
+for image in "$(sed -n 's/^CH_IMAGE=.*:-\(.*\)}"$/\1/p' scripts/integration.sh)" "$(sed -n 's/^PG_IMAGE=.*:-\(.*\)}"$/\1/p' scripts/integration.sh)" "$PG18" "$CH24"; do
   docker image inspect "$image" >/dev/null 2>&1 && continue
   for try in 1 2 3 4; do
     docker pull -q "$image" >/dev/null && break
@@ -122,5 +127,7 @@ for ((i = 0; i < ${#RUNS[@]}; i += JOBS)); do
   done
   finish_steps
 done
+step "integration-ch24" integration ch24 19040 "" "" "$CH24_CASES" "$CH24"
+finish_steps
 grep -h "^passed:\|^skip " "$LOGS"/integration-*.log
 exit "$FAILED"

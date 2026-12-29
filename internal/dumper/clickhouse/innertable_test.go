@@ -16,7 +16,6 @@ import (
 	"github.com/littlebitlabs/dbdr/internal/dumper"
 	"github.com/littlebitlabs/dbdr/internal/exitcode"
 	"github.com/littlebitlabs/dbdr/internal/resume"
-	"github.com/littlebitlabs/dbdr/internal/tablefilter"
 )
 
 // Bug 0022: the rows of a materialized view without TO are loaded into
@@ -198,39 +197,5 @@ func TestPutBack_AttachesWhatAKilledRunLeftOff(t *testing.T) {
 	f.attachFails = true
 	if err := d.PutBack(context.Background(), cfg); err == nil || !strings.Contains(err.Error(), "`d1`.`mv`") {
 		t.Errorf("want an error that names the view, got %v", err)
-	}
-}
-
-func TestBeforeLoad_RefreshableViews(t *testing.T) {
-	appends := strings.Replace(innerDDL, "d1.mv ", "d1.mv REFRESH EVERY 1 HOUR APPEND ", 1)
-	server := func(create string) *fakeServer {
-		f := innerServer()
-		f.views, f.own = viewRow("mv", create), ownRow(innerUUID, create)
-		return f
-	}
-
-	f := server(appends)
-	_, err := (&Dumper{}).BeforeLoad(context.Background(), f.cfg(t), mvRefs)
-	if err == nil || exitcode.Of(err) != exitcode.Refused || !strings.Contains(err.Error(), "--exclude-table=mv") {
-		t.Fatalf("want a refusal that says how to go on, got %v", err)
-	}
-	if got := strings.Join(f.requests(), " "); strings.Contains(got, "detach") || strings.Contains(got, "insert") {
-		t.Errorf("something was changed before the refusal: %s", got)
-	}
-
-	// Left out of the run, as the refusal says to: off for the load, and
-	// not refused.
-	f = server(appends)
-	cfg := f.cfg(t)
-	if cfg.Tables, err = tablefilter.New(nil, []string{"mv"}); err != nil {
-		t.Fatal(err)
-	}
-	if after, err := (&Dumper{}).BeforeLoad(context.Background(), cfg, mvRefs); err != nil || after == nil {
-		t.Errorf("with --exclude-table=mv: %v (after nil: %v)", err, after == nil)
-	}
-
-	f = server(strings.Replace(appends, " APPEND", "", 1))
-	if after, err := (&Dumper{}).BeforeLoad(context.Background(), f.cfg(t), mvRefs); err != nil || after == nil {
-		t.Errorf("a view that replaces its rows: %v (after nil: %v)", err, after == nil)
 	}
 }

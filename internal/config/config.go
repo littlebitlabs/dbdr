@@ -107,7 +107,14 @@ type Config struct {
 	DumpMVData      bool
 	// ViewsFire is for a restore: the archive was made with
 	// --rebuild-mv-data, and materialized views stay on during the load.
-	ViewsFire        bool
+	ViewsFire bool
+	// RenamedFrom is for a restore: the database that the archive was made
+	// of, if --database gives its tables to another one.
+	RenamedFrom string
+	// PortableData is for a restore: the rows come from .dbdata files. They
+	// go over the engine's own protocol alone, and so must all the rest: a
+	// ClickHouse server may have its HTTP port closed.
+	PortableData     bool
 	AddDropStatement bool
 
 	// Tables is --include-table / --exclude-table: which tables a dump

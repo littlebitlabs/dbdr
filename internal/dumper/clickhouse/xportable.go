@@ -75,7 +75,7 @@ func introspectColumnsPortable(ctx context.Context, d *Dumper, database string) 
 // separate table, and Distributed/Dictionary/streaming engines source
 // data elsewhere -- hasData() already encodes exactly this distinction.
 func portableTables(ctx context.Context, d *Dumper, cfg *config.Config) ([]*entity, error) {
-	entities, err := introspect(ctx, d.conn, cfg.Database)
+	entities, err := d.entities(ctx, cfg.Database)
 	if err != nil {
 		return nil, fmt.Errorf("clickhouse: introspect database %q: %w", cfg.Database, err)
 	}
@@ -103,6 +103,9 @@ func portableTables(ctx context.Context, d *Dumper, cfg *config.Config) ([]*enti
 	}
 	if !cfg.SchemaOnly {
 		leaveElsewhere(safe.Stderr, entities, cfg)
+	}
+	if err := d.sayLeftOut(ctx, safe.Stderr, entities, cfg); err != nil {
+		return nil, err
 	}
 	sort.Slice(tables, func(i, j int) bool { return tables[i].Name < tables[j].Name }) // no real inter-table dependencies exist among plain ClickHouse tables (no FKs)
 	return tables, nil
@@ -747,7 +750,7 @@ func (d *Dumper) LoadPortableData(ctx context.Context, cfg *config.Config, r io.
 			}
 		}
 
-		insertQuery, byList := portableInsert(cfg.Database, name, cols)
+		insertQuery, byList := portableInsert(cfg.Database, d.hidden.of(cfg.Database, name), cols)
 		batch, err := d.conn.PrepareBatch(ctx, insertQuery)
 		if err != nil {
 			return fmt.Errorf("clickhouse: prepare batch for %s: %w", name, err)

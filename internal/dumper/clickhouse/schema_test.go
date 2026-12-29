@@ -54,7 +54,7 @@ func TestWriteSchema_AddDropFalse_NoDropAtAll(t *testing.T) {
 	e := &entity{Database: "shop", Name: "customers", Engine: "MergeTree", CreateQuery: "CREATE TABLE shop.customers (id UInt32) ENGINE = MergeTree"}
 
 	var buf strings.Builder
-	if err := writeSchema(&buf, e, false); err != nil {
+	if err := writeSchema(&buf, e, &config.Config{AddDropStatement: false}); err != nil {
 		t.Fatalf("writeSchema: %v", err)
 	}
 	if strings.Contains(buf.String(), "DROP") {
@@ -69,7 +69,7 @@ func TestWriteSchema_AddDropTrue_PlainTableGetsOwnDrop(t *testing.T) {
 	e := &entity{Database: "shop", Name: "customers", Engine: "MergeTree", CreateQuery: "CREATE TABLE shop.customers (id UInt32) ENGINE = MergeTree"}
 
 	var buf strings.Builder
-	if err := writeSchema(&buf, e, true); err != nil {
+	if err := writeSchema(&buf, e, &config.Config{AddDropStatement: true}); err != nil {
 		t.Fatalf("writeSchema: %v", err)
 	}
 	if !strings.Contains(buf.String(), "DROP TABLE IF EXISTS `shop`.`customers`;") {
@@ -90,7 +90,7 @@ func TestWriteSchema_AddDropTrue_ViewSkipsOwnDrop(t *testing.T) {
 	for _, e := range cases {
 		t.Run(e.Engine, func(t *testing.T) {
 			var buf strings.Builder
-			if err := writeSchema(&buf, e, true); err != nil {
+			if err := writeSchema(&buf, e, &config.Config{AddDropStatement: true}); err != nil {
 				t.Fatalf("writeSchema: %v", err)
 			}
 			if strings.Contains(buf.String(), "DROP") {
@@ -130,10 +130,10 @@ func TestSchemaOnlyWithDrops_EveryObjectIsDropped(t *testing.T) {
 	var with, without bytes.Buffer
 	writeDropViewsPreamble(&with, "d1", entities)
 	for _, e := range entities {
-		if err := writeSchema(&with, e, true); err != nil {
+		if err := writeSchema(&with, e, &config.Config{AddDropStatement: true}); err != nil {
 			t.Fatal(err)
 		}
-		if err := writeSchema(&without, e, false); err != nil {
+		if err := writeSchema(&without, e, &config.Config{AddDropStatement: false}); err != nil {
 			t.Fatal(err)
 		}
 	}

@@ -125,6 +125,10 @@ func extraDependencies(e *entity) []string {
 		if m := distributedEngineRe.FindStringSubmatch(e.EngineFull); len(m) == 3 && m[1] == e.Database {
 			deps = append(deps, m[2])
 		}
+	case "Alias":
+		if t, ok := (serverViews{}).passedTo(e.ref(), tableEngine{e.Engine, e.EngineFull}); ok && t.Database == e.Database {
+			deps = append(deps, t.Table)
+		}
 	case "Dictionary":
 		if tm := dictSourceTableRe.FindStringSubmatch(e.CreateQuery); tm != nil {
 			if dm := dictSourceDBRe.FindStringSubmatch(e.CreateQuery); dm == nil || dm[1] == e.Database {

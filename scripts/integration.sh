@@ -25,6 +25,8 @@
 #        ch-mv-inner                                   (bug 0022)
 #        ch-mv-target                                  (bug 0023)
 #        hostile-names                                 (bug 0029)
+#        ch-view-through ch-view-refresh ch-view-renamed
+#        ch-detached ch-engines portable-views         (bug 0025)
 #        ch-restore-beside pg-restore-beside           (bug 0015)
 #        pg-partitions                                 (bug 0016)
 #        pg-generated                                  (bug 0017)
@@ -115,7 +117,8 @@ ALL_CASES=(ch-sql ch-native ch-portable-ch ch-portable-pg pg-native pg-portable-
   s3-formats s3-failures resume-dump resume-restore ch-incremental pg-incremental
   portable-missing-file portable-schemas ch-mv-inner ch-mv-target hostile-names
   portable-values pg-not-valid ch-materialized
-  ch-sql-types pg-dotted-names pg-schema-complete pg-reported)
+  ch-sql-types pg-dotted-names pg-schema-complete pg-reported
+  ch-view-through ch-view-refresh ch-view-renamed ch-detached ch-engines portable-views)
 [ ${#CASES[@]} -eq 0 ] && CASES=("${ALL_CASES[@]}")
 for c in "${CASES[@]}"; do
   [[ " ${ALL_CASES[*]} " == *" $c "* ]] || { echo "unknown case: $c" >&2; exit 2; }
@@ -778,12 +781,6 @@ in_totals() {
     echo "$t $(ch_q "$1" "SELECT count(), sum(cityHash64(*)) FROM $2.$t")"
   done
 }
-# in_refreshed <query> <want> -- waits until the destination answers so.
-in_refreshed() {
-  local i; for i in $(seq 1 40); do [ "$(ch_q $IT_NAME-ch-dst "$1")" != "$2" ] || return 0; sleep 0.5; done
-  echo "FAIL ch-mv-inner: [$1] did not become $2" >&2; return 1
-}
-
 # Bug 0022: a view with no TO table is loaded while it is detached, into
 # the hidden table that holds its rows.
 case_ch-mv-inner() {
@@ -898,7 +895,7 @@ SQL
   expect_eq "ch-mv-inner (the view is attached again)" 40001 "$(ch_q $dst "SELECT count() FROM it_in.mv")"
 
   # Views with a schedule of their own: one that replaces its rows at each
-  # refresh, and one that adds to them, which is refused.
+  # refresh, and one that adds to them.
   ch_fresh it_in
   ch_multi $src <<'SQL'
 CREATE TABLE it_in.src (id UInt64) ENGINE = MergeTree ORDER BY id;
@@ -912,17 +909,9 @@ SQL
   want="$(in_totals $src it_in)"
   expect_eq "ch-mv-inner fixture (refreshable views)" "adds 20 redo 20 src 10" "$(echo "$want" | awk '{print $1, $2}' | paste -sd' ' -)"
   dbdr_ch_src -db=it_in --only=data -fmt=native --schema-output="$d/r.sql" -o="$d/r.zip"
-  rc_is "ch-mv-inner (REFRESH ... APPEND)" 4 "SYSTEM STOP VIEW \`it_in\`.\`adds\`" restore_ch_dst -s="$d/r.sql" -d="$d/r.zip"
-  expect_eq "ch-mv-inner (the refusal loaded nothing)" "0 3" "$(ch_q $dst "SELECT (SELECT count() FROM it_in.src), (SELECT count() FROM system.tables WHERE database = 'it_in' AND NOT startsWith(name, '.'))" | tr '\t' ' ')"
-  rc_is "ch-mv-inner (REFRESH, and the other left out)" 0 "it_in.redo refreshes itself: its rows are replaced at its next refresh" \
-    restore_ch_dst -d="$d/r.zip" --exclude-table=adds
-  in_refreshed "SELECT count() FROM it_in.redo" 10
-  # What the refusal says to do for the one that adds.
-  ch_q $dst "SYSTEM STOP VIEW it_in.adds"; ch_q $dst "TRUNCATE TABLE it_in.adds"
-  python3 -c 'import sys, zipfile; sys.stdout.buffer.write(zipfile.ZipFile(sys.argv[1]).read("it_in/adds.native"))' "$d/r.zip" |
-    docker exec -i $dst clickhouse-client --password "$PASSWORD" --query "INSERT INTO it_in.adds FORMAT Native"
-  ch_q $dst "SYSTEM START VIEW it_in.adds"; sleep 2
-  compare "ch-mv-inner (REFRESH ... APPEND, by hand)" "$(echo "$want" | grep -v redo)" "$(in_totals $dst it_in | grep -v redo)"
+  # Neither refreshes during the load (bug 0025).
+  restore_ch_dst -s="$d/r.sql" -d="$d/r.zip"
+  compare "ch-mv-inner (views with REFRESH)" "$want" "$(in_totals $dst it_in)"
   for db in it_in it_ino; do ch_q $src "DROP DATABASE $db SYNC"; ch_q $dst "DROP DATABASE $db SYNC"; done
 }
 
@@ -1127,7 +1116,7 @@ SQL
 
   dbdr_ch_src -db=it_mg --only=data -fmt=native --rebuild-mv-data -o="$d/gr.zip"
   mt_drop it_mg it_mo; restore_ch_dst -s="$d/it_mo.sql"; restore_ch_dst -s="$d/it_mg.sql" -d="$d/gr.zip"
-  expect_eq "ch-mv-target (--rebuild-mv-data: the view fires into it_mo)" "1440 1440" "$(ch_q $dst "$rows" | tr '\t' ' ')"
+  expect_eq "ch-mv-target (--rebuild-mv-data: nothing is written to it_mo)" "1440 0" "$(ch_q $dst "$rows" | tr '\t' ' ')"
 
   # An archive made before the fix holds the target's rows under the
   # view's name.
@@ -1143,6 +1132,37 @@ SQL
     docker exec -i $dst clickhouse-client --password "$PASSWORD" --query "INSERT INTO it_mo.tgt FORMAT Native"
   expect_eq "ch-mv-target (its rows loaded by hand)" "1440 2880" "$(ch_q $dst "$rows" | tr '\t' ' ')"
   echo "ok   ch-mv-target (old rows of another database, by hand)"
+
+  # The same with a target in the view's own database (bug 0025): loaded
+  # once if the archive has the target too, refused if it does not.
+  ch_fresh it_ms
+  ch_multi $src <<'SQL'
+CREATE TABLE it_ms.src (n UInt64) ENGINE = MergeTree ORDER BY n;
+CREATE TABLE it_ms.a_t (n UInt64) ENGINE = MergeTree ORDER BY n;
+CREATE MATERIALIZED VIEW it_ms.v TO it_ms.a_t AS SELECT n FROM it_ms.src;
+CREATE MATERIALIZED VIEW it_ms.own ENGINE = MergeTree ORDER BY n AS SELECT n FROM it_ms.src;
+INSERT INTO it_ms.src SELECT number FROM numbers(100);
+SQL
+  local ms="SELECT (SELECT count() FROM it_ms.src), (SELECT count() FROM it_ms.a_t), (SELECT count() FROM it_ms.own)"
+  dbdr_ch_src -db=it_ms --only=data -fmt=native --schema-output="$d/ms.sql" -o="$d/ms.zip"
+  mt_zip "$d/ms.zip" "$d/ms2.zip" 'e["it_ms/v.native"] = e["it_ms/a_t.native"]'
+  mt_zip "$d/ms.zip" "$d/ms1.zip" 'e["it_ms/v.native"] = e.pop("it_ms/a_t.native")'
+  restore_ch_dst -s="$d/ms.sql" -d="$d/ms2.zip" 2>"$d/ms.log"
+  mt_said "ch-mv-target (rows twice in an old archive)" "it_ms.v: the archive has its rows twice, also as it_ms.a_t; loaded once" "$d/ms.log"
+  expect_eq "ch-mv-target (rows twice in an old archive)" "100 100 100" "$(ch_q $dst "$ms" | tr '\t' ' ')"
+  mt_drop it_ms
+  rc_is "ch-mv-target (rows only under the view's name, --dry-run)" 4 "the archive does not have them under that name" restore_ch_dst -s="$d/ms.sql" -d="$d/ms1.zip" --dry-run
+  rc_is "ch-mv-target (rows only under the view's name)" 4 "the archive does not have them under that name" restore_ch_dst -s="$d/ms.sql" -d="$d/ms1.zip"
+  expect_eq "ch-mv-target (this refusal changed nothing)" 0 "$(ch_q $dst "SELECT count() FROM system.databases WHERE name = 'it_ms'")"
+  restore_ch_dst -s="$d/ms.sql"
+  rc_is "ch-mv-target (rows twice, and the target left out)" 4 "leaves it out" restore_ch_dst -d="$d/ms2.zip" --exclude-table=a_t
+  # A login that is not shown the hidden table: the dry run says so too.
+  ch_q $dst "CREATE USER OR REPLACE it_ms_lim IDENTIFIED BY '$PASSWORD'"
+  local t; for t in src a_t v own; do ch_q $dst "GRANT SELECT, INSERT, SHOW, CREATE TABLE, DROP VIEW ON it_ms.$t TO it_ms_lim"; done
+  rc_is "ch-mv-target (no grant on a hidden table, --dry-run)" 4 "the server shows no table" \
+    "$WORK/dbdr" restore -un=it_ms_lim -pn="$CH_DST_TCP" --http-port="$CH_DST_HTTP" --tls=disable -d="$d/ms.zip" --dry-run
+  ch_q $dst "DROP USER it_ms_lim"
+  mt_drop it_ms; ch_q $src "DROP DATABASE it_ms SYNC"
   # An old archive in which that view has no rows is in nobody's way.
   mt_zip "$d/it_mg.zip" "$d/ge.zip" "e['it_mg/mv.native'] = b''"
   mt_drop it_mg it_mo; restore_ch_dst -s="$d/it_mo.sql" -d="$d/it_mo.zip"
@@ -4544,6 +4564,468 @@ LIST
   pg_q $IT_NAME-pg-src postgres "DROP TABLESPACE it_ts" >/dev/null
 }
 
+# ---- views on restore (bug 0025). They also run on ClickHouse 24.8.
+
+# vw_config -- what these cases need of the servers: a keeper, for a
+# database with the engine Replicated, and the settings that an older
+# release wants before it creates some of the objects.
+vw_config() {
+  local c old
+  [ -n "${VW_RELEASE:-}" ] || VW_RELEASE="$(ch_q $IT_NAME-ch-dst "SELECT toUInt32(splitByChar('.', version())[1])")"
+  docker exec $IT_NAME-ch-dst test -e /etc/clickhouse-server/config.d/it-keeper.xml && return 0
+  old=""; [ "$VW_RELEASE" -ge 25 ] || old="<allow_experimental_refreshable_materialized_view>1</allow_experimental_refreshable_materialized_view><allow_experimental_window_view>1</allow_experimental_window_view><allow_experimental_analyzer>0</allow_experimental_analyzer>"
+  for c in $IT_NAME-ch-src $IT_NAME-ch-dst; do
+    docker exec -i $c sh -c 'cat > /etc/clickhouse-server/users.d/it-views.xml' <<XML
+<clickhouse><profiles><default>$old<allow_experimental_time_series_table>1</allow_experimental_time_series_table><allow_experimental_database_replicated>1</allow_experimental_database_replicated></default></profiles></clickhouse>
+XML
+    docker exec -i $c sh -c 'cat > /etc/clickhouse-server/config.d/it-keeper.xml' <<'XML'
+<clickhouse>
+  <keeper_server><tcp_port>9181</tcp_port><server_id>1</server_id>
+    <log_storage_path>/var/lib/clickhouse/coordination/log</log_storage_path><snapshot_storage_path>/var/lib/clickhouse/coordination/snapshots</snapshot_storage_path>
+    <raft_configuration><server><id>1</id><hostname>localhost</hostname><port>9234</port></server></raft_configuration></keeper_server>
+  <zookeeper><node><host>localhost</host><port>9181</port></node></zookeeper>
+  <macros><shard>s1</shard><replica>r1</replica></macros>
+</clickhouse>
+XML
+    docker restart $c >/dev/null
+    wait_for "$c" ch_q "$c" "SELECT 1"
+  done
+}
+# vw_counts <container> <database> <table>... -- "<rows> <rows> ..."
+vw_counts() {
+  local c="$1" db="$2" t out=""; shift 2
+  for t in "$@"; do out="$out $(ch_q "$c" "SELECT count() FROM $db.$t")"; done
+  echo "${out# }"
+}
+# vw_until <container> <wanted> <query> -- polls until the server says so
+vw_until() {
+  local got
+  for _ in $(seq 1 300); do got="$(ch_q "$1" "$3")"; [ "$got" != "$2" ] || return 0; sleep 0.1; done
+  echo "FAIL waiting for [$2] from: $3; the last answer was [$got]" >&2; return 1
+}
+
+# Views that write through tables which keep no rows.
+case_ch-view-through() {
+  vw_config
+  local d="$WORK/vt" src=$IT_NAME-ch-src dst=$IT_NAME-ch-dst; rm -rf "$d"; mkdir -p "$d"
+  ch_fresh it_vt
+  ch_multi $src <<'SQL'
+CREATE TABLE it_vt.src (n UInt64) ENGINE = MergeTree ORDER BY n;
+CREATE TABLE it_vt.t_dist AS it_vt.src;
+CREATE TABLE it_vt.t_buf AS it_vt.src;
+CREATE TABLE it_vt.t_two AS it_vt.src;
+CREATE TABLE it_vt.t_null AS it_vt.src;
+CREATE TABLE it_vt.t_chain AS it_vt.src;
+CREATE TABLE it_vt.dist AS it_vt.src ENGINE = Distributed('default', 'it_vt', 't_dist');
+CREATE TABLE it_vt.buf AS it_vt.src ENGINE = Buffer('it_vt', 't_buf', 1, 1, 1, 1, 1, 1, 1);
+CREATE TABLE it_vt.two AS it_vt.src ENGINE = Distributed('default', 'it_vt', 't_two');
+CREATE TABLE it_vt.two_buf AS it_vt.src ENGINE = Buffer('it_vt', 'two', 1, 1, 1, 1, 1, 1, 1);
+CREATE TABLE it_vt.nul AS it_vt.src ENGINE = Null;
+CREATE MATERIALIZED VIEW it_vt.v_dist TO it_vt.dist AS SELECT n FROM it_vt.src;
+CREATE MATERIALIZED VIEW it_vt.v_buf TO it_vt.buf AS SELECT n FROM it_vt.src;
+CREATE MATERIALIZED VIEW it_vt.v_two TO it_vt.two_buf AS SELECT n FROM it_vt.src;
+CREATE MATERIALIZED VIEW it_vt.v_nul TO it_vt.nul AS SELECT n FROM it_vt.src;
+CREATE MATERIALIZED VIEW it_vt.v_nul2 TO it_vt.t_null AS SELECT n FROM it_vt.nul;
+CREATE MATERIALIZED VIEW it_vt.v_chain TO it_vt.t_chain AS SELECT n FROM it_vt.t_dist;
+SQL
+  local tables="src t_dist t_buf t_two t_null t_chain" one="1 1 1 1 1 1"
+  if [ "$VW_RELEASE" -ge 25 ]; then
+    ch_multi $src <<'SQL'
+CREATE TABLE it_vt.t_al AS it_vt.src;
+CREATE TABLE it_vt.al ENGINE = Alias('t_al');
+CREATE MATERIALIZED VIEW it_vt.v_al TO it_vt.al AS SELECT n FROM it_vt.src;
+SQL
+    tables="$tables t_al"; one="$one 1"
+  fi
+  vt_settle() { ch_q "$1" "OPTIMIZE TABLE it_vt.two_buf"; ch_q "$1" "OPTIMIZE TABLE it_vt.buf"; ch_q "$1" "SYSTEM FLUSH DISTRIBUTED it_vt.dist"; ch_q "$1" "SYSTEM FLUSH DISTRIBUTED it_vt.two"; }
+  ch_q $src "INSERT INTO it_vt.src SELECT number FROM numbers(100)"; vt_settle $src
+  ch_q $src "ALTER TABLE it_vt.src DELETE WHERE n < 50 SETTINGS mutations_sync = 2"
+  # No broker listens there: an insert that reaches this view fails.
+  ch_q $src "CREATE TABLE it_vt.out (n UInt64) ENGINE = Kafka('127.0.0.1:1', 'it', 'it', 'CSV')"
+  ch_q $src "CREATE MATERIALIZED VIEW it_vt.v_out TO it_vt.out AS SELECT n FROM it_vt.src"
+  local want; want="$(vw_counts $src it_vt $tables)"
+  expect_eq "ch-view-through fixture" "50 $(echo "$one" | sed 's/^1 //; s/1/100/g')" "$want"
+
+  dbdr_ch_src -db=it_vt --only=data -fmt=native --schema-output="$d/s.sql" -o="$d/full.zip" 2>"$d/dump.log"
+  restore_ch_dst -s="$d/s.sql" -d="$d/full.zip" 2>"$d/r.log"; vt_settle $dst
+  expect_eq "ch-view-through (native)" "$want" "$(vw_counts $dst it_vt $tables)"
+  echo "ok   ch-view-through (native: every target once)"
+  mt_said "ch-view-through" "detached materialized view it_vt.v_two while it_vt.t_two is loaded from the archive (it writes there through it_vt.two_buf, it_vt.two)" "$d/r.log"
+  mt_said "ch-view-through" "detached materialized view it_vt.v_out for the load: it writes to it_vt.out, whose engine Kafka does not keep rows on this server; nothing is sent there" "$d/r.log"
+  expect_eq "ch-view-through (that view is on again)" 1 "$(ch_q $dst "SELECT count() FROM system.tables WHERE database = 'it_vt' AND name = 'v_out'")"
+  ch_q $dst "DROP TABLE it_vt.v_out SYNC"; ch_q $dst "INSERT INTO it_vt.src VALUES (1000)"; vt_settle $dst
+  local t one_more=""; for t in $want; do one_more="$one_more $((t + 1))"; done
+  expect_eq "ch-view-through (one new row reaches every target once)" "${one_more# }" "$(vw_counts $dst it_vt $tables)"
+  echo "ok   ch-view-through (one new row reaches every target once)"
+
+  mt_drop it_vt
+  dbdr_ch_src -db=it_vt --rebuild-mv-data -o="$d/r.sql" 2>/dev/null
+  ch_multi $dst < "$d/r.sql"; vt_settle $dst
+  # t_null and t_chain are filled by their views, from what the run loads.
+  expect_eq "ch-view-through (SQL, --rebuild-mv-data)" "50 100 100 100 50 100" "$(vw_counts $dst it_vt src t_dist t_buf t_two t_null t_chain)"
+  echo "ok   ch-view-through (SQL, --rebuild-mv-data)"
+
+  if [ "$VW_RELEASE" -ge 25 ]; then
+    # An archive of v0.23.1 has the rows of an Alias as well.
+    mt_drop it_vt
+    mt_zip "$d/full.zip" "$d/old.zip" "e['it_vt/al.native'] = e['it_vt/t_al.native']"
+    restore_ch_dst -s="$d/s.sql" -d="$d/old.zip" 2>"$d/old.log"
+    mt_said "ch-view-through (an Alias in an old archive)" "it_vt.al: the archive has its rows twice, also as it_vt.t_al; loaded once" "$d/old.log"
+    expect_eq "ch-view-through (an Alias in an old archive)" 100 "$(vw_counts $dst it_vt t_al)"
+  fi
+  mt_drop it_vt; ch_q $src "DROP DATABASE it_vt SYNC"
+}
+
+# Views with a schedule of their own. The sources have lost rows since the
+# last refresh, so a refresh during the restore shows.
+case_ch-view-refresh() {
+  vw_config
+  local d="$WORK/vr" src=$IT_NAME-ch-src dst=$IT_NAME-ch-dst st="$WORK/vr.state" v pid rc; rm -rf "$d" "$st"; mkdir -p "$d"
+  ch_fresh it_vr
+  ch_multi $src <<'SQL'
+CREATE TABLE it_vr.src (day Date, n UInt64, pad String) ENGINE = MergeTree PARTITION BY day ORDER BY n;
+INSERT INTO it_vr.src SELECT toDate('2026-01-01') + number % 2, number, randomPrintableASCII(20) FROM numbers(100);
+CREATE TABLE it_vr.t (n UInt64) ENGINE = MergeTree ORDER BY n;
+CREATE TABLE it_vr.zlast (n UInt64, pad String) ENGINE = MergeTree ORDER BY n;
+INSERT INTO it_vr.zlast SELECT number, randomPrintableASCII(100) FROM numbers(30000);
+CREATE MATERIALIZED VIEW it_vr.own REFRESH EVERY 10 YEAR ENGINE = MergeTree ORDER BY n AS SELECT n FROM it_vr.src;
+CREATE MATERIALIZED VIEW it_vr.to_t REFRESH EVERY 10 YEAR TO it_vr.t AS SELECT n FROM it_vr.src;
+SQL
+  local tables="src own t" after="50 50 50" plus="50 100 100"
+  if [ "$VW_RELEASE" -ge 25 ]; then
+    ch_multi $src <<'SQL'
+CREATE TABLE it_vr.ta (n UInt64) ENGINE = MergeTree ORDER BY n;
+CREATE MATERIALIZED VIEW it_vr.to_ta REFRESH EVERY 10 YEAR APPEND TO it_vr.ta AS SELECT n FROM it_vr.src;
+CREATE MATERIALIZED VIEW it_vr.own_a REFRESH EVERY 10 YEAR APPEND ENGINE = MergeTree ORDER BY n AS SELECT n FROM it_vr.src;
+SQL
+    tables="$tables ta own_a"; after="$after 150 150"; plus="$plus 100 100"
+  fi
+  local status="SELECT arrayStringConcat(arraySort(groupUniqArray(status)), ' ') FROM system.view_refreshes WHERE database = 'it_vr'"
+  for v in $tables; do vw_until $src 100 "SELECT count() FROM it_vr.$v"; done
+  ch_q $src "ALTER TABLE it_vr.src DROP PARTITION '2026-01-01'"
+  local want; want="$(vw_counts $src it_vr $tables)"
+  expect_eq "ch-view-refresh fixture" "$plus" "$want"
+  vr_right() { # vr_right <label> -- the rows are the source's, and the views work
+    expect_eq "ch-view-refresh ($1)" "$want" "$(vw_counts $dst it_vr $tables)"
+    expect_eq "ch-view-refresh ($1: every view is on)" Scheduled "$(ch_q $dst "$status")"
+    echo "ok   ch-view-refresh ($1)"
+  }
+
+  dbdr_ch_src -db=it_vr --only=data -fmt=native --schema-output="$d/s.sql" -o="$d/full.zip" 2>/dev/null
+  restore_ch_dst -s="$d/s.sql" -d="$d/full.zip" 2>"$d/r.log"
+  vr_right "native"
+  mt_said "ch-view-refresh" "stopped materialized view it_vr.to_t while it_vr.t is loaded from the archive" "$d/r.log"
+  mt_said "ch-view-refresh" "started materialized view it_vr.own again; it refreshes on its schedule" "$d/r.log"
+  for v in $(ch_q $dst "SELECT view FROM system.view_refreshes WHERE database = 'it_vr'"); do ch_q $dst "SYSTEM REFRESH VIEW it_vr.$v"; done
+  for v in $tables; do vw_until $dst "$(echo "$after" | tr ' ' '\n' | sed -n "$(echo "$tables" | tr ' ' '\n' | grep -nx "$v" | cut -d: -f1)p")" "SELECT count() FROM it_vr.$v"; done
+  echo "ok   ch-view-refresh (a refresh afterwards does what the view is for)"
+
+  mt_drop it_vr
+  dbdr_ch_src -db=it_vr --split-insert-size=10000 -o="$d/all.sql" 2>/dev/null
+  ch_multi $dst < "$d/all.sql"
+  vr_right "SQL"
+  for v in native sql; do
+    mt_drop it_vr
+    if [ $v = native ]; then
+      dbdr_ch_src -db=it_vr --only=data -fmt=native --rebuild-mv-data -o="$d/rb.zip" 2>"$d/rb.log"
+      restore_ch_dst -s="$d/s.sql" -d="$d/rb.zip" 2>/dev/null
+    else
+      dbdr_ch_src -db=it_vr --split-insert-size=10000 --rebuild-mv-data -o="$d/rb.sql" 2>/dev/null
+      ch_multi $dst < "$d/rb.sql"
+    fi
+    vr_right "--rebuild-mv-data, $v"
+  done
+  mt_said "ch-view-refresh" "it_vr.t: data dumped (--rebuild-mv-data does not apply: to_t refreshes on a schedule)" "$d/rb.log"
+
+  # An increment, whose partition replaces one.
+  ch_q $src "INSERT INTO it_vr.src SELECT toDate('2026-01-02'), number, '' FROM numbers(200, 7)"
+  dbdr_ch_src -db=it_vr --only=data -fmt=native -o="$d/1.zip" --base="$d/full.zip.manifest.json" 2>/dev/null
+  mt_drop it_vr
+  restore_ch_dst -s="$d/s.sql" -d="$d/full.zip" --increment="$d/1.zip" 2>/dev/null
+  want="$(vw_counts $src it_vr $tables)"
+  vr_right "an increment"
+
+  # One that the operator stopped stays stopped.
+  mt_drop it_vr; restore_ch_dst -s="$d/s.sql" 2>/dev/null
+  vw_until $dst Scheduled "$status"
+  ch_q $dst "SYSTEM STOP VIEW it_vr.to_t"
+  restore_ch_dst -d="$d/full.zip" --increment="$d/1.zip" 2>"$d/op.log"
+  expect_eq "ch-view-refresh (a view that was stopped before)" "$want Disabled" "$(vw_counts $dst it_vr $tables) $(ch_q $dst "SELECT status FROM system.view_refreshes WHERE database = 'it_vr' AND view = 'to_t'")"
+  mt_said "ch-view-refresh" "materialized view it_vr.to_t was stopped before this restore and stays so" "$d/op.log"
+  dbdr_ch_src -db=it_vr --only=schema -o="$d/none.sql" 2>/dev/null
+  # A dump of a server like that says so.
+  "$WORK/dbdr" -un=default -pn="$CH_DST_TCP" --http-port="$CH_DST_HTTP" --tls=disable -db=it_vr --only=data -fmt=native -o="$d/op.zip" 2>"$d/op.log"
+  mt_said "ch-view-refresh (a dump)" 'it_vr.to_t does not refresh on this server (SYSTEM START VIEW `it_vr`.`to_t`). An interrupted restore can be the cause' "$d/op.log"
+
+  # A login that may not stop a view.
+  mt_drop it_vr; restore_ch_dst -s="$d/s.sql" 2>/dev/null
+  vw_until $dst Scheduled "$status"
+  ch_q $dst "CREATE USER OR REPLACE it_vr_lim IDENTIFIED BY '$PASSWORD'"
+  ch_q $dst "GRANT SELECT, INSERT, SHOW, CREATE TABLE, DROP VIEW ON it_vr.* TO it_vr_lim"; ch_q $dst "GRANT SELECT ON system.view_refreshes TO it_vr_lim"
+  local lim=("$WORK/dbdr" restore -un=it_vr_lim -pn="$CH_DST_TCP" --http-port="$CH_DST_HTTP" --tls=disable -d="$d/full.zip")
+  if [ "$VW_RELEASE" -ge 25 ]; then rc_is "ch-view-refresh (no grant, --dry-run)" 4 "GRANT SYSTEM VIEWS ON" "${lim[@]}" --dry-run; fi
+  rc_is "ch-view-refresh (no grant)" 4 "GRANT SYSTEM VIEWS ON" "${lim[@]}"
+  expect_eq "ch-view-refresh (the refusal loaded nothing, and every view is on)" "0 0 Scheduled" "$(vw_counts $dst it_vr src t) $(ch_q $dst "$status")"
+  ch_q $dst "GRANT SYSTEM VIEWS ON it_vr.* TO it_vr_lim"
+  "${lim[@]}" --increment="$d/1.zip" 2>"$d/lim.log"; ch_q $dst "DROP USER it_vr_lim"
+  vr_right "with the grant"
+  mt_said "ch-view-refresh (a login that may not see what is off)" "it_vr: not checked for detached tables (this login may not read system.detached_tables)" "$d/lim.log"
+
+  # Killed while the views are stopped. zlast is loaded last.
+  local cmd=("$WORK/dbdr" restore -un=default -pn="$CH_DST_TCP" --http-port="$CH_DST_HTTP" --tls=disable -s="$d/s.sql" -d="$d/full.zip" --increment="$d/1.zip" --resume="$st") slow="s.get('stopped') and s.get('current') == 'it_vr/zlast'"
+  mt_drop it_vr
+  res_kill "ch-view-refresh (killed)" KILL "$st" "$slow" "${cmd[@]}" --max-rate=500KB
+  expect_eq "ch-view-refresh (killed: the views are stopped)" Disabled "$(ch_q $dst "$status")"
+  "${cmd[@]}" 2>"$d/res.log"
+  vr_right "killed and resumed"
+  expect_eq "ch-view-refresh (killed and resumed: the last table)" 30000 "$(vw_counts $dst it_vr zlast)"
+
+  # Killed without --resume: the next restore names what is off.
+  mt_drop it_vr
+  "$WORK/dbdr" restore -un=default -pn="$CH_DST_TCP" --http-port="$CH_DST_HTTP" --tls=disable -s="$d/s.sql" -d="$d/full.zip" --max-rate=500KB >/dev/null 2>&1 & pid=$!
+  vw_until $dst 1 "SELECT count() > 0 AND countIf(status != 'Disabled') = 0 AND (SELECT count() FROM system.tables WHERE database = 'it_vr') > 0 FROM system.view_refreshes WHERE database = 'it_vr'"
+  kill -KILL $pid; wait $pid 2>/dev/null || true
+  "$WORK/dbdr" -un=default -pn="$CH_DST_TCP" --http-port="$CH_DST_HTTP" --tls=disable -db=it_vr --only=data -fmt=native -o="$d/left.zip" 2>"$d/left.log"
+  mt_said "ch-view-refresh (killed without --resume)" 'it_vr.own does not refresh on this server (SYSTEM START VIEW `it_vr`.`own`)' "$d/left.log"
+
+  # Started by somebody during the load: not a success.
+  mt_drop it_vr
+  "$WORK/dbdr" restore -un=default -pn="$CH_DST_TCP" --http-port="$CH_DST_HTTP" --tls=disable -s="$d/s.sql" -d="$d/full.zip" --max-rate=500KB >"$d/ran.log" 2>&1 & pid=$!
+  until grep -q "loading it_vr.zlast" "$d/ran.log"; do kill -0 $pid || { cat "$d/ran.log" >&2; return 1; }; sleep 0.05; done
+  ch_q $dst "SYSTEM START VIEW it_vr.to_t"; rc=0; wait $pid || rc=$?
+  expect_eq "ch-view-refresh (a view that was started during the load)" 1 "$rc"
+  mt_said "ch-view-refresh" "materialized view(s) it_vr.to_t refresh themselves and were started during the load" "$d/ran.log"
+
+  # A database with the engine Replicated: such a view runs on one replica
+  # and is stopped on all. Any other view cannot be taken off there.
+  if [ "$VW_RELEASE" -ge 25 ]; then
+    mt_drop it_vr; ch_q $src "DROP DATABASE it_vr SYNC"
+    ch_q $src "CREATE DATABASE it_vr"
+    ch_multi $src <<'SQL'
+CREATE TABLE it_vr.src (n UInt64) ENGINE = MergeTree ORDER BY n;
+INSERT INTO it_vr.src SELECT number FROM numbers(100);
+CREATE TABLE it_vr.t (n UInt64) ENGINE = MergeTree ORDER BY n;
+CREATE TABLE it_vr.zlast (n UInt64, pad String) ENGINE = MergeTree ORDER BY n;
+INSERT INTO it_vr.zlast SELECT number, randomPrintableASCII(100) FROM numbers(30000);
+CREATE MATERIALIZED VIEW it_vr.to_t REFRESH EVERY 10 YEAR APPEND TO it_vr.t AS SELECT n FROM it_vr.src;
+SQL
+    vw_until $src 100 "SELECT count() FROM it_vr.t"
+    dbdr_ch_src -db=it_vr --only=data -fmt=native --schema-output="$d/rep.sql" -o="$d/rep.zip" 2>/dev/null
+    ch_q $dst "CREATE DATABASE it_vr ENGINE = Replicated('/it/vr$BASE', 's1', 'r1')" >/dev/null
+    rm -f "$st"*
+    cmd=("$WORK/dbdr" restore -un=default -pn="$CH_DST_TCP" --http-port="$CH_DST_HTTP" --tls=disable -s="$d/rep.sql" -d="$d/rep.zip" --resume="$st")
+    res_kill "ch-view-refresh (Replicated, killed)" KILL "$st" "$slow" "${cmd[@]}" --max-rate=500KB
+    expect_eq "ch-view-refresh (Replicated, killed: the view is stopped)" Disabled "$(ch_q $dst "$status")"
+    "${cmd[@]}"
+    expect_eq "ch-view-refresh (Replicated)" "100 100 Scheduled" "$(vw_counts $dst it_vr src t) $(ch_q $dst "$status")"
+    echo "ok   ch-view-refresh (a Replicated database)"
+    ch_q $dst "TRUNCATE TABLE it_vr.zlast" >/dev/null; ch_q $dst "TRUNCATE TABLE it_vr.src" >/dev/null; ch_q $dst "TRUNCATE TABLE it_vr.t" >/dev/null
+    ch_q $dst "CREATE MATERIALIZED VIEW it_vr.plain TO it_vr.t AS SELECT n FROM it_vr.src" >/dev/null
+    rc_is "ch-view-refresh (Replicated, --dry-run)" 4 "has the engine Replicated" restore_ch_dst -d="$d/rep.zip" --dry-run
+    rc_is "ch-view-refresh (Replicated, a view without a schedule)" 4 "has the engine Replicated" restore_ch_dst -d="$d/rep.zip"
+    expect_eq "ch-view-refresh (Replicated: nothing was loaded)" "0 0 Scheduled" "$(vw_counts $dst it_vr src t) $(ch_q $dst "$status")"
+  fi
+  mt_drop it_vr; ch_q $src "DROP DATABASE it_vr SYNC"
+}
+
+# --database gives the tables to another database, whose views still write
+# to the old one.
+case_ch-view-renamed() {
+  local d="$WORK/vn" src=$IT_NAME-ch-src dst=$IT_NAME-ch-dst; rm -rf "$d"; mkdir -p "$d"
+  ch_fresh it_vn it_vn2
+  ch_multi $src <<'SQL'
+CREATE TABLE it_vn.src (n UInt64) ENGINE = MergeTree ORDER BY n;
+CREATE TABLE it_vn.t (n UInt64) ENGINE = MergeTree ORDER BY n;
+CREATE MATERIALIZED VIEW it_vn.mv TO it_vn.t AS SELECT n FROM it_vn.src;
+INSERT INTO it_vn.src SELECT number FROM numbers(100);
+SQL
+  dbdr_ch_src -db=it_vn --only=data -fmt=native --schema-output="$d/s.sql" -o="$d/full.zip" 2>/dev/null
+  dbdr_ch_src -db=it_vn --only=data -fmt=native --rebuild-mv-data -o="$d/rb.zip" 2>/dev/null
+  restore_ch_dst -s="$d/s.sql" -d="$d/full.zip" 2>/dev/null
+  vn_copy() {
+    mt_drop it_vn2
+    ch_multi $dst <<'SQL'
+CREATE DATABASE it_vn2;
+CREATE TABLE it_vn2.src AS it_vn.src;
+CREATE TABLE it_vn2.t AS it_vn.t;
+CREATE MATERIALIZED VIEW it_vn2.mv TO it_vn.t AS SELECT n FROM it_vn2.src;
+SQL
+  }
+  vn_counts() { echo "$(vw_counts $dst it_vn src t) $(vw_counts $dst it_vn2 src t)"; }
+  vn_copy
+  restore_ch_dst -db=it_vn2 -d="$d/full.zip" 2>"$d/r.log"
+  expect_eq "ch-view-renamed" "100 100 100 100" "$(vn_counts)"
+  mt_said "ch-view-renamed" "detached materialized view it_vn2.mv for the load: it writes to database it_vn, which the archive does not hold; rows inserted into it_vn2.src from now on go to it_vn.t" "$d/r.log"
+  vn_copy
+  rc_is "ch-view-renamed (--rebuild-mv-data, --dry-run)" 4 'Create it again with TO `it_vn2`.`t`' restore_ch_dst -db=it_vn2 -d="$d/rb.zip" --dry-run
+  rc_is "ch-view-renamed (--rebuild-mv-data)" 4 'Create it again with TO `it_vn2`.`t`' restore_ch_dst -db=it_vn2 -d="$d/rb.zip"
+  expect_eq "ch-view-renamed (the refusal loaded nothing)" "100 100 0 0" "$(vn_counts)"
+  ch_multi $dst <<'SQL'
+DROP TABLE it_vn2.mv SYNC;
+CREATE MATERIALIZED VIEW it_vn2.mv TO it_vn2.t AS SELECT n FROM it_vn2.src;
+SQL
+  restore_ch_dst -db=it_vn2 -d="$d/rb.zip" 2>/dev/null
+  expect_eq "ch-view-renamed (as the message says to)" "100 100 100 100" "$(vn_counts)"
+  # An archive from before the mark for --rebuild-mv-data.
+  vn_copy; mt_zip "$d/rb.zip" "$d/old.zip" pass
+  restore_ch_dst -db=it_vn2 -d="$d/old.zip" 2>"$d/old.log"
+  mt_said "ch-view-renamed (an archive without the mark)" "it_vn2.t stays empty: the archive has no rows of it" "$d/old.log"
+  expect_eq "ch-view-renamed (it_vn never changes)" "100 100 100 0" "$(vn_counts)"
+  echo "ok   ch-view-renamed (it_vn never changes)"
+  mt_drop it_vn it_vn2
+}
+
+# What is detached is in no dump.
+case_ch-detached() {
+  vw_config
+  local d="$WORK/vd" src=$IT_NAME-ch-src dst=$IT_NAME-ch-dst; rm -rf "$d"; mkdir -p "$d"
+  ch_fresh it_vd
+  ch_multi $src <<'SQL'
+CREATE TABLE it_vd.src (n UInt64) ENGINE = MergeTree ORDER BY n;
+CREATE TABLE it_vd.t (n UInt64) ENGINE = MergeTree ORDER BY n;
+CREATE MATERIALIZED VIEW it_vd.mv ENGINE = MergeTree ORDER BY n AS SELECT n FROM it_vd.src;
+INSERT INTO it_vd.src SELECT number FROM numbers(7);
+DETACH TABLE it_vd.mv;
+DETACH TABLE it_vd.t PERMANENTLY;
+SQL
+  vd_left() { python3 -c 'import json, sys; print("\n".join(json.load(open(sys.argv[1]))["databases"][0].get("left_out", [])))' "$1" >"$d/left"; }
+  dbdr_ch_src -db=it_vd --only=data -fmt=native --schema-output="$d/s.sql" -o="$d/full.zip" 2>"$d/dump.log"
+  vd_left "$d/full.zip.manifest.json"
+  local f
+  for f in dump.log left; do
+    mt_said "ch-detached ($f)" 'it_vd.mv: detached, not in this dump (ATTACH TABLE `it_vd`.`mv` to include it)' "$d/$f"
+    mt_said "ch-detached ($f)" 'it_vd.t: detached, not in this dump' "$d/$f"
+    mt_said "ch-detached ($f)" 'the table of a view that is not there, detached or not shown to this login; its 7 row(s) are not in this dump' "$d/$f"
+  done
+  mt_said "ch-detached" "3 thing(s) of the source are not in the dump" "$d/dump.log"
+  expect_eq "ch-detached (each is said once)" 1 "$(grep -c 'it_vd.mv: detached' "$d/dump.log")"
+  local fmt; for fmt in sql portable; do
+    if [ $fmt = sql ]; then dbdr_ch_src -db=it_vd -o="$d/x.sql" 2>/dev/null; vd_left "$d/x.sql.manifest.json"
+    else dbdr_ch_src -db=it_vd --only=data -fmt=portable -o="$d/x.dbdata" 2>/dev/null; vd_left "$d/x.dbdata.manifest.json"; fi
+    mt_said "ch-detached ($fmt)" 'it_vd.mv: detached, not in this dump' "$d/left"
+  done
+
+  # A login that may not read the list still learns of the rows.
+  ch_q $src "CREATE USER OR REPLACE it_vd_lim IDENTIFIED BY '$PASSWORD'"; ch_q $src "GRANT SELECT ON it_vd.* TO it_vd_lim"; ch_q $src "GRANT SELECT ON system.parts TO it_vd_lim"
+  "$WORK/dbdr" -un=it_vd_lim -pn="$CH_SRC_TCP" --http-port="$CH_SRC_HTTP" --tls=disable -db=it_vd --only=data -fmt=native -o="$d/lim.zip" 2>/dev/null
+  ch_q $src "DROP USER it_vd_lim"; vd_left "$d/lim.zip.manifest.json"
+  mt_said "ch-detached (no grant)" "it_vd: not checked for detached tables (this login may not read system.detached_tables)" "$d/left"
+  mt_said "ch-detached (no grant)" "its 7 row(s) are not in this dump" "$d/left"
+
+  # The restore names what is off at the destination, and leaves it.
+  restore_ch_dst -s="$d/s.sql" 2>/dev/null
+  ch_q $dst "CREATE MATERIALIZED VIEW it_vd.mv ENGINE = MergeTree ORDER BY n AS SELECT n FROM it_vd.src"; ch_q $dst "DETACH TABLE it_vd.mv"
+  restore_ch_dst -d="$d/full.zip" 2>"$d/r.log"
+  mt_said "ch-detached (restore)" 'it_vd.mv is detached and will stay so (ATTACH TABLE `it_vd`.`mv`). An interrupted restore can be the cause' "$d/r.log"
+  expect_eq "ch-detached (it stays so)" "7 0" "$(vw_counts $dst it_vd src) $(ch_q $dst "SELECT count() FROM system.tables WHERE database = 'it_vd' AND name = 'mv'")"
+  mt_drop it_vd; ch_q $src "DROP DATABASE it_vd SYNC"
+}
+
+# Engines with rows that a SELECT does not give, or not here.
+case_ch-engines() {
+  vw_config
+  local d="$WORK/ve" src=$IT_NAME-ch-src dst=$IT_NAME-ch-dst; rm -rf "$d"; mkdir -p "$d"
+  ch_fresh it_ve it_ve2
+  ch_multi $src <<'SQL'
+CREATE TABLE it_ve2.far (n UInt64) ENGINE = MergeTree ORDER BY n;
+INSERT INTO it_ve2.far VALUES (1);
+CREATE TABLE it_ve.src (n UInt64, ts DateTime) ENGINE = MergeTree ORDER BY n;
+INSERT INTO it_ve.src SELECT number, now() FROM numbers(5);
+CREATE TABLE it_ve.t (n UInt64) ENGINE = MergeTree ORDER BY n;
+INSERT INTO it_ve.t VALUES (1), (2);
+CREATE TABLE it_ve.buf AS it_ve.t ENGINE = Buffer('it_ve', 't', 1, 10000, 10000, 1000000, 1000000, 100000000, 100000000);
+INSERT INTO it_ve.buf VALUES (3), (4), (5);
+CREATE TABLE it_ve.buf_empty AS it_ve.t ENGINE = Buffer('it_ve', 't', 1, 10000, 10000, 1000000, 1000000, 100000000, 100000000);
+CREATE TABLE it_ve.no_file (n UInt64) ENGINE = File(CSV);
+CREATE TABLE it_ve.file (n UInt64) ENGINE = File(CSV);
+INSERT INTO it_ve.file VALUES (1), (2);
+CREATE TABLE it_ve.members (n UInt64) ENGINE = Set;
+INSERT INTO it_ve.members VALUES (1), (2), (3);
+CREATE TABLE it_ve.series ENGINE = TimeSeries;
+SQL
+  if [ "$VW_RELEASE" -ge 25 ]; then
+    ch_q $src "CREATE TABLE it_ve.al ENGINE = Alias('t')"; ch_q $src "CREATE TABLE it_ve.al2 ENGINE = Alias('it_ve2', 'far')"
+    ch_q $src "INSERT INTO it_ve.al VALUES (6)"
+  else
+    ch_q $src "CREATE WINDOW VIEW it_ve.win ENGINE = MergeTree ORDER BY c AS SELECT count(n) AS c FROM it_ve.src GROUP BY tumble(ts, INTERVAL '1' SECOND) AS wid"
+  fi
+  dbdr_ch_src -db=it_ve --only=data -fmt=native --schema-output="$d/s.sql" -o="$d/full.zip" 2>"$d/dump.log"
+  python3 -c 'import json, sys; print("\n".join(json.load(open(sys.argv[1]))["databases"][0].get("left_out", [])))' "$d/full.zip.manifest.json" >"$d/left"
+  mt_said "ch-engines" 'it_ve.buf: 3 row(s) not yet in it_ve.t, and not in this dump (OPTIMIZE TABLE `it_ve`.`buf` writes them on)' "$d/left"
+  mt_said "ch-engines" "it_ve.members: this server cannot read a table with engine Set; its rows are not in this dump" "$d/left"
+  if [ "$VW_RELEASE" -ge 25 ]; then
+    mt_said "ch-engines" "it_ve.al2: an Alias of it_ve2.far; its rows are not in this dump, dump database it_ve2 as well" "$d/left"
+    expect_eq "ch-engines (what is left out)" 3 "$(wc -l <"$d/left" | tr -d ' ')"
+  else
+    mt_said "ch-engines" "it_ve.win: a window view with a table of its own; the rows in it are not in this dump" "$d/left"
+    mt_said "ch-engines" "it_ve.series: this server cannot read a table with engine TimeSeries; its rows are not in this dump" "$d/left"
+    expect_eq "ch-engines (what is left out)" 4 "$(wc -l <"$d/left" | tr -d ' ')"
+    # This release does not take back its own statement for that table.
+    ch_q $src "DROP TABLE it_ve.series SYNC"
+    dbdr_ch_src -db=it_ve --only=data -fmt=native --schema-output="$d/s.sql" -o="$d/full.zip" 2>/dev/null
+  fi
+  ch_q $dst "CREATE DATABASE it_ve2"; ch_q $dst "CREATE TABLE it_ve2.far (n UInt64) ENGINE = MergeTree ORDER BY n"
+  restore_ch_dst -s="$d/s.sql" -d="$d/full.zip" 2>"$d/r.log"
+  if [ "$VW_RELEASE" -ge 25 ]; then
+    expect_eq "ch-engines (restore)" "5 3 2 0 0" "$(vw_counts $dst it_ve src t file members) $(vw_counts $dst it_ve2 far)"
+  else
+    expect_eq "ch-engines (restore)" "5 2 2" "$(vw_counts $dst it_ve src t file)"
+  fi
+  echo "ok   ch-engines (native)"
+  # The other formats read the same tables.
+  dbdr_ch_src -db=it_ve -o="$d/x.sql" 2>/dev/null
+  dbdr_ch_src -db=it_ve --only=data -fmt=portable -o="$d/x.dbdata" 2>/dev/null
+  echo "ok   ch-engines (SQL and portable dumps do not stop)"
+  dbdr_ch_src -db=it_ve --only=data -fmt=native -o="$d/dry.zip" --dry-run >/dev/null 2>&1
+  mt_drop it_ve it_ve2; ch_q $src "DROP DATABASE it_ve SYNC"; ch_q $src "DROP DATABASE it_ve2 SYNC"
+}
+
+# A portable load among the views of the destination, whose HTTP port dbdr
+# does not need for that.
+case_portable-views() {
+  vw_config
+  local d="$WORK/vp" src=$IT_NAME-ch-src dst=$IT_NAME-ch-dst v; rm -rf "$d"; mkdir -p "$d"
+  ch_fresh it_vp it_vp2; pg_fresh it_vp
+  ch_multi $src <<'SQL'
+CREATE TABLE it_vp.src (n UInt64) ENGINE = MergeTree ORDER BY n;
+CREATE TABLE it_vp.t (n UInt64) ENGINE = MergeTree ORDER BY n;
+INSERT INTO it_vp.src SELECT number FROM numbers(50);
+INSERT INTO it_vp.t SELECT number FROM numbers(100);
+SQL
+  pg_q $IT_NAME-pg-src it_vp "CREATE TABLE src AS SELECT g::bigint AS n FROM generate_series(1, 50) g; CREATE TABLE t AS SELECT g::bigint AS n FROM generate_series(1, 100) g" >/dev/null
+  dbdr_ch_src -db=it_vp --only=data -fmt=portable -o="$d/ch.dbdata" 2>/dev/null
+  dbdr_pg_src -db=it_vp --only=data -fmt=portable -o="$d/pg.dbdata" 2>/dev/null
+  vp_dst() {
+    mt_drop it_vp it_vp2
+    ch_multi $dst <<'SQL'
+CREATE DATABASE it_vp; CREATE DATABASE it_vp2;
+CREATE TABLE it_vp.src (n UInt64) ENGINE = MergeTree ORDER BY n;
+CREATE TABLE it_vp.t (n UInt64) ENGINE = MergeTree ORDER BY n;
+CREATE TABLE it_vp2.log (n UInt64) ENGINE = MergeTree ORDER BY n;
+CREATE MATERIALIZED VIEW it_vp.mv TO it_vp.t AS SELECT n FROM it_vp.src;
+CREATE MATERIALIZED VIEW it_vp.far TO it_vp2.log AS SELECT n FROM it_vp.src;
+CREATE MATERIALIZED VIEW it_vp.sched REFRESH EVERY 10 YEAR TO it_vp.t EMPTY AS SELECT n FROM it_vp.src;
+SQL
+  }
+  local no_http=("$WORK/dbdr" restore -un=default -pn="$CH_DST_TCP" --http-port=1 --tls=disable -db=it_vp)
+  for v in ch pg; do
+    vp_dst
+    "${no_http[@]}" -d="$d/$v.dbdata" 2>"$d/r.log"
+    expect_eq "portable-views (from $v)" "50 100 0" "$(vw_counts $dst it_vp src t) $(vw_counts $dst it_vp2 log)"
+    echo "ok   portable-views (from $v, without the HTTP port)"
+    mt_said "portable-views" "detached materialized view it_vp.mv while it_vp.t is loaded from the archive" "$d/r.log"
+    mt_said "portable-views" "stopped materialized view it_vp.sched while it_vp.t is loaded from the archive" "$d/r.log"
+    mt_said "portable-views" 'insert them by hand: INSERT INTO `it_vp2`.`log`' "$d/r.log"
+    ch_q $dst "INSERT INTO it_vp.src VALUES (1000)"
+    expect_eq "portable-views (the views are on again)" "51 101 1 Scheduled" \
+      "$(vw_counts $dst it_vp src t) $(vw_counts $dst it_vp2 log) $(ch_q $dst "SELECT status FROM system.view_refreshes WHERE database = 'it_vp'")"
+  done
+  vp_dst
+  "${no_http[@]}" -d="$d/ch.dbdata" --dry-run >"$d/dry.log" 2>&1
+  mt_said "portable-views (--dry-run)" "ok   views" "$d/dry.log"
+  mt_drop it_vp it_vp2; pg_done it_vp
+}
+
 # ---------------------------------------------------------------- main
 
 build_dbdr
@@ -4564,7 +5046,9 @@ for c in "${CASES[@]}"; do
   rc=$?
   set -e
   stop_proxy
-  if [ $rc -eq 0 ]; then PASSED+=("$c"); else FAILED+=("$c"); fi
+  if [ $rc -eq 0 ]; then PASSED+=("$c"); else FAILED+=("$c")
+    # A case can stop on a command whose output went to a file.
+    l="$(ls -t "$WORK"/v?/*.log 2>/dev/null | head -1)"; [ -z "$l" ] || { echo "the last output in ${l##*/}:"; tail -5 "$l"; } >&2; fi
 done
 
 echo

@@ -31,6 +31,7 @@ tested). Each bug also has a GitHub issue.
 | 22 | [#47](https://github.com/littlebitlabs/dbdr/issues/47) | A native ClickHouse restore fails if a materialized view has no `TO` table | fixed (v0.23.1) | [research](0022-native-restore-inner-table-view-research.md) | [design](0022-native-restore-inner-table-view-design.md) |
 | 23 | [#48](https://github.com/littlebitlabs/dbdr/issues/48) | The table a materialized view writes to is misread: its rows are left out of the dump, or loaded twice | fixed (v0.23.1) | [research](0023-view-target-misread-research.md) | [design](0023-view-target-misread-design.md) |
 | 24 | [#49](https://github.com/littlebitlabs/dbdr/issues/49) | v0.21.1: a portable restore from `./<file>` without `--schema` loads large tables twice | fixed (v0.21.2) | [research](0024-portable-file-loaded-twice-research.md) | [design](0024-portable-file-loaded-twice-design.md) |
+| 25 | [#50](https://github.com/littlebitlabs/dbdr/issues/50) | ClickHouse: a restore doubles, replaces or sends out rows around materialized views, and a dump does not say what it leaves out | fixed (v0.24.1) | [research](0025-views-on-restore-research.md) | [design](0025-views-on-restore-design.md) |
 | 26 | - | Dumps leave something out, or change it, without a word: ClickHouse values in SQL, PostgreSQL comments, constraints, sequence values and more, tables with one name | fixed (v0.24.1) | [research](0026-silent-omissions-research.md) | [design](0026-silent-omissions-design.md) |
 | 27 | - | The portable format changes dates, times and arrays of arrays without a message | fixed (v0.24.1) | [research](0027-portable-values-research.md) | [design](0027-portable-values-design.md) |
 | 28 | - | Dumps that exit 0 and cannot be restored (`bytea`, arrays, `NOT VALID`), and `MATERIALIZED` columns that are computed anew | fixed (v0.24.1) | [research](0028-unrestorable-dumps-research.md) | [design](0028-unrestorable-dumps-design.md) |
@@ -116,3 +117,9 @@ checked by the integration cases `ch-sql-types`, `pg-dotted-names`,
 Bug 32 was found on 2026-12-29 while bug 26 was fixed, and reproduced that day
 on PostgreSQL 17.10. Its design waits for approval; one small part, `DROP
 MATERIALIZED VIEW` with `--add-drop-statement`, is fixed (v0.24.1).
+
+Bug 25 was found on 2026-12-29 while bugs 22 and 23 were fixed, and
+reproduced on ClickHouse 26.10.40.7 and 24.8. Three independent reviews
+approved its design that day, with changes. The fix is checked by the
+integration cases `ch-view-through`, `ch-view-refresh`, `ch-view-renamed`,
+`ch-detached`, `ch-engines` and `portable-views`, which CI runs on both.

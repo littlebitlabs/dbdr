@@ -134,10 +134,12 @@ A native restore (`--data=<file>.zip`) needs these as well:
 | `SELECT ON system.tables`, and `TABLE` rights to `DETACH`/`ATTACH` the database's materialized views (`SHOW`, `DROP VIEW` and `CREATE TABLE` in ClickHouse's grant model, the last also for a view) | a view is detached while the table it writes to is loaded from the archive, and attached again afterwards |
 | the same rights in any other database that has a view which reads a loaded table, or that a view of this one writes on to | such a view is detached too, so that no loaded row reaches a database that is not in the archive |
 | all of these on the whole database (`ON shop.*`), if a materialized view has no `TO` table | the view's rows are loaded into its hidden table, `.inner_id.<uuid>`, whose name is new after each restore; a grant on the view does not cover it |
+| `SYSTEM VIEWS` on the same databases and `SELECT ON system.view_refreshes`, if a materialized view has `REFRESH` | such a view is stopped during the load and started again; without the grants nothing is loaded |
+| `SELECT ON system.detached_tables` (optional, for a dump too) | names tables and views that are detached, and so in no dump; without it the output says that this was not checked |
 | `ALTER DELETE` on the tables, only with `--increment` | the partitions an increment replaces are dropped before their new rows are loaded |
 
 Without `TRUNCATE` a restore still works; it just cannot retry, and a
-network error ends it. Without the right to detach a view whose target
+network error ends it. Without the right to detach or stop a view whose target
 is in the archive, the restore stops before loading anything. If a grant
 is missing, ClickHouse's error names the exact privilege:
 

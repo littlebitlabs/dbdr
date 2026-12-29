@@ -167,8 +167,9 @@ func loadOf(t *testing.T, exclude []string, more ...string) nativeLoad {
 // onServer is a server with these views, each of which reads g.src unless
 // its database is "off".
 func onServer(views ...viewInfo) serverViews {
-	on := serverViews{views: views, readers: map[dumper.TableRef][]dumper.TableRef{}}
+	on := serverViews{views: views, readers: map[dumper.TableRef][]dumper.TableRef{}, tables: map[dumper.TableRef]tableEngine{}}
 	for _, v := range views {
+		on.tables[v.target()] = tableEngine{"MergeTree", ""}
 		if v.Database != "off" {
 			on.readers[ref("g", "src")] = append(on.readers[ref("g", "src")], v.ref())
 		}
@@ -201,10 +202,10 @@ func TestViewsToDetach_MisreadBefore(t *testing.T) {
 }
 
 func TestViewsToDetach_TargetInAnotherDatabase(t *testing.T) {
-	out := viewInfo{"g", "mv", "fo", "tgt", ""}
-	own := viewInfo{"ops", "copy", "ops", "copy", ""}
-	unrelated := viewInfo{"off", "mv", "fo", "tgt", ""}
-	stays := viewInfo{"g", "fires", "g", "not_dumped", ""}
+	out := viewInfo{"g", "mv", "fo", "tgt", "", refreshNone}
+	own := viewInfo{"ops", "copy", "ops", "copy", "", refreshNone}
+	unrelated := viewInfo{"off", "mv", "fo", "tgt", "", refreshNone}
+	stays := viewInfo{"g", "fires", "g", "not_dumped", "", refreshNone}
 	on := onServer(out, own, unrelated, stays)
 	if got, want := off(t, on, loadOf(t, nil)), []string{"g.mv", "ops.copy"}; !reflect.DeepEqual(got, want) {
 		t.Errorf("off: %v, want %v", got, want)
@@ -220,13 +221,13 @@ func TestViewsToDetach_TargetInAnotherDatabase(t *testing.T) {
 	}
 	load := loadOf(t, nil)
 	load.viewsFire = true
-	if got := off(t, on, load); got != nil {
-		t.Errorf("off, after --rebuild-mv-data: %v, want none", got)
+	if got, want := off(t, on, load), []string{"g.mv", "off.mv", "ops.copy"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("off, after --rebuild-mv-data: %v, want %v", got, want)
 	}
 }
 
 func TestViewsToDetach_RowsOfAnotherDatabaseAreRefused(t *testing.T) {
-	on := onServer(viewInfo{"g", "mv", "fo", "tgt", ""})
+	on := onServer(viewInfo{"g", "mv", "fo", "tgt", "", refreshNone})
 	_, err := viewsToDetach(on, loadOf(t, nil, "mv"))
 	if exitcode.Of(err) != exitcode.Refused {
 		t.Fatalf("got %v, want a refusal", err)

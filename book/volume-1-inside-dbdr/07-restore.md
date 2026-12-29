@@ -85,11 +85,21 @@ Three things happen before that loop.
   rows (`dumper.RowChecker`). If any does, nothing is loaded.
 - A backend that implements `dumper.LoadGuard` prepares the destination
   and returns the function that undoes it; restore defers that function,
-  so it runs however the load ends. ClickHouse uses this to detach the
-  materialized views whose targets are in the archive, and those that
-  would write loaded rows to a database that is not in it
+  so it runs however the load ends. ClickHouse uses this to keep views from
+  writing: those whose rows would reach a table in the archive, and those
+  that would write loaded rows to a database that is not in it
   (`viewsToDetach`, a pure function of the server's views and the
-  archive's entries).
+  archive's entries). A portable load is guarded the same way.
+
+Where a view's rows end is not always its target. `serverViews.follow`
+(`rowflow.go`) goes on through `Distributed`, `Buffer` and `Alias` to the
+table that keeps them, or says that they leave the server.
+
+A view with `REFRESH` is stopped and not detached (`refresh.go`), because
+`ATTACH` would run it at once. `SYSTEM STOP VIEW` only asks, so the loader
+waits until `system.view_refreshes` says `Disabled`. It starts only what it
+stopped, and looks first whether the view is still stopped: a server that
+restarted has forgotten it, and then the restore must not end as a success.
 
 These interfaces are optional, checked with a type assertion. A backend
 that has no need of them implements none.

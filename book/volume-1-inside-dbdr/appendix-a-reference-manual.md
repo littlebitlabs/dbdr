@@ -168,7 +168,7 @@ entry of `settings` are its own.
 | `finished_tables` | both | by `<database>/<table>`: a hash of the definition and the file it is in; on a restore the rows counted |
 | `finished_databases`, `files`, `report`, `outputs`, `whole` | dump | the manifest so far, and how far each output is whole |
 | `current` | restore | the table being loaded, which a later run empties |
-| `steps`, `detached` | restore | how many schema statements were applied, by phase; ClickHouse views to attach again |
+| `steps`, `detached`, `stopped` | restore | how many schema statements were applied, by phase; ClickHouse views to attach again; those with `REFRESH`, to start again |
 
 A file being written is `<name>.partial`. In an encrypted one, `version`
 is 2: containers one after another, each with its own key and followed by

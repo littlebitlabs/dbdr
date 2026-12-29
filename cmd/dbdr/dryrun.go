@@ -379,7 +379,7 @@ func dryRunRestore(ctx context.Context, d dumper.Dumper, cfg *config.Config, rar
 			Detail: fmt.Sprintf("%d encrypted file(s) open with key %s, and every chunk is authentic", n, rargs.Key.ID())}})
 	}
 
-	if _, ok := d.(dumper.LoadGuard); ok && rargs.DataPath != "" && !portableData {
+	if _, ok := d.(dumper.LoadGuard); ok && rargs.DataPath != "" {
 		c := dumper.Check{Name: "views", Status: dumper.CheckOK, Detail: "no materialized view of the server or of the schema file is in the way of the load"}
 		if err := checkLoad(ctx, d, cfg, files, rargs, schemaStmts); err != nil {
 			c.Status, c.Detail = dumper.CheckFail, err.Error()
