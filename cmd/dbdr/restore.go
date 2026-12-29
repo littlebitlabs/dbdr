@@ -52,6 +52,10 @@ type restoreArgs struct {
 	Limits       limit.Limits
 	S3           *store.Options // --s3-*; nil if every file is local
 
+	// Increments is --increment: the archives to apply on top of
+	// DataPath, in order.
+	Increments []string
+
 	// ResumeFile is --resume: where the state of the restore is kept.
 	ResumeFile string
 
@@ -80,6 +84,15 @@ type restoreArgs struct {
 	NoPrivileges bool
 	// FireTriggers loads rows with the destination's triggers firing.
 	FireTriggers bool
+}
+
+// lastData is the archive whose state is restored: the last increment, or
+// the only one there is.
+func (ra *restoreArgs) lastData() string {
+	if n := len(ra.Increments); n > 0 {
+		return ra.Increments[n-1]
+	}
+	return ra.DataPath
 }
 
 func runRestore(args []string) (err error) {
@@ -179,6 +192,12 @@ func runRestore(args []string) (err error) {
 	// has been changed yet (issue #33).
 	if err := files.checkFormatVersions(rargs.SchemaPath, rargs.DataPath); err != nil {
 		return exitcode.Wrap(exitcode.Archive, err)
+	}
+	// So is a chain of increments that is not whole (issue #35).
+	if rargs.DataPath != "" && !portableData {
+		if _, err := files.nativeData(rargs.DataPath, rargs.Increments); err != nil {
+			return err
+		}
 	}
 
 	fmt.Fprintf(os.Stderr, "connecting to %s at %s:%d as %q...\n", rargs.DatabaseType, rargs.Hostname, rargs.Port, rargs.Username)
@@ -306,7 +325,7 @@ func runRestore(args []string) (err error) {
 				return exitcode.Wrap(exitcode.Refused, err)
 			}
 		} else {
-			if err := restoreData(ctx, d, connCfg, files, rargs.DataPath, rargs.Database, rargs.Append); err != nil {
+			if err := restoreData(ctx, d, connCfg, files, rargs); err != nil {
 				return notApplied(err)
 			}
 		}
@@ -488,20 +507,13 @@ func checkTablesEmpty(ctx context.Context, rc dumper.RowChecker, cfg *config.Con
 // load, which must also run when the load itself was interrupted.
 const afterLoadTimeout = 2 * time.Minute
 
-func restoreData(ctx context.Context, d dumper.Dumper, cfg *config.Config, files *dumpFiles, zipPath, database string, appendRows bool) (err error) {
-	zr, err := files.openZip(zipPath)
+func restoreData(ctx context.Context, d dumper.Dumper, cfg *config.Config, files *dumpFiles, rargs *restoreArgs) (err error) {
+	zipPath := rargs.lastData()
+	data, err := files.nativeData(rargs.DataPath, rargs.Increments)
 	if err != nil {
-		return exitcode.Wrap(exitcode.Archive, err)
+		return err
 	}
-
-	entries := nativeEntriesFromZip(zr)
-	if len(entries) == 0 {
-		return exitcode.Wrap(exitcode.Archive, fmt.Errorf("no <database>/<table>.native entries found in %s", zipPath))
-	}
-	archiveColumns, err := nativeColumnsFromZip(zr)
-	if err != nil {
-		return exitcode.Wrap(exitcode.Archive, fmt.Errorf("%s: %w", zipPath, err))
-	}
+	entries, archiveColumns := data.entries, data.columns
 	// Keyed by the database each entry is loaded into, which
 	// --database may have changed.
 	cfg.DumpColumns = map[string][]config.Column{}
@@ -509,7 +521,7 @@ func restoreData(ctx context.Context, d dumper.Dumper, cfg *config.Config, files
 	for i, e := range entries {
 		archiveDB[i] = e.Database
 	}
-	if err := retargetEntries(entries, database, zipPath); err != nil {
+	if err := retargetEntries(entries, rargs.Database, zipPath); err != nil {
 		return err
 	}
 	for i, e := range entries {
@@ -529,7 +541,7 @@ func restoreData(ctx context.Context, d dumper.Dumper, cfg *config.Config, files
 		return err
 	}
 
-	if rc, ok := d.(dumper.RowChecker); ok && !appendRows {
+	if rc, ok := d.(dumper.RowChecker); ok && !rargs.Append {
 		// What an earlier run loaded, or was loading, may hold rows.
 		untouched := slices.DeleteFunc(slices.Clone(entries), func(e nativeEntry) bool {
 			return cfg.Loaded.Finished(e.Database, e.Table) != nil || cfg.Loaded.InProgress(e.Database, e.Table)
@@ -565,7 +577,23 @@ func restoreData(ctx context.Context, d dumper.Dumper, cfg *config.Config, files
 		}
 	}
 
-	fmt.Fprintf(os.Stderr, "loading %d table(s) from %s...\n", len(entries), zipPath)
+	var replaced []dumper.TableRef
+	for _, e := range entries {
+		if slices.ContainsFunc(e.steps, func(s nativeStep) bool { return len(s.drop) > 0 }) {
+			replaced = append(replaced, dumper.TableRef{Database: e.Database, Table: e.Table})
+		}
+	}
+	if pd, ok := d.(dumper.PartitionDropper); ok && len(replaced) > 0 {
+		if err := pd.MayDropPartitions(ctx, cfg, replaced); err != nil {
+			return err
+		}
+	}
+
+	if n := len(rargs.Increments); n > 0 {
+		fmt.Fprintf(os.Stderr, "loading %d table(s) from %s and %d increment(s), the last one written at %s...\n", len(entries), rargs.DataPath, n, data.moment())
+	} else {
+		fmt.Fprintf(os.Stderr, "loading %d table(s) from %s...\n", len(entries), zipPath)
+	}
 	start := time.Now()
 	for _, e := range entries {
 		if skip, err := beginTable(ctx, d, cfg, e.Database, e.Table); err != nil {
@@ -576,11 +604,17 @@ func restoreData(ctx context.Context, d dumper.Dumper, cfg *config.Config, files
 		fmt.Fprintf(os.Stderr, "loading %s.%s...", e.Database, e.Table)
 		fStart := time.Now()
 		cfg.Report.Begin(e.Database, e.Table)
-		if err := d.RestoreNative(ctx, cfg, e.Database, e.Table, e.file.Open); err != nil {
-			fmt.Fprintln(os.Stderr)
-			return err // the backend's error already names the table
+		for _, s := range e.steps {
+			err := dropReplaced(ctx, d, cfg, e, s.drop)
+			if err == nil && s.file != nil {
+				err = d.RestoreNative(ctx, cfg, e.Database, e.Table, s.file.Open)
+			}
+			if err != nil {
+				fmt.Fprintln(os.Stderr)
+				return err // the backend's error already names the table
+			}
 		}
-		cfg.Report.End(e.Database, e.Table, int64(e.file.UncompressedSize64))
+		cfg.Report.End(e.Database, e.Table, e.size())
 		if err := endTable(ctx, d, cfg, e.Database, e.Table, -1); err != nil {
 			fmt.Fprintln(os.Stderr)
 			return err
@@ -589,6 +623,19 @@ func restoreData(ctx context.Context, d dumper.Dumper, cfg *config.Config, files
 	}
 	fmt.Fprintf(os.Stderr, "done in %s\n", time.Since(start).Round(time.Millisecond))
 	return nil
+}
+
+// dropReplaced drops the partitions an increment replaces from a table
+// this restore is loading.
+func dropReplaced(ctx context.Context, d dumper.Dumper, cfg *config.Config, e nativeEntry, ids []string) error {
+	if len(ids) == 0 {
+		return nil
+	}
+	pd, ok := d.(dumper.PartitionDropper)
+	if !ok {
+		return exitcode.Wrap(exitcode.Archive, fmt.Errorf("%s.%s: the increment holds partitions, which %s cannot replace", e.Database, e.Table, cfg.DatabaseType))
+	}
+	return pd.DropPartitions(ctx, cfg, e.Database, e.Table, ids)
 }
 
 // tableNames is the spellings of a table's name that --include-table and
@@ -842,7 +889,7 @@ func discoverPortableDataFiles(dataPath string, tables []schema.Table) ([]string
 type nativeEntry struct {
 	Database string
 	Table    string
-	file     *zip.File
+	steps    []nativeStep
 }
 
 // nativeColumnsFromZip reads the column lists a native archive records
@@ -895,7 +942,7 @@ func nativeEntriesFromZip(zr *zip.Reader) []nativeEntry {
 		if !ok {
 			continue
 		}
-		entries = append(entries, nativeEntry{Database: database, Table: table, file: f})
+		entries = append(entries, nativeEntry{Database: database, Table: table, steps: []nativeStep{{file: f}}})
 	}
 	return entries
 }
@@ -930,6 +977,11 @@ func parseRestoreArgs(args []string) (*restoreArgs, error) {
 	fs.IntVar(&httpPort, "http-port", 0, "HTTP(S) port, used to load --data (default 8443 with TLS, 8123 with --tls=disable)")
 
 	_ = fs.String("result-json", "", "Write one JSON result of the run to this file (\"-\" for stdout)")
+	var increments []string
+	fs.Func("increment", "An increment (a dump made with --base) to apply on top of --data; repeat it for each one, in order", func(s string) error {
+		increments = append(increments, s)
+		return nil
+	})
 	var resumeFile string
 	fs.StringVar(&resumeFile, "resume", "", "Keep the state of the restore in this file, and go on from it if it is there")
 	var dryRun bool
@@ -995,6 +1047,7 @@ func parseRestoreArgs(args []string) (*restoreArgs, error) {
 		Append:       appendRows,
 		DryRun:       dryRun,
 		ResumeFile:   resumeFile,
+		Increments:   increments,
 		Section:      section,
 		NoOwner:      noOwner,
 		NoPrivileges: noPrivileges || noACL,
@@ -1059,7 +1112,20 @@ func parseRestoreArgs(args []string) (*restoreArgs, error) {
 	if ra.DataPath != "" && !strings.HasSuffix(plainName(ra.DataPath), ".zip") && !isPortableData(ra.DataPath) {
 		return nil, fmt.Errorf("--data must be a .zip (dbdr -only=data -fmt=native) or .dbdata (dbdr -only=data -fmt=portable) file, or one of these encrypted (.enc), got %q", ra.DataPath)
 	}
-	if ra.S3, err = storage(ra.SchemaPath, ra.DataPath); err != nil {
+	if len(ra.Increments) > 0 {
+		if ra.DataPath == "" || isPortableData(ra.DataPath) {
+			return nil, fmt.Errorf("--increment needs the full dump the chain begins with, a .zip, as --data")
+		}
+		if ra.Append {
+			return nil, fmt.Errorf("--increment and --append do not go together: an increment replaces partitions, and rows that were there before would go with them")
+		}
+		for _, p := range ra.Increments {
+			if !strings.HasSuffix(plainName(p), ".zip") {
+				return nil, fmt.Errorf("--increment must be a .zip that a dump with --base wrote, or one encrypted (.enc), got %q", p)
+			}
+		}
+	}
+	if ra.S3, err = storage(append([]string{ra.SchemaPath, ra.DataPath}, ra.Increments...)...); err != nil {
 		return nil, err
 	}
 
@@ -1145,6 +1211,10 @@ Flags:
                            and destination versions, the size to load against the
                            server's free disk (ClickHouse), and whether the tables
                            to load are empty. Exit status 4 if any check fails
+  --increment              An increment (a dump made with --base) to apply on top of
+                           the full dump in --data. Repeat it for each one, in the
+                           order they were made; a chain that lacks one is refused.
+                           --schema is then the last increment's
   --resume                 Keep the state of the restore in this local file. If the
                            restore is interrupted, run the same command again: it
                            skips what was applied and the tables that were loaded,

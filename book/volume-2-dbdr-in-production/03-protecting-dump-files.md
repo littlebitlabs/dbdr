@@ -222,6 +222,20 @@ current directory. The repository's own `.gitignore` excludes
 were once found sitting in a working copy, one `git add -A` away from a
 commit.
 
+**Increments of an encrypted Postgres dump** need one more secret,
+`--fingerprint-key`. The manifest is not encrypted, and to find what
+changed it must say something about what each table held. Under the key,
+only its owner can use that: anyone else cannot even test a guess. It is a
+file private to its owner, on the backup host, the same for every dump of
+a chain:
+
+```sh
+(umask 077; openssl rand -hex 32 > /etc/dbdr/fingerprint.key)
+```
+
+It decrypts nothing, so losing it costs one full dump. Do not store it with
+the dumps.
+
 ## Passwords
 
 - Never put the password on a command line. `dbdr` can't accept one

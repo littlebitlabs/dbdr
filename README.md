@@ -116,6 +116,8 @@ need to touch them):
 | `--fetch-retries` | Retry attempts per chunk on a network error before giving up (default 5). An error the server itself reports is never retried |
 | `--max-threads`, `--max-memory`, `--max-rate` | Limit the load on the server: threads per query, memory per query (ClickHouse), bytes per second. Also on `restore` and `verify` -- see [Limiting the load](#limiting-the-load---max-threads---max-memory---max-rate) |
 | `--resume` | Keep the state of the dump in this file, so that an interrupted dump can be finished. Also on `restore` -- see [Resuming](#resuming-an-interrupted-dump-or-restore---resume) |
+| `--base` | Make an increment: dump only what changed since the dump whose manifest this is -- see [Incremental backups](#incremental-backups---base-and---increment) |
+| `--fingerprint-key` | Postgres with `--encrypt-to`: the file with the secret that lets an increment see what changed -- see [Incremental backups](#incremental-backups---base-and---increment) |
 | `--compress` | Compress the output as it's written: `none`, `gzip`, `zip` (default `none`) |
 | `--encrypt-to` | Encrypt every file, as it is written, to the public key in this PEM file; repeatable -- see [Encrypted dumps](#encrypted-dumps---encrypt-to) |
 | `--s3-endpoint`, `--s3-region`, `--s3-path-style`, `--s3-allow-http`, `--s3-part-size` | Settings for `s3://` paths. All but the last also on `restore`, `verify` and `decrypt` -- see [Object storage](#object-storage-s3) |
@@ -1500,6 +1502,57 @@ has loaded, empties the table it was loading, and loads it again.
 - The dump's files, the server and the options must be the same.
 
 The design is in [`docs/design/0036-resume.md`](docs/design/0036-resume.md).
+
+## Incremental backups: `--base` and `--increment`
+
+`--base` takes the manifest of an earlier dump and writes only what has
+changed since. The base can itself be an increment.
+
+```sh
+dbdr -db=shop -un=dumper --only=data -fmt=native -o=full.zip --schema-output=full.sql
+dbdr -db=shop -un=dumper --only=data -fmt=native -o=mon.zip  --schema-output=mon.sql --base=full.zip.manifest.json
+dbdr -db=shop -un=dumper --only=data -fmt=native -o=tue.zip  --schema-output=tue.sql --base=mon.zip.manifest.json
+
+# to what it was on Tuesday: the last schema, the full dump, every increment in order
+dbdr restore -un=restorer -s=tue.sql -d=full.zip --increment=mon.zip --increment=tue.zip
+```
+
+- **ClickHouse: by partition.** An increment holds the partitions that were
+  inserted into, merged or altered. The rest is not read. A table that was
+  altered, one without partitions that changed, and one that is not a
+  MergeTree table are dumped whole. The login needs `SELECT` on
+  `system.parts`; without it every table is dumped whole, and dbdr says so.
+  On a replicated table, take the whole chain from one replica.
+- **PostgreSQL: by table.** An increment holds the tables whose content or
+  definition changed; each partition of a partitioned table counts as a
+  table. It makes the dump and its transfer smaller, not the work of the
+  server, which reads every table to compute its checksum. Take the full
+  dump with `--manifest-checksums`. The increment is of one moment, like
+  any dump.
+- **Encrypted PostgreSQL dumps** also need `--fingerprint-key=FILE`, on the
+  full dump and on every increment. The manifest is readable by whoever
+  gets the dump, and without a secret it would let them test guesses at
+  what a table holds. Make one with
+  `(umask 077; openssl rand -hex 32 > fp.key)` and keep it on the backup
+  host. It opens no dump. If it is lost, take a new full dump.
+- **The restore is refused, and nothing changed, if the chain is broken**:
+  an increment missing, given twice, out of order, or of another full dump.
+  dbdr cannot know of increments after the last one you give; it prints
+  when the last one was written.
+- On ClickHouse the restoring login needs `ALTER DELETE` on the tables, to
+  drop the partitions that an increment replaces. Only tables that were
+  empty when the restore began are touched. `--append` is refused.
+- **Every dump of a chain is needed.** Take a full dump regularly, and
+  delete a chain only as a whole.
+
+`dbdr verify tue.zip.manifest.json` checks Tuesday's files and, with a
+server, the whole restored database: an increment's manifest has the rows
+and checksums of every table, also of those it does not hold. `--base`
+does not go with `--rebuild-mv-data`: a view would count replaced rows
+twice. It works with `--resume`, `--encrypt-to` and `s3://`. Every archive made by
+v0.20.1 or later can be a base; older versions refuse to load an increment.
+
+The design is in [`docs/design/0035-incremental.md`](docs/design/0035-incremental.md).
 
 ## Compressed output: `--compress`
 

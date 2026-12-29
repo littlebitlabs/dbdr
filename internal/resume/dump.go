@@ -12,6 +12,7 @@ import (
 
 	"github.com/littlebitlabs/dbdr/internal/envelope"
 	"github.com/littlebitlabs/dbdr/internal/exitcode"
+	"github.com/littlebitlabs/dbdr/internal/increment"
 	"github.com/littlebitlabs/dbdr/internal/report"
 	"github.com/littlebitlabs/dbdr/internal/store"
 )
@@ -54,6 +55,8 @@ type Finished struct {
 	File string `json:"file"`
 	// Columns is the table's column list, for a native archive.
 	Columns []Column `json:"columns,omitempty"`
+	// Layer is what an increment holds of the table.
+	Layer *increment.Table `json:"layer,omitempty"`
 }
 
 // Column is a column of a native archive's column list.

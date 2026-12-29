@@ -77,6 +77,9 @@ func runVerify(args []string) error {
 	fmt.Fprintf(out, "manifest %s: dbdr %s, %s %s, format %s, taken %s\n", va.Manifest,
 		run.DbdrVersion, run.Engine, run.ServerVersion, run.Format, run.Finished.Format("2006-01-02 15:04:05 MST"))
 
+	if run.Base != nil {
+		fmt.Fprintf(out, "it is an increment on top of dump %s (%s), and cannot be restored without it\n", run.Base.DumpID, run.Base.Manifest)
+	}
 	warnNotOneMoment(out, run)
 
 	problems := run.VerifyFiles(va.Manifest)

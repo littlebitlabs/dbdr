@@ -51,6 +51,8 @@ type RestorePlan struct {
 	DataBytes int64
 	// Append is --append: tables that already hold rows are accepted.
 	Append bool
+	// DropsPartitions is true when increments replace partitions.
+	DropsPartitions bool
 	// SourceEngine and SourceVersion are the server the dump was taken
 	// from, read from its manifest; empty if there is none.
 	SourceEngine  string

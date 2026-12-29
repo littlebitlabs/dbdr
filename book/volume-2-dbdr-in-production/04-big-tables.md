@@ -172,6 +172,28 @@ connection or a reboot ([Chapter 5](05-when-a-dump-fails.md)). Its unit is
 the table: one that was under way is read, or loaded, from its start. It
 helps a database of many tables, and not one that is a single huge table.
 
+## Dumping only what changed
+
+`--base=<manifest of the last dump>` writes only what changed since then:
+on ClickHouse the partitions, on Postgres the tables. A nightly dump of a
+table partitioned by month then holds this month and not the last five
+years.
+
+```sh
+dbdr ... --only=data -fmt=native -o=mon.zip --schema-output=mon.sql --base=full.zip.manifest.json
+dbdr restore ... -s=mon.sql -d=full.zip --increment=mon.zip
+```
+
+It pays when the changes are in few pieces. A ClickHouse table without
+partitions is one piece. A Postgres table is always one piece, and there the server still reads every
+table to see whether it changed: the dump gets smaller, the load on the
+server does not.
+
+A restore needs every dump of the chain, so a long chain is a risk and a
+slow restore. A full dump every week with increments on the days between
+is a sound start. Delete a chain only as a whole, and rehearse a restore of
+the whole chain, not of the full dump alone.
+
 ## Choosing a sort key
 
 You rarely choose a sort key for `dbdr`'s sake. But when a table falls

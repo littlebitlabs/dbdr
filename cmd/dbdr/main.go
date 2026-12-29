@@ -111,13 +111,6 @@ func run(args []string) (err error) {
 		fmt.Fprintf(os.Stderr, "--database=all resolved to %d database(s): %s\n", len(names), strings.Join(names, ", "))
 	}
 
-	if cfg.DryRun {
-		return dryRunDump(ctx, d, cfg, s3)
-	}
-	if s3 != nil {
-		setPartSize(ctx, s3, d, cfg)
-	}
-
 	// The record of this run, written beside its files as the manifest
 	// once every file is complete (issue #21).
 	rep := &report.Run{
@@ -126,6 +119,16 @@ func run(args []string) (err error) {
 		Format:        string(cfg.Format),
 		FormatVersion: formatver.Current,
 		Started:       time.Now().UTC(),
+	}
+	rep.EncryptedTo(cfg.EncryptTo)
+	if err := startRecord(cfg, rep); err != nil {
+		return err
+	}
+	if cfg.DryRun {
+		return dryRunDump(ctx, d, cfg, s3)
+	}
+	if s3 != nil {
+		setPartSize(ctx, s3, d, cfg)
 	}
 	switch {
 	case cfg.SchemaOnly:
@@ -141,7 +144,9 @@ func run(args []string) (err error) {
 	for _, dbName := range cfg.Databases {
 		rep.StartDatabase(dbName)
 	}
-	rep.EncryptedTo(cfg.EncryptTo)
+	if rep.Base != nil {
+		fmt.Fprintf(os.Stderr, "making an increment on top of %s\n", cfg.BaseFile)
+	}
 	if rep.Encryption != nil {
 		fmt.Fprintf(os.Stderr, "encrypting to key %s\n", strings.Join(rep.Encryption.KeyIDs, ", "))
 	}
@@ -251,13 +256,20 @@ func profileTable(ctx context.Context, d dumper.Dumper, cfg *config.Config, data
 	if !ok {
 		return fmt.Errorf("--manifest-checksums is not supported for %s", cfg.DatabaseType)
 	}
-	rows, sum, err := tp.ProfileTable(ctx, cfg, database, t.Name, true)
-	if err != nil {
-		return fmt.Errorf("--manifest-checksums: %s.%s: %w", database, t.Name, err)
+	rows, profiled := t.Profiled()
+	var sum string
+	if !profiled {
+		var err error
+		if rows, sum, err = tp.ProfileTable(ctx, cfg, database, t.Name, true); err != nil {
+			return fmt.Errorf("--manifest-checksums: %s.%s: %w", database, t.Name, err)
+		}
 	}
 	if cfg.DatabaseType == config.Postgres && t.RowsExact && rows != t.Rows {
 		return fmt.Errorf("%s.%s: the dump holds %d rows, but the snapshot it was read from has %d. The dump is not complete; run it again",
 			database, t.Name, t.Rows, rows)
+	}
+	if profiled {
+		return nil
 	}
 	return cfg.Report.SetChecksum(database, t.Name, sum)
 }

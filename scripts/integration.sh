@@ -39,6 +39,7 @@
 #        ch-encrypt pg-encrypt                         (issue #28)
 #        s3-formats s3-failures                        (issue #37)
 #        resume-dump resume-restore                    (issue #36)
+#        ch-incremental pg-incremental                 (issue #35)
 #        pg-vector   (needs pgvector in the Postgres image; issue #32)
 #
 # Environment overrides:
@@ -89,7 +90,7 @@ CASES=()
 for arg in "$@"; do
   case "$arg" in
     --keep) KEEP=1 ;;
-    -h|--help) sed -n '2,66p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,67p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) CASES+=("$arg") ;;
   esac
 done
@@ -98,7 +99,7 @@ ALL_CASES=(ch-sql ch-native ch-portable-ch ch-portable-pg pg-native pg-portable-
   ch-mv-history ch-restore-beside pg-restore-beside pg-partitions
   pg-generated pg-fk-cycle pg-password-file pg-left-out ch-writes-during-dump table-filter pg-snapshot manifest-verify exit-codes dry-run
   pg-objects pg-load-order pg-row-security load-limits pg-vector ch-encrypt pg-encrypt
-  s3-formats s3-failures resume-dump resume-restore)
+  s3-formats s3-failures resume-dump resume-restore ch-incremental pg-incremental)
 [ ${#CASES[@]} -eq 0 ] && CASES=("${ALL_CASES[@]}")
 for c in "${CASES[@]}"; do
   [[ " ${ALL_CASES[*]} " == *" $c "* ]] || { echo "unknown case: $c" >&2; exit 2; }
@@ -2523,7 +2524,7 @@ res_kill() {
   done
   sleep 0.4
   kill -"$sig" $pid 2>/dev/null || true; wait $pid || rc=$?
-  [ $rc -ne 0 ] || { echo "FAIL $label: ended before it was killed" >&2; return 1; }
+  [ $rc -ne 0 ] || { echo "FAIL $label: ended before it was killed:" >&2; tail -20 "$WORK/res.log" >&2; return 1; }
 }
 
 RES_CH="SELECT * FROM (SELECT 'a', count(), sum(cityHash64(*)) FROM it_res.a UNION ALL SELECT 'b', count(), sum(cityHash64(*)) FROM it_res.b
@@ -2723,10 +2724,249 @@ case_resume-restore() {
   ch_q $IT_NAME-ch-src "DROP DATABASE it_res SYNC"; res_drop_dst; pg_done it_res
 }
 
+# inc_size <smaller file> <larger file> <label> -- the first must be less
+# than a tenth of the second.
+inc_size() {
+  local a b; a="$(wc -c <"$1" | tr -d ' ')"; b="$(wc -c <"$2" | tr -d ' ')"
+  [ $((a * 10)) -lt "$b" ] || { echo "FAIL $3: the increment has $a bytes, the full dump $b" >&2; return 1; }
+  echo "ok   $3 (the increment has $a bytes, the full dump $b)"
+}
+
+# inc_refusals <label> <restore function> <dir> -- every broken chain of
+# full, 1 and 2 is refused before anything is changed.
+inc_refusals() {
+  local l="$1" r="$2" d="$3"
+  rc_is "$l (increment alone)" 4 "is an increment" "$r" -s="$d/2.sql" -d="$d/2.zip"
+  rc_is "$l (one missing)" 4 "chain is broken" "$r" -s="$d/2.sql" -d="$d/full.zip" --increment="$d/2.zip"
+  rc_is "$l (wrong order)" 4 "not in order" "$r" -s="$d/2.sql" -d="$d/full.zip" --increment="$d/2.zip" --increment="$d/1.zip"
+  rc_is "$l (one twice)" 4 "not in order" "$r" -s="$d/2.sql" -d="$d/full.zip" --increment="$d/1.zip" --increment="$d/1.zip"
+  rc_is "$l (another full dump)" 4 "chain is broken" "$r" -s="$d/2.sql" -d="$d/other.zip" --increment="$d/1.zip"
+}
+
+inc_ch_totals() { # inc_ch_totals <container>
+  local t
+  for t in $(ch_q "$1" "SELECT name FROM system.tables WHERE database = 'it_inc' AND engine NOT IN ('MaterializedView', 'View') ORDER BY name"); do
+    echo "$t $(ch_q "$1" "SELECT count(), sum(cityHash64(*)) FROM it_inc.$t")"
+  done
+}
+
+case_ch-incremental() {
+  s3_start
+  local d="$WORK/inc" k="$WORK/inc-keys" b=s3://backups; rm -rf "$d"; mkdir -p "$d"; enc_keys "$k"
+  ch_fresh it_inc
+  ch_multi $IT_NAME-ch-src <<'SQL'
+CREATE TABLE it_inc.big (day Date, id UInt64, v String) ENGINE = MergeTree PARTITION BY toYYYYMM(day) ORDER BY id;
+INSERT INTO it_inc.big SELECT toDate('2026-01-15') + INTERVAL number % 10 MONTH, number, randomPrintableASCII(100) FROM numbers(200000);
+CREATE TABLE it_inc.plain (id UInt64, v String) ENGINE = MergeTree ORDER BY id;
+INSERT INTO it_inc.plain SELECT number, randomPrintableASCII(100) FROM numbers(50000);
+CREATE TABLE it_inc.small (k String, n UInt32) ENGINE = MergeTree PARTITION BY k ORDER BY n;
+INSERT INTO it_inc.small VALUES ('it''s', 1), ('b', 2), ('c', 3);
+CREATE TABLE it_inc.replaced (id UInt64, v UInt32) ENGINE = ReplacingMergeTree(v) PARTITION BY id % 4 ORDER BY id;
+INSERT INTO it_inc.replaced SELECT number, 1 FROM numbers(1000);
+CREATE TABLE it_inc.altered (id UInt64) ENGINE = MergeTree PARTITION BY id % 2 ORDER BY id;
+INSERT INTO it_inc.altered SELECT number FROM numbers(100);
+CREATE TABLE it_inc.dropped (id UInt64) ENGINE = MergeTree ORDER BY id;
+INSERT INTO it_inc.dropped VALUES (1);
+CREATE TABLE it_inc.logged (id UInt64) ENGINE = Log;
+INSERT INTO it_inc.logged VALUES (1);
+CREATE TABLE it_inc.void (id UInt64) ENGINE = MergeTree ORDER BY id;
+CREATE TABLE it_inc.agg (k String, n UInt64) ENGINE = SummingMergeTree ORDER BY k;
+CREATE MATERIALIZED VIEW it_inc.agg_mv TO it_inc.agg AS SELECT k, sum(n) AS n FROM it_inc.small GROUP BY k;
+INSERT INTO it_inc.small VALUES ('b', 20);
+SQL
+  local dump=(dbdr_ch_src -db=it_inc --only=data -fmt=native --fetch-batch-size=20000 --manifest-checksums)
+  "${dump[@]}" --schema-output="$d/full.sql" -o="$d/full.zip"
+  "${dump[@]}" -o="$d/other.zip"
+  # Nothing changed at all, and then a little.
+  "${dump[@]}" -o="$d/none.zip" --base="$d/full.zip.manifest.json" 2>&1 | tee "$d/none.log" >/dev/null
+  expect_eq "ch-incremental (rows held when nothing changed)" "db it_inc/increment.json it_inc/logged.native" \
+    "db $(python3 -c 'import sys, zipfile; print(" ".join(sorted(zipfile.ZipFile(sys.argv[1]).namelist())))' "$d/none.zip")"
+  ch_multi $IT_NAME-ch-src <<'SQL'
+INSERT INTO it_inc.big SELECT toDate('2026-11-01'), number, randomPrintableASCII(100) FROM numbers(1000);
+ALTER TABLE it_inc.small DELETE WHERE n = 3 SETTINGS mutations_sync = 2;
+INSERT INTO it_inc.small VALUES ('it''s', 10), ('d', 4);
+INSERT INTO it_inc.replaced VALUES (4, 2), (8, 2);
+SQL
+  "${dump[@]}" --schema-output="$d/1.sql" -o="$d/1.zip" --base="$d/full.zip.manifest.json"
+  inc_size "$d/1.zip" "$d/full.zip" "ch-incremental (little changed)"
+  ch_multi $IT_NAME-ch-src <<'SQL'
+ALTER TABLE it_inc.big DROP PARTITION 202603;
+ALTER TABLE it_inc.big UPDATE v = 'updated' WHERE day = '2026-04-15' AND id < 5000 SETTINGS mutations_sync = 2;
+INSERT INTO it_inc.big VALUES ('2026-11-02', 5, 'late');
+ALTER TABLE it_inc.altered ADD COLUMN extra String DEFAULT 'x';
+INSERT INTO it_inc.altered VALUES (1000, 'y');
+DROP TABLE it_inc.dropped SYNC;
+CREATE TABLE it_inc.fresh (id UInt64) ENGINE = MergeTree ORDER BY id;
+INSERT INTO it_inc.fresh SELECT number FROM numbers(10);
+INSERT INTO it_inc.logged VALUES (2);
+OPTIMIZE TABLE it_inc.replaced FINAL;
+SQL
+  local enc=(--encrypt-to="$k/pub/backup.pub") key=(--decrypt-key="$k/backup.key")
+  "${dump[@]}" --schema-output="$d/2.sql" -o="$d/2.zip" --base="$d/1.zip.manifest.json"
+  expect_eq "ch-incremental (what the second increment holds of the large table)" "202604 202611, gone 202603" "$(python3 -c 'import json, sys, zipfile
+t = [t for t in json.load(zipfile.ZipFile(sys.argv[1]).open("it_inc/increment.json"))["tables"] if t["name"] == "big"][0]
+print(" ".join(t.get("replaced", [])) + ", gone " + " ".join(t.get("gone", [])))' "$d/2.zip")"
+  local want; want="$(inc_ch_totals $IT_NAME-ch-src)"
+  inc_refusals ch-incremental restore_ch_dst "$d"
+  expect_eq "ch-incremental (the refusals changed nothing)" 0 "$(ch_q $IT_NAME-ch-dst "SELECT count() FROM system.databases WHERE name = 'it_inc'")"
+
+  local chain=(-s="$d/2.sql" -d="$d/full.zip" --increment="$d/1.zip" --increment="$d/2.zip")
+  rc_is "ch-incremental (dry run)" 0 "dry run passed" restore_ch_dst "${chain[@]}" --dry-run
+  restore_ch_dst "${chain[@]}"
+  compare "ch-incremental (full and two increments)" "$want" "$(inc_ch_totals $IT_NAME-ch-dst)"
+  rc_is "ch-incremental (verify)" 0 "checksum as recorded" verify_ "$d/2.zip.manifest.json" -un=default -pn="$CH_DST_TCP" --tls=disable
+  ch_q $IT_NAME-ch-dst "DROP DATABASE it_inc SYNC"
+  # The state in the middle of the chain can be restored too.
+  restore_ch_dst -s="$d/1.sql" -d="$d/full.zip" --increment="$d/1.zip"
+  rc_is "ch-incremental (verify, first increment)" 0 "checksum as recorded" verify_ "$d/1.zip.manifest.json" -un=default -pn="$CH_DST_TCP" --tls=disable
+  ch_q $IT_NAME-ch-dst "DROP DATABASE it_inc SYNC"
+
+  # A view that only the destination has would run on every load.
+  ch_q $IT_NAME-ch-dst "DROP DATABASE IF EXISTS it_inc SYNC"
+  restore_ch_dst -s="$d/2.sql"
+  ch_q $IT_NAME-ch-dst "CREATE MATERIALIZED VIEW it_inc.own ENGINE = MergeTree ORDER BY id AS SELECT id FROM it_inc.big"
+  rc_is "ch-incremental (a view that would count twice)" 4 "count the replaced rows twice" restore_ch_dst "${chain[@]:1}"
+  expect_eq "ch-incremental (no row was loaded)" 0 "$(ch_q $IT_NAME-ch-dst "SELECT sum(total_rows) FROM system.tables WHERE database = 'it_inc'")"
+  ch_q $IT_NAME-ch-dst "DROP DATABASE it_inc SYNC"
+  rc_is "ch-incremental (--rebuild-mv-data)" 2 "do not go together" "${dump[@]}" --rebuild-mv-data -o="$d/x.zip" --base="$d/2.zip.manifest.json"
+
+  # Encrypted, in a bucket, an increment that is killed and resumed, and
+  # a restore that is killed between two layers of one table.
+  local st="$WORK/res.state"; rm -f "$st"
+  "${dump[@]}" "${enc[@]}" --schema-output=$b/i/f.sql -o=$b/i/f.zip
+  ch_q $IT_NAME-ch-src "INSERT INTO it_inc.big SELECT toDate('2026-05-01') + INTERVAL number % 5 MONTH, number, randomPrintableASCII(100) FROM numbers(50000)"
+  ch_q $IT_NAME-ch-src "INSERT INTO it_inc.plain SELECT number, randomPrintableASCII(100) FROM numbers(100000)"
+  local cmd=("$WORK/dbdr" -un=default -pn="$CH_SRC_TCP" --http-port="$CH_SRC_HTTP" --tls=disable -db=it_inc --only=data -fmt=native
+    --fetch-batch-size=20000 "${enc[@]}" --schema-output="$d/r.sql" -o="$d/r.zip" --resume="$st")
+  "$WORK/s3tool" get backups i/f.zip.manifest.json >"$d/f.manifest.json"
+  res_kill "ch-incremental (resumed)" KILL "$st" "'it_inc/big' in s['finished_tables']" "${cmd[@]}" --base="$d/f.manifest.json" --max-rate=9MB
+  rc_is "ch-incremental (resumed on another base)" 4 "started differently" "${cmd[@]}" --base="$d/2.zip.manifest.json"
+  "${cmd[@]}" --base="$d/f.manifest.json" 2>&1 | tee "$d/r.log"
+  ! grep -q "it_inc.big: range" "$d/r.log" || { echo "FAIL ch-incremental: a finished table was read again" >&2; return 1; }
+  ! grep -q "CREATE\|UInt64" "$d/r.zip.manifest.json" || { echo "FAIL ch-incremental: a definition is in the manifest" >&2; return 1; }
+  cmd=("$WORK/dbdr" restore -un=default -pn="$CH_DST_TCP" --http-port="$CH_DST_HTTP" --tls=disable --resume="$st"
+    -s="$d/r.sql.enc" -d=$b/i/f.zip.enc --increment="$d/r.zip.enc" "${key[@]}")
+  res_kill "ch-incremental (restore resumed)" KILL "$st" "s.get('current') == 'it_inc/big'" "${cmd[@]}" --max-rate=8MB
+  "${cmd[@]}"
+  compare "ch-incremental (encrypted, resumed)" "$(inc_ch_totals $IT_NAME-ch-src)" "$(inc_ch_totals $IT_NAME-ch-dst)"
+
+  # Logins with no more than the book tells to grant.
+  local lim=("$WORK/dbdr" -un=it_inc_lim -pn="$CH_SRC_TCP" --http-port="$CH_SRC_HTTP" --tls=disable -db=it_inc --only=data -fmt=native)
+  ch_q $IT_NAME-ch-src "DROP USER IF EXISTS it_inc_lim"
+  ch_q $IT_NAME-ch-src "CREATE USER it_inc_lim IDENTIFIED BY '$PASSWORD'"
+  ch_q $IT_NAME-ch-src "GRANT SELECT ON it_inc.* TO it_inc_lim"
+  "${lim[@]}" -o="$d/l0.zip"
+  rc_is "ch-incremental (a login that may not read system.parts)" 0 "GRANT SELECT ON system.parts" "${lim[@]}" -o="$d/l1.zip" --base="$d/l0.zip.manifest.json"
+  ch_q $IT_NAME-ch-src "GRANT SELECT ON system.parts TO it_inc_lim"
+  "${lim[@]}" --schema-output="$d/l2.sql" -o="$d/l2.zip"
+  "${lim[@]}" -o="$d/l3.zip" --base="$d/l2.zip.manifest.json"
+  inc_size "$d/l3.zip" "$d/l2.zip" "ch-incremental (a login that may)"
+  ch_q $IT_NAME-ch-src "DROP USER it_inc_lim"
+  ch_q $IT_NAME-ch-dst "DROP USER IF EXISTS it_inc_lim"
+  ch_q $IT_NAME-ch-dst "CREATE USER it_inc_lim IDENTIFIED BY '$PASSWORD'"
+  ch_q $IT_NAME-ch-dst "DROP DATABASE it_inc SYNC"
+  ch_q $IT_NAME-ch-dst "GRANT CREATE DATABASE, CREATE TABLE, CREATE VIEW, DROP VIEW, INSERT, SELECT, TRUNCATE ON it_inc.* TO it_inc_lim"
+  local lr=("$WORK/dbdr" restore -un=it_inc_lim -pn="$CH_DST_TCP" --http-port="$CH_DST_HTTP" --tls=disable "${chain[@]}")
+  rc_is "ch-incremental (dry run without ALTER DELETE)" 4 "lacks ALTER DELETE" "${lr[@]}" --dry-run
+  ch_q $IT_NAME-ch-dst "GRANT ALTER DELETE ON it_inc.* TO it_inc_lim"
+  "${lr[@]}"
+  compare "ch-incremental (by a limited login)" "$want" "$(inc_ch_totals $IT_NAME-ch-dst)"
+  ch_q $IT_NAME-ch-dst "DROP USER it_inc_lim"
+
+  # A database the base does not have is dumped in full.
+  ch_fresh it_inc2
+  ch_q $IT_NAME-ch-src "CREATE TABLE it_inc2.t (id UInt64) ENGINE = MergeTree ORDER BY id"
+  ch_q $IT_NAME-ch-src "INSERT INTO it_inc2.t VALUES (7)"
+  dbdr_ch_src -db=it_inc,it_inc2 --only=data -fmt=native --schema-output="$d/m.sql" -o="$d/m.zip" --base="$d/2.zip.manifest.json"
+  restore_ch_dst -s="$d/m_it_inc2.sql" -d="$d/m_it_inc2.zip"
+  expect_eq "ch-incremental (a database new to the chain)" 7 "$(ch_q $IT_NAME-ch-dst "SELECT id FROM it_inc2.t")"
+  rc_is "ch-incremental (over its own base)" 4 "written over" "${dump[@]}" -o="$d/2.zip" --base="$d/2.zip.manifest.json"
+  for b in it_inc it_inc2; do ch_q $IT_NAME-ch-src "DROP DATABASE $b SYNC"; ch_q $IT_NAME-ch-dst "DROP DATABASE IF EXISTS $b SYNC"; done
+}
+
+inc_pg_totals() { # inc_pg_totals <container>
+  local t
+  for t in $(pg_q "$1" it_inc "SELECT format('%I.%I', schemaname, tablename) FROM pg_tables WHERE schemaname NOT IN ('pg_catalog', 'information_schema') ORDER BY 1"); do
+    echo "$t $(pg_q "$1" it_inc "SELECT count(*), sum(hashtextextended(t::text, 0)::numeric) FROM ONLY $t t")"
+  done
+}
+
+case_pg-incremental() {
+  local d="$WORK/inc" k="$WORK/inc-keys"; rm -rf "$d"; mkdir -p "$d"; enc_keys "$k"
+  pg_fresh it_inc
+  pg_load $IT_NAME-pg-src it_inc <<'SQL'
+CREATE SCHEMA audit;
+CREATE TABLE big (id int PRIMARY KEY, v text);
+INSERT INTO big SELECT g, md5(g::text) || md5((g + 1)::text) FROM generate_series(1, 100000) g;
+CREATE TABLE audit.log (id bigserial PRIMARY KEY, at timestamptz DEFAULT now(), what text);
+INSERT INTO audit.log (what) SELECT 'event ' || g FROM generate_series(1, 200) g;
+CREATE TABLE parted (day date, n int) PARTITION BY RANGE (day);
+CREATE TABLE parted_1 PARTITION OF parted FOR VALUES FROM ('2026-01-01') TO ('2026-07-01');
+CREATE TABLE parted_2 PARTITION OF parted FOR VALUES FROM ('2026-07-01') TO ('2027-01-01');
+INSERT INTO parted SELECT '2026-01-01'::date + g % 365, g FROM generate_series(1, 2000) g;
+CREATE TABLE edited (id int PRIMARY KEY, x float8, ref int REFERENCES big);
+INSERT INTO edited SELECT g, g / 3.0, g FROM generate_series(1, 100) g;
+CREATE TABLE altered (id int);
+INSERT INTO altered SELECT generate_series(1, 10);
+CREATE TABLE dropped (id int);
+CREATE TABLE void (id int);
+INSERT INTO dropped VALUES (1);
+SQL
+  local dump=(dbdr_pg_src -db=it_inc --only=data -fmt=native --fetch-batch-size=20000)
+  "${dump[@]}" -o="$d/bare.zip"
+  rc_is "pg-incremental (a base without checksums)" 4 "--manifest-checksums" "${dump[@]}" -o="$d/x.zip" --base="$d/bare.zip.manifest.json"
+  "${dump[@]}" --manifest-checksums --schema-output="$d/full.sql" -o="$d/full.zip"
+  "${dump[@]}" --manifest-checksums -o="$d/other.zip"
+  # VACUUM FULL moves every row and changes none.
+  pg_q $IT_NAME-pg-src it_inc "VACUUM FULL big" >/dev/null
+  pg_q $IT_NAME-pg-src it_inc "INSERT INTO audit.log (what) VALUES ('one more')" >/dev/null
+  pg_q $IT_NAME-pg-src it_inc "INSERT INTO parted VALUES ('2026-08-01', -1)" >/dev/null
+  "${dump[@]}" --schema-output="$d/1.sql" -o="$d/1.zip" --base="$d/full.zip.manifest.json"
+  inc_size "$d/1.zip" "$d/full.zip" "pg-incremental (little changed)"
+  pg_load $IT_NAME-pg-src it_inc <<'SQL'
+UPDATE edited SET x = x + 1e-9 WHERE id = 50;
+DELETE FROM parted WHERE n = 5;
+ALTER TABLE altered ADD COLUMN extra text DEFAULT 'x';
+DROP TABLE dropped;
+CREATE TABLE fresh (id int);
+INSERT INTO fresh VALUES (1), (2);
+SELECT nextval('audit.log_id_seq');
+SQL
+  "${dump[@]}" --schema-output="$d/2.sql" -o="$d/2.zip" --base="$d/1.zip.manifest.json"
+  local want seq="SELECT last_value FROM audit.log_id_seq"; want="$(inc_pg_totals $IT_NAME-pg-src)"
+  inc_refusals pg-incremental restore_pg_dst "$d"
+  expect_eq "pg-incremental (the refusals changed nothing)" 0 "$(pg_q $IT_NAME-pg-dst postgres "SELECT count(*) FROM pg_database WHERE datname = 'it_inc'")"
+  local chain=(-s="$d/2.sql" -d="$d/full.zip" --increment="$d/1.zip" --increment="$d/2.zip")
+  rc_is "pg-incremental (dry run)" 0 "dry run passed" restore_pg_dst "${chain[@]}" --dry-run
+  restore_pg_dst "${chain[@]}" --resume="$WORK/res.state"
+  compare "pg-incremental (full and two increments)" "$want" "$(inc_pg_totals $IT_NAME-pg-dst)"
+  expect_eq "pg-incremental (sequence)" "$(pg_q $IT_NAME-pg-src it_inc "$seq")" "$(pg_q $IT_NAME-pg-dst it_inc "$seq")"
+  rc_is "pg-incremental (verify)" 0 "checksum as recorded" verify_ "$d/2.zip.manifest.json" -un=postgres -pn="$PG_DST" --tls=disable
+  pg_q $IT_NAME-pg-dst postgres "DROP DATABASE it_inc" >/dev/null
+
+  # Encrypted: the manifest shows fingerprints under the key only.
+  local enc=(--encrypt-to="$k/pub/backup.pub") key=(--decrypt-key="$k/backup.key") fk="$k/fp" other="$k/fp2"
+  (umask 077; openssl rand -hex 32 >"$fk"; openssl rand -hex 32 >"$other")
+  "${dump[@]}" "${enc[@]}" --manifest-checksums -o="$d/nokey.zip"
+  ! grep -q '"fingerprint"' "$d/nokey.zip.manifest.json" || { echo "FAIL pg-incremental: an encrypted dump shows fingerprints made without a key" >&2; return 1; }
+  rc_is "pg-incremental (an encrypted base without a key)" 4 "--fingerprint-key" "${dump[@]}" "${enc[@]}" --fingerprint-key="$fk" -o="$d/x.zip" --base="$d/nokey.zip.manifest.json"
+  "${dump[@]}" "${enc[@]}" --fingerprint-key="$fk" --manifest-checksums --schema-output="$d/ef.sql" -o="$d/ef.zip"
+  pg_q $IT_NAME-pg-src it_inc "DELETE FROM edited WHERE id > 90" >/dev/null
+  rc_is "pg-incremental (another key)" 4 "another --fingerprint-key" "${dump[@]}" "${enc[@]}" --fingerprint-key="$other" -o="$d/x.zip" --base="$d/ef.zip.manifest.json"
+  rc_is "pg-incremental (no key)" 4 "needs the --fingerprint-key" "${dump[@]}" "${enc[@]}" -o="$d/x.zip" --base="$d/ef.zip.manifest.json"
+  "${dump[@]}" "${enc[@]}" --fingerprint-key="$fk" --schema-output="$d/e1.sql" -o="$d/e1.zip" --base="$d/ef.zip.manifest.json"
+  inc_size "$d/e1.zip.enc" "$d/ef.zip.enc" "pg-incremental (encrypted, little changed)"
+  restore_pg_dst -s="$d/e1.sql.enc" -d="$d/ef.zip.enc" --increment="$d/e1.zip.enc" "${key[@]}"
+  compare "pg-incremental (encrypted)" "$(inc_pg_totals $IT_NAME-pg-src)" "$(inc_pg_totals $IT_NAME-pg-dst)"
+  rc_is "pg-incremental (encrypted, verify)" 0 "checksum as recorded" verify_ "$d/e1.zip.manifest.json" "${key[@]}" -un=postgres -pn="$PG_DST" --tls=disable
+  [ ! -e "$d/x.zip" ] && [ ! -e "$d/x.zip.enc" ] || { echo "FAIL pg-incremental: a refused dump wrote a file" >&2; return 1; }
+  pg_done it_inc
+}
+
 # ---------------------------------------------------------------- main
 
 build_dbdr
-[[ " ${CASES[*]} " != *" s3-"* && " ${CASES[*]} " != *" resume-dump "* ]] || build_minio
+[[ " ${CASES[*]} " != *" s3-"* && " ${CASES[*]} " != *" resume-dump "* && " ${CASES[*]} " != *"-incremental "* ]] || build_minio
 log "starting servers ($CH_IMAGE, $PG_IMAGE) on 127.0.0.1:$BASE-$((BASE + 5)), fault proxy on $PROXY"
 start_servers
 load_fixture

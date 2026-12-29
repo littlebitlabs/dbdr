@@ -27,6 +27,8 @@ func init() {
 // Dumper is the ClickHouse backend for dumper.Dumper.
 type Dumper struct {
 	conn driver.Conn
+	// partsDenied: the login may not read system.parts (see noParts).
+	partsDenied bool
 }
 
 // New constructs an unconnected ClickHouse Dumper.

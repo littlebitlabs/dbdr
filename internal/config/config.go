@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/littlebitlabs/dbdr/internal/envelope"
+	"github.com/littlebitlabs/dbdr/internal/increment"
 	"github.com/littlebitlabs/dbdr/internal/limit"
 	"github.com/littlebitlabs/dbdr/internal/report"
 	"github.com/littlebitlabs/dbdr/internal/resume"
@@ -124,6 +125,13 @@ type Config struct {
 	Loaded      *resume.Restore
 	BeforeTable func(ctx context.Context, table string) (skip bool, err error)
 	AfterTable  func(ctx context.Context, table string, rows int64) error
+
+	// BaseFile is --base, the manifest of the dump this one is an
+	// increment on top of; Base is what it says, nil for a full dump.
+	BaseFile string
+	Base     *increment.Base
+	// FingerprintKeyFile is --fingerprint-key.
+	FingerprintKeyFile string
 
 	// RequireTables is --require-table: tables the dump must hold.
 	RequireTables *tablefilter.Filter
@@ -248,6 +256,8 @@ func Parse(args []string) (*Config, error) {
 	_ = fs.String("result-json", "", "Write one JSON result of the run to this file, or to stdout for \"-\": outcome, exit code, error class and message, every table with its rows, bytes and duration, the files written and what was left out")
 
 	resumeFile := fs.String("resume", "", "Keep the state of the dump in this file, and go on from it if it is there")
+	baseFile := fs.String("base", "", "Dump only what changed since the dump whose manifest this is")
+	fingerprintKey := fs.String("fingerprint-key", "", "File with the secret under which an encrypted PostgreSQL dump records what its tables held")
 	var dryRun bool
 	fs.BoolVar(&dryRun, "dry-run", false, "Connect and check that the dump could run -- login, grants, server version, estimated size against free disk -- then exit without writing anything. Exit status 4 if a check fails")
 
@@ -393,6 +403,7 @@ func Parse(args []string) (*Config, error) {
 	cfg.ManifestChecksums = manifestChecksums
 	cfg.DryRun = dryRun
 	cfg.ResumeFile = *resumeFile
+	cfg.BaseFile, cfg.FingerprintKeyFile = *baseFile, *fingerprintKey
 	if cfg.RequireTables, err = tablefilter.New(requireTables, nil); err != nil {
 		return nil, fmt.Errorf("--require-table: %w", err)
 	}
@@ -423,7 +434,10 @@ func Parse(args []string) (*Config, error) {
 	if cfg.SchemaOutput != "" && store.IsRemote(cfg.SchemaOutput) != store.IsRemote(cfg.Output) {
 		return nil, fmt.Errorf("--output and --schema-output must both be in object storage or both be local: one manifest names both files")
 	}
-	if cfg.S3, err = storage(cfg.Output, cfg.SchemaOutput); err != nil {
+	if store.IsRemote(cfg.BaseFile) && !store.IsRemote(cfg.Output) {
+		return nil, fmt.Errorf("--base can be in object storage only if --output is; copy the manifest here first")
+	}
+	if cfg.S3, err = storage(cfg.Output, cfg.SchemaOutput, cfg.BaseFile); err != nil {
 		return nil, err
 	}
 	if cfg.S3 != nil && cfg.SchemaOutput != "" && cfg.S3.Buckets[0] != cfg.S3.Buckets[1] {
@@ -464,6 +478,21 @@ func (c *Config) applyDefaultsAndValidate() error {
 	}
 	if c.Format == FormatPortable && !c.SchemaOnly && !c.DataOnly {
 		return fmt.Errorf("--format=portable requires --only=schema or --only=data (schema and data are separate files in this format, same as --format=native)")
+	}
+
+	if c.BaseFile != "" {
+		if !c.DataOnly || c.Format != FormatNative {
+			return fmt.Errorf("--base goes with --only=data and --format=native (add --schema-output for the schema)")
+		}
+		if c.DatabaseType == ClickHouse && !c.DumpMVData {
+			return fmt.Errorf("--base and --rebuild-mv-data do not go together: on restore the views would count the partitions an increment replaces twice")
+		}
+		if c.DatabaseType == Postgres {
+			c.ManifestChecksums = true // what an increment finds a change by
+		}
+	}
+	if c.FingerprintKeyFile != "" && (c.DatabaseType != Postgres || len(c.EncryptTo) == 0 || !c.ManifestChecksums) {
+		return fmt.Errorf("--fingerprint-key is for an encrypted dump of PostgreSQL with --manifest-checksums or --base; no other needs it")
 	}
 
 	if c.ResumeFile != "" {
@@ -732,6 +761,17 @@ need to touch them):
                            For --only=data with --format=native or portable, and
                            --output. A PostgreSQL dump that was resumed is not of
                            one moment; the manifest and dbdr verify say so
+  --base                   Make an increment: dump only what changed since the dump
+                           whose manifest this is (full or itself an increment).
+                           ClickHouse: the partitions that changed; PostgreSQL: the
+                           tables that changed, for which the server reads every
+                           table, and the base must have --manifest-checksums. For
+                           --only=data --format=native, without
+                           --rebuild-mv-data. Restore with --increment
+  --fingerprint-key        PostgreSQL with --encrypt-to: a file with a secret of 32
+                           characters or more, the same for every dump of a chain.
+                           The manifest then lets an increment see what changed,
+                           and nobody else guess at what a table holds
   --s3-endpoint, --s3-region, --s3-path-style, --s3-allow-http, --s3-part-size
                            Object storage. --output and --schema-output may be
                            s3://<bucket>/<key>, or s3://<bucket>/<prefix>/ for the

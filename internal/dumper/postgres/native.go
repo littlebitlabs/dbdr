@@ -51,6 +51,7 @@ import (
 
 	"github.com/littlebitlabs/dbdr/internal/compress"
 	"github.com/littlebitlabs/dbdr/internal/config"
+	"github.com/littlebitlabs/dbdr/internal/increment"
 	"github.com/littlebitlabs/dbdr/internal/report"
 	"github.com/littlebitlabs/dbdr/internal/resume"
 )
@@ -90,7 +91,7 @@ func (d *Dumper) DumpNative(ctx context.Context, zipPath string, cfg *config.Con
 	if entities, err = applyTableFilter(entities, cfg, false); err != nil {
 		return nil, err
 	}
-	if len(entities) == 0 {
+	if len(entities) == 0 && !cfg.Base.Has(cfg.Database) {
 		return nil, nil
 	}
 
@@ -129,6 +130,7 @@ func (d *Dumper) DumpNative(ctx context.Context, zipPath string, cfg *config.Con
 		}
 	}()
 
+	var layer []increment.Table
 	columns := config.NativeColumnsFile{Version: 1, Tables: map[string][]config.Column{}}
 	for _, e := range ordered {
 		if !e.hasData() {
@@ -139,10 +141,25 @@ func (d *Dumper) DumpNative(ctx context.Context, zipPath string, cfg *config.Con
 		if t := cfg.Resume.Finished(cfg.Database, e.key()); t != nil {
 			written = append(written, entryName)
 			columns.Tables[e.Schema+"."+e.Name] = t.Columns
+			if t.Layer != nil {
+				layer = append(layer, *t.Layer)
+			}
 			continue
 		}
 		if archive.Whole() {
 			return written, exitcode.Wrap(exitcode.Refused, fmt.Errorf("%s was created after the data of its database had been written; delete the --resume file to start from the beginning", e.qualifiedName()))
+		}
+		cfg.Report.SetShape(cfg.Database, e.key(), shape(e))
+		held, err := d.layerOf(ctx, cfg, e)
+		if err != nil {
+			return written, err
+		}
+		if held.Unchanged() {
+			if err := archive.TableDone(ctx, cfg.Database, e.key(), resume.Finished{Shape: shape(e), Columns: dumpColumns(e), Layer: &held}); err != nil {
+				return written, err
+			}
+			layer = append(layer, held)
+			continue
 		}
 		entryWriter, err := archive.Entry(entryName)
 		if err != nil {
@@ -155,11 +172,15 @@ func (d *Dumper) DumpNative(ctx context.Context, zipPath string, cfg *config.Con
 			return written, err
 		}
 		cols := dumpColumns(e)
-		if err := archive.TableDone(ctx, cfg.Database, e.key(), resume.Finished{Shape: shape(e), Columns: cols}); err != nil {
+		if err := archive.TableDone(ctx, cfg.Database, e.key(), resume.Finished{Shape: shape(e), Columns: cols, Layer: &held}); err != nil {
 			return written, err
 		}
 		written = append(written, entryName)
 		columns.Tables[e.Schema+"."+e.Name] = cols
+		layer = append(layer, held)
+	}
+	if err := archive.Layer(cfg, cfg.Database, layer); err != nil {
+		return written, err
 	}
 
 	// Each table's column list, so that a load names the columns it
@@ -179,6 +200,31 @@ func (d *Dumper) DumpNative(ctx context.Context, zipPath string, cfg *config.Con
 		}
 	}
 	return written, archive.Close()
+}
+
+// layerOf decides whether an increment must hold e. The table is counted
+// and summed in the dump's snapshot, which the manifest needs in any
+// case.
+func (d *Dumper) layerOf(ctx context.Context, cfg *config.Config, e *entity) (increment.Table, error) {
+	t := increment.Table{Name: e.key(), Whole: true}
+	if !cfg.Base.Has(cfg.Database) {
+		return t, nil
+	}
+	rows, sum, err := d.ProfileTable(ctx, cfg, cfg.Database, e.key(), true)
+	if err != nil {
+		return t, fmt.Errorf("%s: %w", e.qualifiedName(), err)
+	}
+	if err := cfg.Report.SetProfile(cfg.Database, e.key(), rows, sum); err != nil {
+		return t, err
+	}
+	base, now := cfg.Base.Table(cfg.Database, e.key()), cfg.Report.Table(cfg.Database, e.key())
+	if base != nil && base.Fingerprint != "" && base.Fingerprint == now.Fingerprint {
+		t.Whole = false
+		cfg.Report.AddRows(cfg.Database, e.key(), rows, true)
+		cfg.Report.SetHeld(cfg.Database, e.key(), report.HeldNone)
+		fmt.Fprintf(os.Stderr, "\n  %s: unchanged", e.qualifiedName())
+	}
+	return t, nil
 }
 
 // shape identifies a table's columns, for a dump that is resumed.

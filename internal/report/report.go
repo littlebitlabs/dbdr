@@ -7,6 +7,7 @@
 package report
 
 import (
+	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -48,13 +49,45 @@ type Table struct {
 	// SealedChecksum is the checksum encrypted to the dump's keys, in an
 	// encrypted dump made with --resume.
 	SealedChecksum []byte `json:"sealed_checksum,omitempty"`
+	// Definition, Fingerprint and Partitions are what an increment on top
+	// of this dump compares the table with (issue #35). Fingerprint is a
+	// PostgreSQL table's, Partitions are a ClickHouse table's.
+	Definition  string      `json:"definition,omitempty"`
+	Fingerprint string      `json:"fingerprint,omitempty"`
+	Partitions  []Partition `json:"partitions,omitempty"`
+	// Held says how much of the table an increment holds: "none" if it
+	// did not change, "partitions" if some did. Empty is all of it. Rows
+	// and Checksum are of the whole table in any case.
+	Held string `json:"held,omitempty"`
 	// Bytes is the size of the table's data as dbdr wrote it, before any
 	// compression of the output file.
 	Bytes int64 `json:"bytes"`
 	// DurationMS is how long reading and writing the table took.
 	DurationMS int64 `json:"duration_ms"`
 
-	begun time.Time
+	begun    time.Time
+	shape    string // see SetShape
+	profiled bool   // SetProfile was called, with counted rows
+	counted  int64
+}
+
+// Partition is a partition of a table and the fingerprint of what it
+// held. No fingerprint means that it was being written to.
+type Partition struct {
+	ID          string `json:"id"`
+	Fingerprint string `json:"fingerprint,omitempty"`
+}
+
+// Values of Table.Held.
+const (
+	HeldNone       = "none"
+	HeldPartitions = "partitions"
+)
+
+// Base names the dump an increment was made on top of.
+type Base struct {
+	DumpID   string `json:"dump_id"`
+	Manifest string `json:"manifest"` // where it was, for a person
 }
 
 // Counter counts the bytes written through it.
@@ -121,15 +154,18 @@ type Encryption struct {
 // Run is the record of one dump. A nil *Run records nothing, so code
 // that reports to it need not ask whether anyone is listening.
 type Run struct {
-	ManifestVersion int       `json:"manifest_version"`
-	DbdrVersion     string    `json:"dbdr_version"`
-	Engine          string    `json:"engine"`
-	ServerVersion   string    `json:"server_version,omitempty"`
-	Format          string    `json:"format"`
-	FormatVersion   int       `json:"format_version"`
-	Only            string    `json:"only,omitempty"`
-	Started         time.Time `json:"started"`
-	Finished        time.Time `json:"finished"`
+	ManifestVersion int    `json:"manifest_version"`
+	DbdrVersion     string `json:"dbdr_version"`
+	// DumpID is random. An increment names its base by it.
+	DumpID        string    `json:"dump_id,omitempty"`
+	Base          *Base     `json:"base,omitempty"`
+	Engine        string    `json:"engine"`
+	ServerVersion string    `json:"server_version,omitempty"`
+	Format        string    `json:"format"`
+	FormatVersion int       `json:"format_version"`
+	Only          string    `json:"only,omitempty"`
+	Started       time.Time `json:"started"`
+	Finished      time.Time `json:"finished"`
 	// Resumed is when an interrupted dump was gone on with.
 	Resumed   []time.Time `json:"resumed,omitempty"`
 	Databases []Database  `json:"databases"`
@@ -143,6 +179,10 @@ type Run struct {
 	// guess at it, so an encrypted dump does not show them.
 	SealedChecksums []byte `json:"sealed_checksums,omitempty"`
 
+	// FingerprintKeyID recognises the --fingerprint-key.
+	FingerprintKeyID string `json:"fingerprint_key_id,omitempty"`
+
+	fpKey    []byte
 	sealEach bool
 	to       []*envelope.PublicKey
 	paths    []string // files as written, before they are hashed
@@ -280,6 +320,11 @@ func (r *Run) SetChecksum(database, table, checksum string) error {
 		return nil
 	}
 	t := r.database(database).table(table)
+	// The checksum is of the table's content. Under no key its hash would
+	// let a reader of the manifest of an encrypted dump test a guess.
+	if t.shape != "" && (len(r.to) == 0 || r.fpKey != nil) {
+		t.Fingerprint = keyed(r.fpKey, database, table, t.shape, checksum)
+	}
 	if r.sealEach && len(r.to) > 0 {
 		var err error
 		t.SealedChecksum, err = envelope.Seal([]byte(database+"\x00"+table+"\x00"+checksum), r.to)
@@ -287,6 +332,72 @@ func (r *Run) SetChecksum(database, table, checksum string) error {
 	}
 	t.Checksum = checksum
 	return nil
+}
+
+// keyed is an HMAC-SHA-256 of the parts, each with its length.
+func keyed(key []byte, parts ...string) string {
+	h := hmac.New(sha256.New, key)
+	for _, p := range parts {
+		fmt.Fprintf(h, "%d:%s", len(p), p)
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+// UseFingerprintKey makes the fingerprints of PostgreSQL tables HMACs
+// under key.
+func (r *Run) UseFingerprintKey(key []byte) {
+	if len(key) > 0 {
+		r.fpKey = key
+		r.FingerprintKeyID = keyed(key, "dbdr fingerprint key")
+	}
+}
+
+// FingerprintKey returns the key given to UseFingerprintKey, or nil.
+func (r *Run) FingerprintKey() []byte { return r.fpKey }
+
+// SetShape gives a table's definition, in a form of the caller's, for the
+// fingerprint that SetChecksum records. It is not in the manifest.
+func (r *Run) SetShape(database, table, shape string) {
+	if r != nil {
+		r.database(database).table(table).shape = shape
+	}
+}
+
+// SetProfile is SetChecksum for a table that was counted and summed before
+// it was dumped. Profiled then returns the count.
+func (r *Run) SetProfile(database, table string, rows int64, checksum string) error {
+	if r == nil {
+		return nil
+	}
+	t := r.database(database).table(table)
+	t.profiled, t.counted = true, rows
+	return r.SetChecksum(database, table, checksum)
+}
+
+// Profiled returns the count given to SetProfile.
+func (t *Table) Profiled() (rows int64, ok bool) { return t.counted, t.profiled }
+
+// SetPartitions records what a table's partitions held.
+func (r *Run) SetPartitions(database, table, definition string, p []Partition) {
+	if r != nil {
+		t := r.database(database).table(table)
+		t.Definition, t.Partitions = definition, p
+	}
+}
+
+// SetHeld records that an increment does not hold all of a table.
+func (r *Run) SetHeld(database, table, held string) {
+	if r != nil {
+		r.database(database).table(table).Held = held
+	}
+}
+
+// Table returns a copy of what is recorded of a table so far.
+func (r *Run) Table(database, table string) Table {
+	if r == nil {
+		return Table{}
+	}
+	return *r.database(database).table(table)
 }
 
 // SealEach makes SetChecksum encrypt each checksum as it is recorded, for

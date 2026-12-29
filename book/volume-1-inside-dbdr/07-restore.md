@@ -212,6 +212,10 @@ have a very good reason:
   A native load adds to a table; run twice, it doubles it.
 - **Only its own rows are ever removed.** `--resume` empties one table: the
   one its state file says it had begun to load, and which was empty then.
+- **A chain is checked before the server is touched.** With `--increment`,
+  the archives must be a full dump and its increments in order, none
+  missing. The partitions an increment replaces are dropped only from
+  tables this restore has filled itself.
 - **`--database` is honoured or refused.** It redirects a native archive
   and is checked against a same-engine schema file, which names its own
   database. It is never ignored.

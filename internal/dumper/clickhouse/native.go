@@ -22,6 +22,7 @@ import (
 	"github.com/littlebitlabs/dbdr/internal/compress"
 	"github.com/littlebitlabs/dbdr/internal/config"
 	"github.com/littlebitlabs/dbdr/internal/exitcode"
+	"github.com/littlebitlabs/dbdr/internal/increment"
 	"github.com/littlebitlabs/dbdr/internal/report"
 	"github.com/littlebitlabs/dbdr/internal/resume"
 )
@@ -64,7 +65,7 @@ func (d *Dumper) DumpNative(ctx context.Context, zipPath string, cfg *config.Con
 	if entities, err = applyTableFilter(entities, cfg, false); err != nil {
 		return nil, err
 	}
-	if len(entities) == 0 {
+	if len(entities) == 0 && !cfg.Base.Has(cfg.Database) {
 		return nil, nil
 	}
 
@@ -108,33 +109,73 @@ func (d *Dumper) DumpNative(ctx context.Context, zipPath string, cfg *config.Con
 	}()
 	fetcher := &nativeFetcher{client: client, cfg: cfg, spool: spool}
 
+	var layer []increment.Table
 	for _, e := range ordered {
 		if !shouldDumpData(e, cfg.DumpMVData, mvTargets) {
 			continue
 		}
 
 		entryName := e.Database + "/" + e.Name + ".native"
-		if cfg.Resume.Finished(e.Database, e.Name) != nil {
+		if t := cfg.Resume.Finished(e.Database, e.Name); t != nil {
 			written = append(written, entryName)
+			if t.Layer != nil {
+				layer = append(layer, *t.Layer)
+			}
 			continue
 		}
 		if archive.Whole() {
 			return written, errNewTable(e)
 		}
-		entryWriter, err := archive.Entry(entryName)
+		st, err := d.tableState(ctx, e)
 		if err != nil {
 			return written, err
 		}
-		if err := dumpEntityNative(ctx, d, fetcher, e, cfg, entryWriter); err != nil {
+		held, filter := layerOf(cfg, e, st)
+		sayLayer(e, held, len(st.partitions))
+		rowCount, err := countRows(ctx, d, e, "")
+		if err != nil {
 			return written, fmt.Errorf("%s.%s: %w", e.Database, e.Name, err)
 		}
-		if err := archive.EndEntry(); err != nil {
+		// The Native stream is copied without being decoded, so its rows
+		// are not counted as they pass. The count for the manifest is this
+		// one, taken before the table is read: exact on a quiet table, a few
+		// rows off on one that is being written to.
+		cfg.Report.AddRows(e.Database, e.Name, int64(rowCount), false)
+		if held.Whole || len(held.Replaced) > 0 {
+			entryWriter, err := archive.Entry(entryName)
+			if err != nil {
+				return written, err
+			}
+			if filter != "" {
+				if rowCount, err = countRows(ctx, d, e, filter); err != nil {
+					return written, fmt.Errorf("%s.%s: %w", e.Database, e.Name, err)
+				}
+			}
+			if err := dumpEntityNative(ctx, d, fetcher, e, cfg, rowCount, filter, entryWriter); err != nil {
+				return written, fmt.Errorf("%s.%s: %w", e.Database, e.Name, err)
+			}
+			if err := archive.EndEntry(); err != nil {
+				return written, err
+			}
+			written = append(written, entryName)
+		}
+		switch {
+		case held.Unchanged():
+			cfg.Report.SetHeld(e.Database, e.Name, report.HeldNone)
+		case !held.Whole:
+			cfg.Report.SetHeld(e.Database, e.Name, report.HeldPartitions)
+		}
+		if err := d.recordState(ctx, cfg, e, st); err != nil {
 			return written, err
 		}
-		if err := archive.TableDone(ctx, e.Database, e.Name, resume.Finished{Shape: shape(e)}); err != nil {
+		if err := archive.TableDone(ctx, e.Database, e.Name, resume.Finished{Shape: shape(e), Layer: &held}); err != nil {
 			return written, err
 		}
-		written = append(written, entryName)
+		layer = append(layer, held)
+	}
+	d.sayUseless(cfg)
+	if err := archive.Layer(cfg, cfg.Database, layer); err != nil {
+		return written, err
 	}
 	return written, archive.Close()
 }
@@ -159,26 +200,42 @@ func errNewTable(e *entity) error {
 	return exitcode.Wrap(exitcode.Refused, fmt.Errorf("%s.%s was created after the data of its database had been written; delete the --resume file to start from the beginning", e.Database, e.Name))
 }
 
-func dumpEntityNative(ctx context.Context, d *Dumper, f *nativeFetcher, e *entity, cfg *config.Config, dst io.Writer) error {
+// countRows counts the rows of e that filter selects.
+func countRows(ctx context.Context, d *Dumper, e *entity, filter string) (uint64, error) {
+	var n uint64
+	if err := d.conn.QueryRow(ctx, "SELECT count() FROM "+quoteIdent(e.Database)+"."+quoteIdent(e.Name)+where(filter)).Scan(&n); err != nil {
+		return 0, fmt.Errorf("count rows: %w", err)
+	}
+	return n, nil
+}
+
+// both is the condition that two conditions hold, either of them "".
+func both(a, b string) string {
+	if a == "" || b == "" {
+		return a + b
+	}
+	return "(" + a + ") AND (" + b + ")"
+}
+
+// where is the clause for a condition, or nothing for "".
+func where(condition string) string {
+	if condition == "" {
+		return ""
+	}
+	return " WHERE " + condition
+}
+
+// dumpEntityNative writes the rows of e that filter selects ("" for all),
+// about rowCount of them.
+func dumpEntityNative(ctx context.Context, d *Dumper, f *nativeFetcher, e *entity, cfg *config.Config, rowCount uint64, filter string, dst io.Writer) error {
 	cw := &report.Counter{W: dst}
 	dst = cw
 	cfg.Report.Begin(e.Database, e.Name)
 	defer func() { cfg.Report.End(e.Database, e.Name, cw.N) }()
 
-	// The Native stream is copied without being decoded, so its rows
-	// are not counted as they pass. The count for the manifest is this
-	// one, taken before the table is read: exact on a quiet table, a few
-	// rows off on one that is being written to.
-	countQuery := fmt.Sprintf("SELECT count() FROM %s.%s", quoteIdent(e.Database), quoteIdent(e.Name))
-	var rowCount uint64
-	if err := d.conn.QueryRow(ctx, countQuery).Scan(&rowCount); err != nil {
-		return fmt.Errorf("count rows: %w", err)
-	}
-	cfg.Report.AddRows(e.Database, e.Name, int64(rowCount), false)
-
 	keyExprs := splitTopLevelExpressions(e.SortingKey)
 	if len(keyExprs) == 0 {
-		return fetchRangeNative(ctx, f, e, "", dst)
+		return fetchRangeNative(ctx, f, e, filter, dst)
 	}
 	splitExpr := keyExprs[0] // quantile aggregates take one expression; splitting on the leading key column is enough to partition every row into exactly one range
 
@@ -195,12 +252,12 @@ func dumpEntityNative(ctx context.Context, d *Dumper, f *nativeFetcher, e *entit
 		numRanges = maxNativeRanges
 	}
 	if numRanges == 1 {
-		return fetchRangeNative(ctx, f, e, "", dst)
+		return fetchRangeNative(ctx, f, e, filter, dst)
 	}
 
 	fmt.Fprintf(os.Stderr, "\n  %s.%s: computing %d range boundaries on %s...", e.Database, e.Name, numRanges-1, splitExpr)
 	start := time.Now()
-	boundaries, err := computeRangeBoundaries(ctx, d.conn, e, splitExpr, numRanges)
+	boundaries, err := computeRangeBoundaries(ctx, d.conn, e, splitExpr, filter, numRanges)
 	if err != nil {
 		if isUnsupportedQuantileType(err) {
 			// quantiles() doesn't support this column's type (e.g. String
@@ -209,7 +266,7 @@ func dumpEntityNative(ctx context.Context, d *Dumper, f *nativeFetcher, e *entit
 			// alternative (offset-sampling a huge table one row position
 			// at a time) is what caused the regression this replaced.
 			fmt.Fprintf(os.Stderr, " unsupported key type, falling back to a single unchunked fetch\n")
-			return fetchRangeNative(ctx, f, e, "", dst)
+			return fetchRangeNative(ctx, f, e, filter, dst)
 		}
 		fmt.Fprintln(os.Stderr)
 		return fmt.Errorf("compute range boundaries: %w", err)
@@ -220,7 +277,7 @@ func dumpEntityNative(ctx context.Context, d *Dumper, f *nativeFetcher, e *entit
 	for i, predicate := range predicates {
 		fmt.Fprintf(os.Stderr, "  %s.%s: range %d/%d...", e.Database, e.Name, i+1, len(predicates))
 		rangeStart := time.Now()
-		if err := fetchRangeNative(ctx, f, e, predicate, dst); err != nil {
+		if err := fetchRangeNative(ctx, f, e, both(filter, predicate), dst); err != nil {
 			fmt.Fprintln(os.Stderr)
 			return err
 		}
@@ -248,13 +305,13 @@ func isUnsupportedQuantileType(err error) bool {
 // quadratic-ish and can run for tens of minutes without producing a
 // single byte of output -- exactly what quantiles() avoids by computing
 // every boundary from one scan.)
-func computeRangeBoundaries(ctx context.Context, conn driver.Conn, e *entity, splitExpr string, numRanges int) ([]string, error) {
+func computeRangeBoundaries(ctx context.Context, conn driver.Conn, e *entity, splitExpr, filter string, numRanges int) ([]string, error) {
 	levels := make([]string, numRanges-1)
 	for i := 1; i < numRanges; i++ {
 		levels[i-1] = strconv.FormatFloat(float64(i)/float64(numRanges), 'f', -1, 64)
 	}
-	query := fmt.Sprintf("SELECT quantiles(%s)(%s) FROM %s.%s",
-		strings.Join(levels, ", "), splitExpr, quoteIdent(e.Database), quoteIdent(e.Name))
+	query := fmt.Sprintf("SELECT quantiles(%s)(%s) FROM %s.%s%s",
+		strings.Join(levels, ", "), splitExpr, quoteIdent(e.Database), quoteIdent(e.Name), where(filter))
 
 	rows, err := conn.Query(ctx, query)
 	if err != nil {

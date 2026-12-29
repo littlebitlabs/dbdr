@@ -23,6 +23,9 @@ type entity struct {
 	// key range instead of streaming the whole result set in one query.
 	SortingKey string
 
+	// UUID is the table's, or nilUUID in a database of the old kind.
+	UUID string
+
 	// MVTarget is the explicit TO-target table name for a
 	// MaterializedView, or "" if it uses an implicit internal target.
 	MVTarget string

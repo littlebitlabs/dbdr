@@ -75,3 +75,15 @@ type Resumer interface {
 	// ServerID identifies the server, whatever address it has.
 	ServerID(ctx context.Context) (string, error)
 }
+
+// PartitionDropper is implemented by a backend whose increments hold
+// partitions (issue #35).
+type PartitionDropper interface {
+	// MayDropPartitions refuses if the partitions of a table cannot be
+	// replaced without a trace elsewhere. It is called after BeforeLoad
+	// and before anything is loaded.
+	MayDropPartitions(ctx context.Context, cfg *config.Config, tables []TableRef) error
+	// DropPartitions removes partitions that the running restore has
+	// loaded and an increment replaces.
+	DropPartitions(ctx context.Context, cfg *config.Config, database, table string, ids []string) error
+}

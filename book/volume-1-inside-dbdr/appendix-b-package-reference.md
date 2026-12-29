@@ -216,6 +216,26 @@ A backend writes its files through `compress.Archive` or
 implements `dumper.Resumer`: empty a table, know "already exists", know a
 statement that sets the session, and name the server.
 
+## B.5d internal/increment
+
+What `--base` and `--increment` compare and plan
+(`docs/design/0035-incremental.md`). It knows no server. A nil `*Base` is
+a full dump's.
+
+```go
+func NewBase(path string, run *report.Run, engine string) (*Base, error)
+func (b *Base) Has(database string) bool       // if not, dump it in full
+func Compare(name string, base *report.Table, definition string, now []report.Partition) Table
+func Settled(before, after []report.Partition) []report.Partition
+func CheckChain(chain []Archive) error         // full, then each on the one before
+func Plan(chain []Archive) ([]Load, error)     // per table: drop, load, drop, load...
+```
+
+The ClickHouse backend finds what changed in `incremental.go`
+(`tableState`, `layerOf`), the Postgres one in `native.go` (`layerOf`).
+A backend whose increments hold partitions implements
+`dumper.PartitionDropper`.
+
 ## B.6 cmd/dbdr
 
 | Function | File | Purpose |
@@ -228,6 +248,7 @@ statement that sets the session, and name the server.
 | `nativeEntriesFromZip` | `restore.go` | `<db>/<table>.native` entries |
 | `discoverPortableDataFiles` | `restore.go` | find base and per-table `.dbdata` files |
 | `resumeDump`, `resumeRestore`, `beginTable`, `endTable` | `resume.go` | `--resume` |
+| `startRecord`, `nativeData` | `increment.go` | `--base`; the loads of an archive or a chain |
 | `runListDatabases` | `list_databases.go` | `list-databases` |
 | `discardOnFailure` | `main.go` | remove an output file if writing it failed |
 | `versionString` | `version.go` | the `--version` line |

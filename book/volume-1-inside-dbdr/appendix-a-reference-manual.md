@@ -134,6 +134,8 @@ the first request is 3.
 | `--max-memory` | | server's | ClickHouse: memory per query, e.g. `500MiB`; also on `restore` and `verify` |
 | `--max-rate` | | none | bytes per second to and from the server, e.g. `20MB`, at least `256KiB`; also on `restore` and `verify` |
 | `--resume` | | | state file of a dump that can be gone on with (A.3a) |
+| `--base` | | | make an increment on top of the dump whose manifest this is (A.3b) |
+| `--fingerprint-key` | | | Postgres with `--encrypt-to`: file with a secret of at least 32 characters, private to its owner (A.3b) |
 
 Rules that `config.Parse` enforces:
 
@@ -147,6 +149,10 @@ Rules that `config.Parse` enforces:
 - `--resume` requires `--output`, and `--only=data` with `native` or
   uncompressed `portable`; it is refused with `--dry-run`, and on a
   restore also with `--append`.
+- `--base` requires `--only=data` and `--format=native`; for Postgres it
+  implies `--manifest-checksums`, for ClickHouse it refuses
+  `--rebuild-mv-data`. `--fingerprint-key` is refused where it
+  would do nothing.
 
 ## A.3a The state file of `--resume`
 
@@ -171,6 +177,35 @@ ID that is the same in all, and `part`, counted from 0. The last byte of a
 chunk's additional data is 1 at the end of the file, and 2 at the end of a
 container that another follows.
 
+## A.3b Increments
+
+Every native dump has a random `dump_id`, in its manifest and in the
+comment of each archive. With `--base`, the manifest and the comment also
+name the base's (`base`, `base_id`), and the archive's format version is
+2, so that a `dbdr` from before increments refuses it. The archive has one
+more entry, `<db>/increment.json`:
+
+```json
+{"version": 1, "tables": [
+  {"name": "events", "replaced": ["202612"], "gone": ["202511"]},
+  {"name": "users", "whole": true},
+  {"name": "countries"}
+]}
+```
+
+Every table the database had is listed: with all its rows here (`whole`),
+with some partitions here (`replaced`) or no longer there (`gone`), or
+unchanged (neither). In the manifest, a table has:
+
+| Key | Engine | Meaning |
+|---|---|---|
+| `definition` | ClickHouse | SHA-256 of the table's UUID and definition |
+| `partitions` | ClickHouse | `id` and `fingerprint` of each: SHA-256 of the UUID and each active part's rows and checksum (`hash_of_all_files`). No fingerprint: it was written to during the dump, and the next increment dumps it |
+| `fingerprint` | Postgres | HMAC-SHA-256 of the table's name, definition and checksum, under the key whose fingerprint is `fingerprint_key_id`; left out of an encrypted dump without a key |
+| `held` | both | `none` or `partitions` if the increment does not hold all of the table. `rows` and `checksum` are of the whole table in any case |
+
+A database that the base does not have gets a full archive.
+
 ## A.4 Restore flags
 
 | Flag | Alias | Default | Meaning |
@@ -183,6 +218,7 @@ container that another follows.
 | `--engine` | `-e` | `clickhouse` | the destination engine |
 | `--schema` | `-s` | | a `.sql` or a `.dbschema` file |
 | `--data` | `-d` | | a `.zip` or a `.dbdata` file |
+| `--increment` | | | an increment to apply on top of `--data`; repeat it for each, in order; not with `--append` (A.3b) |
 | `--database` | `-db` | the schema's name | destination database, created by a portable schema restore if it doesn't exist; required for a `.dbdata` given without a schema |
 | `--fetch-retries` | | `5` | |
 | `--max-threads`, `--max-memory`, `--max-rate` | | | as for a dump |
@@ -232,6 +268,7 @@ recorded size, with the recorded SHA-256. It needs no server.
 | `.sql` | `CREATE` and/or `INSERT` text | `<db>_<ts>.sql` (one database), `dbdr_<ts>_<db>.sql` (several) |
 | `.sql.gz`, `.sql.zip` | the same, compressed as written | the extension is added to whatever name is used |
 | `.zip` (native) | one `<db>/<table>.native` entry per table with data; for Postgres the table part is `<schema>.<table>` | `dbdr_native_<ts>.zip` |
+| `.zip` (increment) | as above, for the tables and partitions that changed, and `<db>/increment.json` (A.3b) | the same |
 | `.dbschema` | the schema IR as JSON (A.9) | `dbdr_portable_<ts>.dbschema` |
 | `.dbdata` | portable rows (A.10); small tables grouped | `dbdr_portable_<ts>.dbdata` |
 | `<base>_<table>.dbdata` | one large table's rows | next to the base file |

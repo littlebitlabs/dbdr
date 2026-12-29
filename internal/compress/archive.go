@@ -16,6 +16,7 @@ import (
 
 	"github.com/littlebitlabs/dbdr/internal/config"
 	"github.com/littlebitlabs/dbdr/internal/formatver"
+	"github.com/littlebitlabs/dbdr/internal/increment"
 	"github.com/littlebitlabs/dbdr/internal/resume"
 	"github.com/littlebitlabs/dbdr/internal/store"
 )
@@ -77,7 +78,7 @@ func CreateArchive(path string, cfg *config.Config) (*Archive, error) {
 	a.zw = zip.NewWriter(a.sink)
 	// The archive's format version travels as the zip comment, which a
 	// dbdr from before versioning ignores (issue #33).
-	if err := a.zw.SetComment(formatver.NativeComment()); err != nil {
+	if err := a.zw.SetComment(formatver.NativeComment(ids(cfg))); err != nil {
 		_ = a.Abort()
 		return nil, err
 	}
@@ -87,6 +88,33 @@ func CreateArchive(path string, cfg *config.Config) (*Archive, error) {
 		}
 	}
 	return a, nil
+}
+
+// ids are the dump's ID and, for an increment, its base's.
+func ids(cfg *config.Config) (dumpID, baseID string) {
+	if cfg.Report != nil {
+		dumpID = cfg.Report.DumpID
+	}
+	if cfg.Base.Has(cfg.Database) {
+		baseID = cfg.Base.ID()
+	}
+	return dumpID, baseID
+}
+
+// Layer writes the entry that says what an increment holds of database,
+// after its tables. A full dump has none.
+func (a *Archive) Layer(cfg *config.Config, database string, tables []increment.Table) error {
+	if !cfg.Base.Has(database) || a.Whole() {
+		return nil
+	}
+	w, err := a.Entry(database + "/" + increment.Entry)
+	if err == nil {
+		err = increment.Write(w, tables)
+	}
+	if err == nil {
+		err = a.EndEntry()
+	}
+	return err
 }
 
 // replay brings the zip writer to where it was when the last finished

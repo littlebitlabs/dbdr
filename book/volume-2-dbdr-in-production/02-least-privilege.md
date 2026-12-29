@@ -23,6 +23,11 @@ what's in the database, are readable by every user by default, filtered
 down to what the user may see. A native dump uses the same user over
 HTTPS.
 
+For incremental backups ([Chapter 4](04-big-tables.md)) add
+`GRANT SELECT ON system.parts TO dumper`, on the full dump's login too.
+It shows the parts of the tables the user may see, and no others. Without
+it `dbdr` cannot tell what changed, dumps every table whole, and warns.
+
 **Postgres.** Use the built-in role that reads everything. It is
 available from Postgres 14 onwards:
 
@@ -115,13 +120,14 @@ A same-engine restore from `schema.sql` creates objects with the names
 stored in the file, so the grants must be on *that* database. Add
 `CREATE VIEW` if the schema has views or materialized views.
 
-A native restore (`--data=<file>.zip`) needs three more things:
+A native restore (`--data=<file>.zip`) needs these as well:
 
 | Grant | Why |
 |---|---|
 | `SELECT` on the tables being loaded | restore refuses to load into a table that already holds rows, and has to look |
 | `TRUNCATE` on the same tables | a load that ends in a network error is repeated only after the table has been emptied again ([Chapter 4](04-big-tables.md)) |
 | `SELECT ON system.tables`, and `TABLE` rights to `DETACH`/`ATTACH` the database's materialized views (`DROP VIEW` and `CREATE VIEW` in ClickHouse's grant model) | a view is detached while the table it writes to is loaded from the archive, and attached again afterwards |
+| `ALTER DELETE` on the tables, only with `--increment` | the partitions an increment replaces are dropped before their new rows are loaded |
 
 Without `TRUNCATE` a restore still works; it just cannot retry, and a
 network error ends it. Without the right to detach a view whose target

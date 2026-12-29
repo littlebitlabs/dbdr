@@ -363,7 +363,7 @@ func streamTableRowsChunked(ctx context.Context, d *Dumper, pw *portable.Writer,
 		return fetchRangePortable(ctx, d, cfg, pw, e, cols, "")
 	}
 
-	boundaries, err := computeRangeBoundaries(ctx, d.conn, e, splitExpr, numRanges)
+	boundaries, err := computeRangeBoundaries(ctx, d.conn, e, splitExpr, "", numRanges)
 	if err != nil {
 		if isUnsupportedQuantileType(err) {
 			// quantiles() doesn't support this column's type (e.g.

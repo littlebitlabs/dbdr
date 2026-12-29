@@ -142,6 +142,9 @@ func (d *Dumper) PreflightRestore(ctx context.Context, cfg *config.Config, plan 
 	if len(plan.Tables) > 0 {
 		need = append(need, "INSERT")
 	}
+	if plan.DropsPartitions {
+		need = append(need, "ALTER DELETE")
+	}
 	var missing []string
 	unknown := false
 	for _, p := range need {

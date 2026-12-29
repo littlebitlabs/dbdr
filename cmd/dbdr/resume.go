@@ -24,7 +24,7 @@ import (
 // docs/design/0036-resume.md).
 
 // dumpSettings is what must be the same in the run that continues.
-func dumpSettings(cfg *config.Config, serverID string) resume.Settings {
+func dumpSettings(cfg *config.Config, keyID, serverID string) resume.Settings {
 	var keys []string
 	for _, k := range cfg.EncryptTo {
 		keys = append(keys, k.ID())
@@ -40,6 +40,8 @@ func dumpSettings(cfg *config.Config, serverID string) resume.Settings {
 		"--compress":           string(cfg.Compression),
 		"--encrypt-to":         strings.Join(keys, ","),
 		"the table filter":     cfg.Tables.String(),
+		"--base":               cfg.Base.ID(),
+		"--fingerprint-key":    keyID,
 		"--rebuild-mv-data":    strconv.FormatBool(!cfg.DumpMVData),
 		"--manifest-checksums": strconv.FormatBool(cfg.ManifestChecksums),
 	}
@@ -61,7 +63,8 @@ func serverID(ctx context.Context, d dumper.Dumper) string {
 // resumeDump opens the state file and returns the record of the run: the
 // one an interrupted dump left, or rep.
 func resumeDump(ctx context.Context, cfg *config.Config, d dumper.Dumper, rep *report.Run) (*report.Run, error) {
-	st, err := resume.OpenDump(cfg.ResumeFile, rep.DbdrVersion, rep.Started, dumpSettings(cfg, serverID(ctx, d)))
+	key := rep.FingerprintKey()
+	st, err := resume.OpenDump(cfg.ResumeFile, rep.DbdrVersion, rep.Started, dumpSettings(cfg, rep.FingerprintKeyID, serverID(ctx, d)))
 	if err != nil {
 		return nil, err
 	}
@@ -73,6 +76,7 @@ func resumeDump(ctx context.Context, cfg *config.Config, d dumper.Dumper, rep *r
 		runs := st.Runs()
 		rep = st.Report()
 		rep.EncryptedTo(cfg.EncryptTo)
+		rep.UseFingerprintKey(key)
 		rep.Resumed = runs[1:]
 		for _, p := range st.Files() {
 			rep.AddFile(p)
@@ -212,6 +216,15 @@ func resumeRestore(ctx context.Context, d dumper.Dumper, cfg *config.Config, rar
 		}
 		s["--data"] = strings.Join(ids, ", ")
 	}
+	var incs []string
+	for _, p := range rargs.Increments {
+		id, err := fileIdentity(files, p)
+		if err != nil {
+			return err
+		}
+		incs = append(incs, id)
+	}
+	s["--increment"] = strings.Join(incs, ", ")
 
 	r, err := resume.OpenRestore(rargs.ResumeFile, buildVersion(), time.Now().UTC(), s)
 	if err != nil {
@@ -237,7 +250,7 @@ func expectedRows(rargs *restoreArgs) map[string]int64 {
 	if rargs.DataPath == "" {
 		return nil
 	}
-	m, err := report.Load(plainName(rargs.DataPath) + report.ManifestSuffix)
+	m, err := report.Load(plainName(rargs.lastData()) + report.ManifestSuffix)
 	if err != nil {
 		return nil
 	}

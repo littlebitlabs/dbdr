@@ -133,6 +133,11 @@ func dryRunDump(ctx context.Context, d dumper.Dumper, cfg *config.Config, s3 *st
 			Detail: "every file, the spool file included, would be encrypted to key " + strings.Join(ids, ", ")}})
 	}
 
+	if cfg.Base != nil {
+		failed += printChecks("", []dumper.Check{{Name: "base", Status: dumper.CheckOK,
+			Detail: "an increment on top of " + cfg.BaseFile + "; the sizes below are of a full dump, which is the most it can be"}})
+	}
+
 	var total dumper.DumpEstimate
 	for _, dbName := range cfg.Databases {
 		cfg.Database = dbName
@@ -269,14 +274,11 @@ func restorePlans(rargs *restoreArgs, files *dumpFiles, schemaStmts []string, po
 			}
 		}
 	default:
-		zr, err := files.openZip(rargs.DataPath)
+		data, err := files.nativeData(rargs.DataPath, rargs.Increments)
 		if err != nil {
-			return nil, exitcode.Wrap(exitcode.Archive, err)
+			return nil, err
 		}
-		entries := nativeEntriesFromZip(zr)
-		if len(entries) == 0 {
-			return nil, exitcode.Wrap(exitcode.Archive, fmt.Errorf("no <database>/<table>.native entries found in %s", rargs.DataPath))
-		}
+		entries := data.entries
 		if err := retargetEntries(entries, rargs.Database, rargs.DataPath); err != nil {
 			return nil, err
 		}
@@ -286,14 +288,17 @@ func restorePlans(rargs *restoreArgs, files *dumpFiles, schemaStmts []string, po
 		for _, e := range entries {
 			p := plan(e.Database)
 			p.Tables = append(p.Tables, e.Table)
-			p.DataBytes += int64(e.file.UncompressedSize64)
+			p.DataBytes += e.size()
+			for _, s := range e.steps {
+				p.DropsPartitions = p.DropsPartitions || len(s.drop) > 0
+			}
 		}
 	}
 
 	// The server the dump came from, if its manifest is beside it.
 	srcEngine, srcVersion := "", ""
 	if rargs.DataPath != "" {
-		if m, err := report.Load(plainName(rargs.DataPath) + report.ManifestSuffix); err == nil {
+		if m, err := report.Load(plainName(rargs.lastData()) + report.ManifestSuffix); err == nil {
 			srcEngine, srcVersion = m.Engine, m.ServerVersion
 		}
 	}

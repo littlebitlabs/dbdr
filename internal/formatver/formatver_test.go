@@ -6,12 +6,12 @@ import (
 )
 
 func TestCheck(t *testing.T) {
-	for _, v := range []int{0, 1, Current} {
+	for _, v := range []int{0, 1, Current, Increment} {
 		if err := Check("f", v, "v1"); err != nil {
 			t.Errorf("version %d must be accepted: %v", v, err)
 		}
 	}
-	err := Check("dump.zip", Current+1, "v9.9.9")
+	err := Check("dump.zip", newest+1, "v9.9.9")
 	if err == nil {
 		t.Fatal("a newer version must be refused")
 	}
@@ -26,9 +26,17 @@ func TestCheck(t *testing.T) {
 }
 
 func TestNativeComment(t *testing.T) {
-	v, w := ParseNativeComment(NativeComment())
+	v, w := ParseNativeComment(NativeComment("d", ""))
 	if v != Current || w != Writer {
 		t.Errorf("round trip: got %d %q", v, w)
+	}
+	// An increment has a version that a dbdr from before refuses.
+	c := NativeComment("d", "b")
+	if v, _ := ParseNativeComment(c); v <= Current {
+		t.Errorf("an increment has version %d", v)
+	}
+	if d, b := NativeIDs(c); d != "d" || b != "b" {
+		t.Errorf("IDs %q %q", d, b)
 	}
 	for _, c := range []string{"", "made by hand", `{"format":"other","format_version":7}`} {
 		if v, _ := ParseNativeComment(c); v != 0 {

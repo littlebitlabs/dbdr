@@ -38,6 +38,15 @@ into a ticket. Each step points to the chapter that explains it.
 - [ ] Run C.3.
 - [ ] Postgres: `ANALYZE` before the database takes traffic. (Ch. 4)
 
+With increments ([Chapter 4](04-big-tables.md)), also:
+
+- [ ] Collect the full dump and every increment up to the day you want.
+      `dbdr verify <manifest>` each: it names the base of an increment.
+- [ ] Give the last increment's schema as `--schema`, the full dump as
+      `--data`, and each increment in order with `--increment`.
+- [ ] Read when `dbdr` says the last one was written. Is it the day you want?
+- [ ] Verify with the last increment's manifest.
+
 ## C.3 Prove a copy
 
 - [ ] Object count against the source, allowing for what the format

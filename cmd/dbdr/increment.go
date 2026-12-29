@@ -1,0 +1,246 @@
+package main
+
+import (
+	"archive/zip"
+	"crypto/rand"
+	"encoding/hex"
+	"fmt"
+	"os"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"strings"
+
+	"github.com/littlebitlabs/dbdr/internal/config"
+	"github.com/littlebitlabs/dbdr/internal/exitcode"
+	"github.com/littlebitlabs/dbdr/internal/formatver"
+	"github.com/littlebitlabs/dbdr/internal/increment"
+	"github.com/littlebitlabs/dbdr/internal/report"
+	"github.com/littlebitlabs/dbdr/internal/store"
+)
+
+// This file is --base and --increment (issue #35;
+// docs/design/0035-incremental.md).
+
+func newDumpID() string {
+	var b [16]byte
+	_, _ = rand.Read(b[:]) // it never fails
+	return hex.EncodeToString(b[:])
+}
+
+// minFingerprintKey is the shortest --fingerprint-key: 32 hexadecimal
+// digits are 128 bits.
+const minFingerprintKey = 32
+
+func loadFingerprintKey(path string) ([]byte, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return nil, fmt.Errorf("--fingerprint-key: %w", err)
+	}
+	if runtime.GOOS != "windows" && info.Mode().Perm()&0o077 != 0 {
+		return nil, fmt.Errorf("--fingerprint-key: %s is readable by group or others (mode %04o); make it private, e.g. chmod 600", path, info.Mode().Perm())
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("--fingerprint-key: %w", err)
+	}
+	key := strings.TrimSpace(string(data))
+	if len(key) < minFingerprintKey {
+		return nil, fmt.Errorf("--fingerprint-key: %s has %d characters, and a secret of at least %d is needed; make one with: openssl rand -hex 32", path, len(key), minFingerprintKey)
+	}
+	return []byte(key), nil
+}
+
+// startRecord gives the run its ID and, for an increment, its base.
+func startRecord(cfg *config.Config, rep *report.Run) error {
+	rep.DumpID = newDumpID()
+	if cfg.FingerprintKeyFile != "" {
+		key, err := loadFingerprintKey(cfg.FingerprintKeyFile)
+		if err != nil {
+			return usageError(err)
+		}
+		rep.UseFingerprintKey(key)
+	}
+	if cfg.BaseFile == "" {
+		return nil
+	}
+	refuse := func(why string) error {
+		return exitcode.Wrap(exitcode.Refused, fmt.Errorf("--base=%s: %s; nothing was written", cfg.BaseFile, why))
+	}
+	if sameFile(cfg.BaseFile, manifestPathFor(cfg)) {
+		return refuse("this dump would be written over it. An increment needs an --output of its own")
+	}
+	run, err := report.Load(cfg.BaseFile)
+	if err != nil {
+		return err
+	}
+	if cfg.Base, err = increment.NewBase(cfg.BaseFile, run, string(cfg.DatabaseType)); err != nil {
+		return err
+	}
+	if cfg.DatabaseType == config.Postgres {
+		switch {
+		case rep.Encryption != nil && rep.FingerprintKeyID == "":
+			return refuse("an encrypted increment of a PostgreSQL database needs the --fingerprint-key its base was made with")
+		case run.FingerprintKeyID != rep.FingerprintKeyID:
+			return refuse("it was made with another --fingerprint-key, or without one, so what changed cannot be told. Use that key, or take a full dump")
+		}
+	}
+	rep.Base = &report.Base{DumpID: run.DumpID, Manifest: cfg.BaseFile}
+	rep.FormatVersion = formatver.Increment
+	return nil
+}
+
+func sameFile(a, b string) bool {
+	if a == b {
+		return true
+	}
+	if store.IsRemote(a) || store.IsRemote(b) {
+		return false
+	}
+	x, err1 := filepath.Abs(a)
+	y, err2 := filepath.Abs(b)
+	if err1 != nil || err2 != nil {
+		return false
+	}
+	if x == y {
+		return true
+	}
+	i, err1 := os.Stat(x)
+	j, err2 := os.Stat(y)
+	return err1 == nil && err2 == nil && os.SameFile(i, j)
+}
+
+// nativeStep is one load of a table's rows, after the partitions it
+// replaces have been dropped.
+type nativeStep struct {
+	drop []string
+	file *zip.File // nil: only drop
+}
+
+// size is how many bytes a table's steps load.
+func (e *nativeEntry) size() int64 {
+	var n int64
+	for _, s := range e.steps {
+		if s.file != nil {
+			n += int64(s.file.UncompressedSize64)
+		}
+	}
+	return n
+}
+
+// nativeData is what a native archive, or a full one and its increments,
+// has to load.
+type nativeData struct {
+	entries []nativeEntry
+	columns map[string][]config.Column // by "<database>/<table>"
+	last    *zip.Reader
+}
+
+// nativeData opens a full archive and its increments, and refuses them if
+// they are not a chain.
+func (fs *dumpFiles) nativeData(path string, increments []string) (*nativeData, error) {
+	var chain []increment.Archive
+	var zips []*zip.Reader
+	var files []map[string]*zip.File // by "<database>/<table>"
+	for _, p := range append([]string{path}, increments...) {
+		zr, err := fs.openZip(p)
+		if err != nil {
+			return nil, exitcode.Wrap(exitcode.Archive, err)
+		}
+		version, writer := formatver.ParseNativeComment(zr.Comment)
+		if err := formatver.Check(p, version, writer); err != nil {
+			return nil, exitcode.Wrap(exitcode.Archive, err)
+		}
+		a := increment.Archive{Path: p}
+		a.DumpID, a.BaseID = formatver.NativeIDs(zr.Comment)
+		byName := map[string]*zip.File{}
+		for _, f := range zr.File {
+			db, rest, ok := strings.Cut(f.Name, "/")
+			if !ok || rest == "" {
+				continue
+			}
+			if !slices.Contains(a.Databases, db) {
+				a.Databases = append(a.Databases, db)
+			}
+			if rest == increment.Entry && a.BaseID != "" {
+				r, err := f.Open()
+				if err == nil {
+					a.Tables, err = increment.Read(r)
+					_ = r.Close()
+				}
+				if err != nil {
+					return nil, exitcode.Wrap(exitcode.Archive, fmt.Errorf("%s: %w", p, err))
+				}
+			}
+		}
+		for _, e := range nativeEntriesFromZip(zr) {
+			byName[e.Database+"/"+e.Table] = e.steps[0].file
+			if a.BaseID == "" {
+				a.Tables = append(a.Tables, increment.Table{Name: e.Table, Whole: true})
+			}
+		}
+		chain, zips, files = append(chain, a), append(zips, zr), append(files, byName)
+	}
+	if err := increment.CheckChain(chain); err != nil {
+		return nil, err
+	}
+
+	d := &nativeData{last: zips[len(zips)-1]}
+	if len(chain) == 1 {
+		d.entries = nativeEntriesFromZip(d.last)
+		var err error
+		if d.columns, err = nativeColumnsFromZip(d.last); err != nil {
+			return nil, exitcode.Wrap(exitcode.Archive, fmt.Errorf("%s: %w", path, err))
+		}
+		if len(d.entries) == 0 {
+			return nil, exitcode.Wrap(exitcode.Archive, fmt.Errorf("no <database>/<table>.native entries found in %s", path))
+		}
+		return d, nil
+	}
+
+	loads, err := increment.Plan(chain)
+	if err != nil {
+		return nil, err
+	}
+	var columns []map[string][]config.Column
+	for i, zr := range zips {
+		c, err := nativeColumnsFromZip(zr)
+		if err != nil {
+			return nil, exitcode.Wrap(exitcode.Archive, fmt.Errorf("%s: %w", chain[i].Path, err))
+		}
+		columns = append(columns, c)
+	}
+	db := chain[0].Databases[0]
+	d.columns = map[string][]config.Column{}
+	for _, l := range loads {
+		e := nativeEntry{Database: db, Table: l.Table}
+		name := db + "/" + l.Table
+		for _, s := range l.Steps {
+			step := nativeStep{drop: s.Drop}
+			if s.Rows {
+				if step.file = files[s.Archive][name]; step.file == nil {
+					return nil, exitcode.Wrap(exitcode.Archive, fmt.Errorf("%s says that it holds rows of %s, and does not", chain[s.Archive].Path, l.Table))
+				}
+				if c, ok := columns[s.Archive][name]; ok {
+					d.columns[name] = c
+				}
+			}
+			e.steps = append(e.steps, step)
+		}
+		d.entries = append(d.entries, e)
+	}
+	if len(d.entries) == 0 {
+		return nil, exitcode.Wrap(exitcode.Archive, fmt.Errorf("%s says that the database had no tables; there is nothing to load", chain[len(chain)-1].Path))
+	}
+	return d, nil
+}
+
+// moment is when the last archive was finished, for a person.
+func (d *nativeData) moment() string {
+	for _, f := range d.last.File {
+		if strings.HasSuffix(f.Name, "/"+increment.Entry) {
+			return f.Modified.Local().Format("2006-01-02 15:04:05 MST")
+		}
+	}
+	return "an unknown time"
+}
