@@ -629,7 +629,7 @@ SQL
   local want; want="$(ch_q $IT_NAME-ch-src "$q")"
 
   dbdr_ch_src -db=it_dup --fetch-batch-size=250 --split-insert-size=500 -o="$WORK/dup.sql"
-  expect_eq "ch-duplicate-keys (rows in the manifest)" 48000 "$(jq '[.databases[].tables[].rows] | add' "$WORK/dup.sql.manifest.json")"
+  expect_eq "ch-duplicate-keys (rows in the manifest)" 48000 "$(sed -n 's/^ *"rows": \([0-9]*\),*$/\1/p' "$WORK/dup.sql.manifest.json" | awk '{ n += $1 } END { print n }')"
   ch_multi $IT_NAME-ch-dst < "$WORK/dup.sql"
   compare "ch-duplicate-keys (sql)" "$want" "$(ch_q $IT_NAME-ch-dst "$q")"
 
