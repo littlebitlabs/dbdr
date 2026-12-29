@@ -294,7 +294,8 @@ Integration cases: `ch-sql-types`, `pg-dotted-names`, `pg-schema-complete` and
 Not tested: ClickHouse 24.8, of which no image was at hand; security labels; a
 standby.
 
-Found on the way, and not part of this fix:
+Found on the way, and not part of this fix. All three are in
+[bug 0032](0032-extension-objects-research.md):
 
 - A view or table that belongs to an extension, such as that of
   `pg_stat_statements`, is written as well as `CREATE EXTENSION`, and the

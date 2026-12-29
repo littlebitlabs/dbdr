@@ -37,6 +37,7 @@ tested). Each bug also has a GitHub issue.
 | 29 | none before the release | Security: a table's or column's name can put its own SQL into a dump, which runs when the dump is replayed; names with a backslash lose rows | fixed (v0.23.2) | [research](0029-name-quoting-research.md) | [design](0029-name-quoting-design.md) |
 | 30 | [#51](https://github.com/littlebitlabs/dbdr/issues/51), [#53](https://github.com/littlebitlabs/dbdr/issues/53) | A ClickHouse dump with `--format=sql` leaves out rows that share a sorting key; `native` and `portable` hold some rows twice | fixed (v0.23.2) | [research](0030-sql-dump-skips-duplicate-keys-research.md) | [design](0030-sql-dump-skips-duplicate-keys-design.md) |
 | 31 | [#52](https://github.com/littlebitlabs/dbdr/issues/52) | A portable dump of PostgreSQL changes `numeric` values of 20 digits and more | fixed (v0.23.2) | [research](0031-portable-decimals-inexact-research.md) | [design](0031-portable-decimals-inexact-design.md) |
+| 32 | - | PostgreSQL: a schema dump also writes the views and tables of an extension, such as `pg_stat_statements`, and cannot be restored | open | [research](0032-extension-objects-research.md) | [design](0032-extension-objects-design.md) |
 
 Bugs 1 to 4 were found on 2026-11-27, while every transcript in the
 `book/` was checked against real ClickHouse 26.6 and Postgres 16
@@ -111,3 +112,6 @@ and reproduced that day on ClickHouse 26.10.40.7 and PostgreSQL 17.10. Its
 design was approved that day by three independent reviews, and the fix is
 checked by the integration cases `ch-sql-types`, `pg-dotted-names`,
 `pg-schema-complete` and `pg-reported`, on PostgreSQL 17.10 and 18.
+
+Bug 32 was found on 2026-12-29 while bug 26 was fixed, and reproduced that day
+on PostgreSQL 17.10. Its design waits for approval.
