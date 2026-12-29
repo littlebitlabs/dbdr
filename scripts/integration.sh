@@ -571,7 +571,7 @@ CREATE TABLE it_nullsql.n (k Nullable(UInt32), v UInt32) ENGINE = MergeTree ORDE
 CREATE TABLE it_nullsql.f (k Float64, v UInt32) ENGINE = MergeTree ORDER BY k;
 CREATE TABLE it_nullsql.two (a UInt32, b Nullable(UInt32), v UInt32) ENGINE = MergeTree ORDER BY (a, b) SETTINGS allow_nullable_key = 1;
 INSERT INTO it_nullsql.n SELECT if(number % 10 = 0, NULL, number), number FROM numbers(3000);
-INSERT INTO it_nullsql.f SELECT if(number % 10 = 0, nan, number), number FROM numbers(3000);
+INSERT INTO it_nullsql.f SELECT if(number % 10 = 0, nan, toFloat64(number)), number FROM numbers(3000);
 INSERT INTO it_nullsql.two SELECT intDiv(number, 100), if(number % 10 = 0, NULL, number), number FROM numbers(3000);
 SQL
   local qs="${q//it_null./it_nullsql.}"
