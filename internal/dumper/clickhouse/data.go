@@ -1,7 +1,7 @@
 package clickhouse
 
 import (
-	"bytes"
+	"bufio"
 	"context"
 	"errors"
 	"fmt"
@@ -15,6 +15,7 @@ import (
 	ch "github.com/ClickHouse/clickhouse-go/v2"
 	"github.com/ClickHouse/clickhouse-go/v2/lib/driver"
 
+	"github.com/littlebitlabs/dbdr/internal/compress"
 	"github.com/littlebitlabs/dbdr/internal/config"
 	"github.com/littlebitlabs/dbdr/internal/report"
 )
@@ -23,29 +24,143 @@ import (
 // --fetch-batch-size isn't set.
 const defaultFetchBatchSize = 100_000
 
-// writeData streams all rows of e and writes them as INSERT statements.
+// writeData writes the rows of e as INSERT statements.
 //
-// Tables with a usable sorting key are paginated by key range in bounded
-// chunks (see writeDataChunked) rather than read in one unbounded query:
-// a single multi-hundred-million-row SELECT held open for however long
-// that takes is exactly the kind of query a busy server can stall for
-// minutes at a time, and clickhouse-go's read timeout (5 minutes by
-// default) then kills the whole dump with no way to resume. Chunking
-// bounds each individual query and makes a transient failure cost one
-// chunk's progress, not the whole table. Tables with no sorting key
-// (Log-family engines, an explicit ORDER BY tuple()) fall back to the
-// original single-query behavior.
-func writeData(ctx context.Context, d *Dumper, w io.Writer, e *entity, cfg *config.Config) error {
+// A table is not read in one unbounded query: a SELECT of several hundred
+// million rows is what a busy server stalls for minutes at a time, and
+// the driver's read timeout then ends the whole dump. It is read in
+// ranges of its leading sorting key (see tableRanges), each of which goes
+// to the spool first, so a failure costs one range and a retry leaves
+// nothing half written.
+//
+// It used to page with "(key) > (last key of the page before) LIMIT n". A
+// sorting key need not be unique, so the rows that shared the last key of
+// a page and did not fit in it were left out (bug 0030).
+func writeData(ctx context.Context, d *Dumper, w io.Writer, e *entity, cfg *config.Config, spool *compress.Spool) error {
 	cw := &report.Counter{W: w}
 	w = cw
 	cfg.Report.Begin(e.Database, e.Name)
 	defer func() { cfg.Report.End(e.Database, e.Name, cw.N) }()
 
-	keyExprs := splitTopLevelExpressions(e.SortingKey)
-	if len(keyExprs) == 0 {
-		return writeDataUnchunked(ctx, d.conn, w, e, cfg, "")
+	rowCount, err := countRows(ctx, d, e, "")
+	if err != nil {
+		return err
 	}
-	return writeDataChunked(ctx, d, w, e, cfg, keyExprs)
+	keyExprs := splitTopLevelExpressions(e.SortingKey)
+	predicates, err := tableRanges(ctx, d, e, cfg, keyExprs, rowCount)
+	if err != nil {
+		return err
+	}
+	total := 0
+	for _, predicate := range predicates {
+		n, err := writeRange(ctx, d, w, e, cfg, predicate, keyExprs, spool)
+		if err != nil {
+			return fmt.Errorf("%s.%s: fetch data (after %d row(s) already dumped): %w", e.Database, e.Name, total, err)
+		}
+		total += n
+	}
+	if total > 0 {
+		if _, err := fmt.Fprintln(w); err != nil {
+			return err
+		}
+	}
+	warnSingleRowInserts(e, cfg, total)
+	cfg.Report.AddRows(e.Database, e.Name, int64(total), true)
+	return nil
+}
+
+// tableRanges returns the conditions that part the about rowCount rows of
+// e into ranges of about --fetch-batch-size: every row is in exactly one,
+// whatever its key. It is one empty condition, the whole table, if e is
+// small, has no sorting key, or has one that quantiles() does not take,
+// such as a String.
+func tableRanges(ctx context.Context, d *Dumper, e *entity, cfg *config.Config, keyExprs []string, rowCount uint64) ([]string, error) {
+	chunkSize := cfg.FetchBatchSize
+	if chunkSize <= 0 {
+		chunkSize = defaultFetchBatchSize
+	}
+	n := int(min(rowCount/uint64(chunkSize), maxNativeRanges))
+	if n <= 1 || len(keyExprs) == 0 {
+		return []string{""}, nil
+	}
+	boundaries, err := computeRangeBoundaries(ctx, d.conn, e, keyExprs[0], "", n)
+	if err != nil {
+		if isUnsupportedQuantileType(err) {
+			return []string{""}, nil
+		}
+		return nil, fmt.Errorf("compute range boundaries: %w", err)
+	}
+	return buildRangePredicates(keyExprs[0], boundaries), nil
+}
+
+// writeRange writes the rows of e that predicate selects ("" for all) to
+// w, in the order of the sorting key, and returns how many there were. A
+// transient failure is tried again.
+func writeRange(ctx context.Context, d *Dumper, w io.Writer, e *entity, cfg *config.Config, predicate string, keyExprs []string, spool *compress.Spool) (int, error) {
+	query := fmt.Sprintf("SELECT * FROM %s.%s%s", quoteIdent(e.Database), quoteIdent(e.Name), where(predicate))
+	if len(keyExprs) > 0 {
+		query += " ORDER BY " + strings.Join(keyExprs, ", ")
+	}
+	defer func() { _ = spool.Reset() }()
+	spool.PassTo(w, 0)
+
+	for attempt := 1; ; attempt++ {
+		n, err := readRange(ctx, d, spool, e, cfg, predicate, query)
+		if err == nil {
+			return n, spool.CopyTo(w, 0, 0)
+		}
+		if spool.Passed() {
+			return 0, fmt.Errorf("it is larger than the spool file may be, so it is not retried; give TMPDIR more space: %w", err)
+		}
+		if attempt > cfg.FetchRetries || !isRetryableErr(err) {
+			return 0, err
+		}
+		time.Sleep(min(time.Duration(1<<uint(attempt-1))*time.Second, 30*time.Second))
+		if err := d.reconnect(ctx, cfg); err != nil {
+			return 0, fmt.Errorf("reconnect after fetch failure: %w", err)
+		}
+		if err := spool.Reset(); err != nil {
+			return 0, err
+		}
+	}
+}
+
+// readRange is one attempt of writeRange. It writes to the spool.
+func readRange(ctx context.Context, d *Dumper, spool io.Writer, e *entity, cfg *config.Config, predicate, query string) (int, error) {
+	want, err := countRows(ctx, d, e, predicate)
+	if err != nil {
+		return 0, err
+	}
+	bw := bufio.NewWriterSize(spool, 1<<20)
+	n, err := writeRows(ctx, d.conn, bw, e, cfg, query)
+	if err != nil {
+		return 0, err
+	}
+	if err := bw.Flush(); err != nil {
+		return 0, err
+	}
+	return n, checkAllRead(ctx, d, e, predicate, want, n)
+}
+
+// errShortRead is a result that ended before its last row, and without an
+// error: a dropped connection can look like that to the driver.
+var errShortRead = errors.New("the connection ended before the last row")
+
+// checkAllRead returns errShortRead if got rows are fewer than the server
+// had before the query, want, and still has. (Rows can also have been
+// deleted, or merged away.)
+func checkAllRead(ctx context.Context, d *Dumper, e *entity, predicate string, want uint64, got int) error {
+	if uint64(got) >= want {
+		return nil
+	}
+	now, err := countRows(ctx, d, e, predicate)
+	if err != nil {
+		return err
+	}
+	if uint64(got) < now {
+		return fmt.Errorf("%w: got %d of %d", errShortRead, got, now)
+	}
+	return nil
 }
 
 // splitTopLevelExpressions splits a comma-separated ORDER BY expression
@@ -84,223 +199,6 @@ func splitTopLevelExpressions(s string) []string {
 	return result
 }
 
-// writeDataChunked paginates e's data by keyExprs (its sorting key),
-// fetching and formatting one bounded chunk at a time. Each chunk is
-// buffered in memory and only written to w once it completes in full, so
-// a mid-chunk failure can be retried (after reconnecting) without risking
-// duplicate output -- the previous chunk's cursor (lastKeyValues) is only
-// advanced after a chunk succeeds.
-func writeDataChunked(ctx context.Context, d *Dumper, w io.Writer, e *entity, cfg *config.Config, keyExprs []string) error {
-	chunkSize := cfg.FetchBatchSize
-	if chunkSize <= 0 {
-		chunkSize = defaultFetchBatchSize
-	}
-	maxAttempts := cfg.FetchRetries + 1
-	if maxAttempts < 1 {
-		maxAttempts = 1
-	}
-
-	var lastKeyValues []any
-	totalRows := 0
-
-	for {
-		var buf bytes.Buffer
-		var rowsInChunk int
-		var newLastKeyValues []any
-		var chunkErr error
-
-		for attempt := 1; attempt <= maxAttempts; attempt++ {
-			buf.Reset()
-			rowsInChunk, newLastKeyValues, chunkErr = fetchChunk(ctx, d.conn, &buf, e, cfg, keyExprs, lastKeyValues, chunkSize)
-			if chunkErr == nil {
-				break
-			}
-			if attempt == maxAttempts || !isRetryableErr(chunkErr) {
-				break
-			}
-
-			backoff := time.Duration(1<<uint(attempt-1)) * time.Second
-			if backoff > 30*time.Second {
-				backoff = 30 * time.Second
-			}
-			time.Sleep(backoff)
-
-			if err := d.reconnect(ctx, cfg); err != nil {
-				return fmt.Errorf("%s.%s: reconnect after fetch failure: %w", e.Database, e.Name, err)
-			}
-		}
-		if chunkErr != nil {
-			return fmt.Errorf("%s.%s: fetch data (after %d row(s) already dumped): %w", e.Database, e.Name, totalRows, chunkErr)
-		}
-
-		if _, err := w.Write(buf.Bytes()); err != nil {
-			return fmt.Errorf("write data for %s.%s: %w", e.Database, e.Name, err)
-		}
-		totalRows += rowsInChunk
-		lastKeyValues = newLastKeyValues
-
-		if rowsInChunk == 0 {
-			break
-		}
-		// Deliberately NOT "rowsInChunk < chunkSize": a mid-stream
-		// connection hiccup can truncate a chunk's row stream without
-		// res.Err() ever surfacing an error, which would otherwise look
-		// identical to a legitimate short final page and silently stop
-		// the dump early -- losing however many rows were left. Only a
-		// genuinely empty page is a reliable end-of-table signal; a
-		// short-but-nonempty one still gets one more (correctly bounded,
-		// possibly empty) fetch to confirm.
-	}
-
-	if totalRows > 0 {
-		fmt.Fprintln(w)
-	}
-	warnSingleRowInserts(e, cfg, totalRows)
-	cfg.Report.AddRows(e.Database, e.Name, int64(totalRows), true)
-
-	// The cursor above only walks rows whose whole key compares with
-	// itself. The rest -- a NULL or NaN in any key column -- can be
-	// neither ordered nor resumed from, so they are fetched once here
-	// (bug 0012).
-	if err := writeDataUnchunked(ctx, d.conn, w, e, cfg, incomparableKeysPredicate(keyExprs)); err != nil {
-		return fmt.Errorf("%s.%s: fetch rows with a NULL or NaN key: %w", e.Database, e.Name, err)
-	}
-	return nil
-}
-
-// comparableKeysPredicate matches the rows whose sorting key, taken as a
-// tuple, compares with itself: no key column is NULL or NaN. Only those
-// rows can be paginated by "(keys) > (last keys)".
-func comparableKeysPredicate(keyExprs []string) string {
-	keyList := strings.Join(keyExprs, ", ")
-	return fmt.Sprintf("ifNull((%s) >= (%s), 0)", keyList, keyList)
-}
-
-// incomparableKeysPredicate is the complement of comparableKeysPredicate.
-func incomparableKeysPredicate(keyExprs []string) string {
-	return "NOT " + comparableKeysPredicate(keyExprs)
-}
-
-// fetchChunk runs one bounded, key-paginated SELECT for e and writes
-// INSERT statements for its rows into buf. It returns the row count and
-// the pagination key values of the last row scanned (nil if the chunk was
-// empty), for use as the next chunk's lower bound.
-func fetchChunk(ctx context.Context, conn driver.Conn, buf *bytes.Buffer, e *entity, cfg *config.Config, keyExprs []string, lastKeyValues []any, chunkSize int) (rowCount int, newLastKeyValues []any, err error) {
-	query, args := buildChunkQuery(e, keyExprs, lastKeyValues, chunkSize)
-
-	rows, err := conn.Query(ctx, query, args...)
-	if err != nil {
-		return 0, nil, fmt.Errorf("select data: %w", err)
-	}
-	defer rows.Close()
-
-	columnTypes := rows.ColumnTypes()
-	columns := rows.Columns()
-	numKeyCols := len(keyExprs)
-	numRealCols := len(columns) - numKeyCols
-	if numRealCols <= 0 {
-		return 0, nil, fmt.Errorf("unexpected column count %d for %d pagination key expression(s)", len(columns), numKeyCols)
-	}
-
-	scanTypes := make([]reflect.Type, len(columnTypes))
-	for i, ct := range columnTypes {
-		scanTypes[i] = ct.ScanType()
-	}
-
-	insertPrefix := fmt.Sprintf("INSERT INTO %s.%s (%s)", quoteIdent(e.Database), quoteIdent(e.Name), strings.Join(quoteIdents(columns[:numRealCols]), ", "))
-
-	batchSize := 1
-	if cfg.SplitInsert {
-		batchSize = cfg.SplitInsertSize
-	}
-	batch := make([]string, 0, batchSize)
-
-	flush := func() {
-		if len(batch) == 0 {
-			return
-		}
-		writeInsert(buf, insertPrefix, batch, cfg.DataCompact)
-		batch = batch[:0]
-	}
-
-	var lastDest []any // only the final row's scan destination is ever needed as the next chunk's cursor
-	for rows.Next() {
-		dest := make([]any, len(scanTypes))
-		for i, t := range scanTypes {
-			dest[i] = reflect.New(t).Interface()
-		}
-		if err := rows.Scan(dest...); err != nil {
-			return rowCount, nil, fmt.Errorf("scan row %d: %w", rowCount+1, err)
-		}
-
-		vals := make([]string, numRealCols)
-		for i := 0; i < numRealCols; i++ {
-			vals[i] = formatValue(reflect.ValueOf(dest[i]).Elem().Interface())
-		}
-		batch = append(batch, "("+strings.Join(vals, ",")+")")
-		rowCount++
-		lastDest = dest
-
-		if len(batch) >= batchSize {
-			flush()
-		}
-	}
-	if err := rows.Err(); err != nil {
-		return rowCount, nil, fmt.Errorf("iterate rows: %w", err)
-	}
-	flush()
-
-	if lastDest == nil {
-		return rowCount, nil, nil
-	}
-	lastVals := make([]any, numKeyCols)
-	for i := 0; i < numKeyCols; i++ {
-		lastVals[i] = reflect.ValueOf(lastDest[numRealCols+i]).Elem().Interface()
-	}
-	return rowCount, lastVals, nil
-}
-
-// buildChunkQuery builds the SELECT for one chunk: the real columns plus
-// each pagination key expression aliased as a synthetic trailing column
-// (so its value is available for the next chunk's lower bound even when
-// the key is a function of a column, not a column itself), bounded below
-// by lastKeyValues via row-wise tuple comparison (ClickHouse evaluates
-// "(a, b) > (x, y)" lexicographically, matching "ORDER BY a, b"
-// semantics) and above by LIMIT chunkSize.
-func buildChunkQuery(e *entity, keyExprs []string, lastKeyValues []any, chunkSize int) (string, []any) {
-	keyList := strings.Join(keyExprs, ", ")
-
-	syntheticCols := make([]string, len(keyExprs))
-	for i, expr := range keyExprs {
-		syntheticCols[i] = fmt.Sprintf("(%s) AS __dbdump_key%d", expr, i)
-	}
-
-	query := fmt.Sprintf("SELECT *, %s FROM %s.%s", strings.Join(syntheticCols, ", "), quoteIdent(e.Database), quoteIdent(e.Name))
-
-	// Every chunk is limited to rows whose key compares with itself. A row
-	// with a NULL or NaN key matches no "(keys) > (last keys)" bound, and
-	// without this condition the first chunk, which has no bound, would
-	// return some of them and the later chunks none (bug 0012). Those rows
-	// are fetched separately, after the last chunk.
-	query += " WHERE " + comparableKeysPredicate(keyExprs)
-
-	var args []any
-	if lastKeyValues != nil {
-		placeholders := make([]string, len(keyExprs))
-		for i := range keyExprs {
-			placeholders[i] = fmt.Sprintf("$%d", i+1)
-		}
-		query += fmt.Sprintf(" AND (%s) > (%s)", keyList, strings.Join(placeholders, ", "))
-		args = lastKeyValues
-	}
-
-	query += fmt.Sprintf(" ORDER BY %s LIMIT %d", keyList, chunkSize)
-	return query, args
-}
-
-// isRetryableErr reports whether err looks like a transient network/
-// connection failure worth reconnecting and retrying, as opposed to a
-// data or query-correctness error that would just fail identically again.
 func isRetryableErr(err error) bool {
 	if err == nil {
 		return false
@@ -311,6 +209,9 @@ func isRetryableErr(err error) bool {
 	var srvErr *serverError
 	if errors.As(err, &srvErr) {
 		return false
+	}
+	if errors.Is(err, errShortRead) {
+		return true
 	}
 
 	var netErr net.Error
@@ -337,24 +238,19 @@ func isRetryableErr(err error) bool {
 	return false
 }
 
-// writeDataUnchunked is the original single-query extraction, used for
-// tables with no usable sorting key and, with a predicate, for the rows a
-// key cursor cannot reach. An empty predicate selects every row.
-func writeDataUnchunked(ctx context.Context, conn driver.Conn, w io.Writer, e *entity, cfg *config.Config, predicate string) error {
-	query := fmt.Sprintf("SELECT * FROM %s.%s", quoteIdent(e.Database), quoteIdent(e.Name))
-	if predicate != "" {
-		query += " WHERE " + predicate
-	}
+// writeRows runs query and writes its rows as INSERT statements for e. It
+// returns how many there were.
+func writeRows(ctx context.Context, conn driver.Conn, w io.Writer, e *entity, cfg *config.Config, query string) (int, error) {
 	rows, err := conn.Query(ctx, query)
 	if err != nil {
-		return fmt.Errorf("select data: %w", err)
+		return 0, fmt.Errorf("select data: %w", err)
 	}
 	defer rows.Close()
 
 	columnTypes := rows.ColumnTypes()
 	columns := rows.Columns()
 	if len(columns) == 0 {
-		return nil
+		return 0, nil
 	}
 
 	scanTypes := make([]reflect.Type, len(columnTypes))
@@ -372,13 +268,12 @@ func writeDataUnchunked(ctx context.Context, conn driver.Conn, w io.Writer, e *e
 	batch := make([]string, 0, batchSize)
 	rowCount := 0
 
-	flush := func() error {
+	flush := func() {
 		if len(batch) == 0 {
-			return nil
+			return
 		}
 		writeInsert(w, insertPrefix, batch, cfg.DataCompact)
 		batch = batch[:0]
-		return nil
 	}
 
 	for rows.Next() {
@@ -387,7 +282,7 @@ func writeDataUnchunked(ctx context.Context, conn driver.Conn, w io.Writer, e *e
 			dest[i] = reflect.New(t).Interface()
 		}
 		if err := rows.Scan(dest...); err != nil {
-			return fmt.Errorf("scan row %d: %w", rowCount+1, err)
+			return rowCount, fmt.Errorf("scan row %d: %w", rowCount+1, err)
 		}
 
 		vals := make([]string, len(dest))
@@ -398,28 +293,15 @@ func writeDataUnchunked(ctx context.Context, conn driver.Conn, w io.Writer, e *e
 		rowCount++
 
 		if len(batch) >= batchSize {
-			if err := flush(); err != nil {
-				return err
-			}
+			flush()
 		}
 	}
 	if err := rows.Err(); err != nil {
-		return fmt.Errorf("iterate rows: %w", err)
+		return rowCount, fmt.Errorf("iterate rows: %w", err)
 	}
-	if err := flush(); err != nil {
-		return err
-	}
+	flush()
 
-	if rowCount > 0 {
-		fmt.Fprintln(w)
-	}
-	// A table read in two fetches (its comparable rows, then the rest)
-	// is counted by its caller; one read whole is counted here.
-	if predicate == "" {
-		warnSingleRowInserts(e, cfg, rowCount)
-	}
-	cfg.Report.AddRows(e.Database, e.Name, int64(rowCount), true)
-	return nil
+	return rowCount, nil
 }
 
 // singleRowInsertWarnRows is the table size from which a dump of

@@ -262,9 +262,9 @@ A backend whose increments hold partitions implements
 | `topoSort` | both | Kahn's sort, alphabetical ties, cycles reported |
 | `hasData`, `shouldDumpData` | clickhouse | which entities' rows are written |
 | `splitTopLevelExpressions` | clickhouse | split a sorting key on top-level commas |
-| `buildChunkQuery`, `writeDataChunked` | clickhouse | SQL path cursor pagination |
+| `tableRanges`, `writeRange`, `checkAllRead` | clickhouse | SQL path: read a table range by range, and check that every row came |
 | `isRetryableErr` | clickhouse | network error or not |
-| `computeRangeBoundaries`, `buildRangePredicates` | both | native and portable ranges |
+| `computeRangeBoundaries`, `buildRangePredicates` | both | the ranges of every path |
 | `quantileElemType`, `formatRangeBoundary` | clickhouse | write a boundary as a literal of the key's type |
 | `orderKeyColumns` | clickhouse | sort-key columns in key order, for `OrderKey` |
 | `isUnsupportedQuantileType` | clickhouse | fall back when `quantiles()` refuses a type |

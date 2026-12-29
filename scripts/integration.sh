@@ -18,6 +18,7 @@
 #   and one per fixed bug, each with its own small databases (it_*):
 #        ch-native-memory ch-native-failed-read        (bugs 0014, 0011)
 #        ch-null-key pg-null-key                       (bug 0012)
+#        ch-duplicate-keys                             (bug 0030)
 #        ch-native-faults                              (bug 0010)
 #        ch-mv-history                                 (bug 0013)
 #        ch-mv-inner                                   (bug 0022)
@@ -94,12 +95,12 @@ CASES=()
 for arg in "$@"; do
   case "$arg" in
     --keep) KEEP=1 ;;
-    -h|--help) sed -n '2,68p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,69p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) CASES+=("$arg") ;;
   esac
 done
 ALL_CASES=(ch-sql ch-native ch-portable-ch ch-portable-pg pg-native pg-portable-pg pg-portable-ch
-  ch-native-memory ch-native-failed-read ch-null-key pg-null-key ch-native-faults
+  ch-native-memory ch-native-failed-read ch-null-key pg-null-key ch-duplicate-keys ch-native-faults
   ch-mv-history ch-restore-beside pg-restore-beside pg-partitions
   pg-generated pg-fk-cycle pg-password-file pg-left-out ch-writes-during-dump table-filter pg-snapshot manifest-verify exit-codes dry-run
   pg-objects pg-load-order pg-row-security load-limits pg-vector ch-encrypt pg-encrypt
@@ -544,8 +545,7 @@ SQL
   restore_ch_dst -s="$WORK/null.dbschema" -d="$WORK/null.dbdata"
   compare "ch-null-key (portable)" "$want" "$(ch_q $IT_NAME-ch-dst "$q")"
 
-  # The SQL format walks the whole key, so a NULL in the second key
-  # column (table two) is covered here too. Small tables: an SQL dump is
+  # Small tables: an SQL dump is
   # replayed one statement at a time.
   ch_fresh it_nullsql
   ch_multi $IT_NAME-ch-src <<'SQL'
@@ -560,6 +560,60 @@ SQL
   dbdr_ch_src -db=it_nullsql --fetch-batch-size=500 --split-insert-size=500 -o="$WORK/nullsql.sql"
   ch_multi $IT_NAME-ch-dst < "$WORK/nullsql.sql"
   compare "ch-null-key (sql)" "$(ch_q $IT_NAME-ch-src "$qs")" "$(ch_q $IT_NAME-ch-dst "$qs")"
+}
+
+# Sorting keys that many rows share, across the ends of the ranges (bug
+# 0030), in every format.
+case_ch-duplicate-keys() {
+  ch_fresh it_dup
+  ch_multi $IT_NAME-ch-src <<'SQL'
+CREATE TABLE it_dup.one (k Date, v UInt32) ENGINE = MergeTree ORDER BY k;
+CREATE TABLE it_dup.days (k Date, v UInt32) ENGINE = MergeTree ORDER BY k;
+CREATE TABLE it_dup.ms (k DateTime64(3), v UInt32) ENGINE = MergeTree ORDER BY k;
+CREATE TABLE it_dup.dst (k DateTime('Europe/Berlin'), v UInt32) ENGINE = MergeTree ORDER BY k;
+CREATE TABLE it_dup.str (k String, v UInt32) ENGINE = MergeTree ORDER BY (k, v % 3);
+CREATE TABLE it_dup.low (k LowCardinality(String), v UInt32) ENGINE = MergeTree ORDER BY k;
+CREATE TABLE it_dup.expr (k DateTime, v UInt32) ENGINE = MergeTree ORDER BY toStartOfHour(k);
+CREATE TABLE it_dup.nul (k Nullable(Int32), v UInt32) ENGINE = MergeTree ORDER BY k SETTINGS allow_nullable_key = 1;
+CREATE TABLE it_dup.dec (k Decimal(9, 4), v UInt32) ENGINE = MergeTree ORDER BY k;
+CREATE TABLE it_dup.rev (k DateTime, v UInt32) ENGINE = MergeTree ORDER BY k DESC SETTINGS allow_experimental_reverse_key = 1;
+CREATE TABLE it_dup.none (k Date, v UInt32) ENGINE = MergeTree ORDER BY tuple();
+INSERT INTO it_dup.one SELECT '2026-01-01', number FROM numbers(3000);
+INSERT INTO it_dup.days SELECT toDate('2026-01-01') + intDiv(number, 270), number FROM numbers(3000);
+INSERT INTO it_dup.ms SELECT toDateTime64('2026-01-01 00:00:00', 3) + intDiv(number, 7) / 1000, number FROM numbers(3000);
+INSERT INTO it_dup.dst SELECT toDateTime(1792879200 + number * 3, 'Europe/Berlin'), number FROM numbers(3000);
+INSERT INTO it_dup.str SELECT toString(number % 7), number FROM numbers(3000);
+INSERT INTO it_dup.low SELECT toString(number % 7), number FROM numbers(3000);
+INSERT INTO it_dup.expr SELECT toDateTime('2026-01-01 00:00:00') + number * 5, number FROM numbers(3000);
+INSERT INTO it_dup.nul SELECT if(number % 10 = 0, NULL, number % 5), number FROM numbers(3000);
+INSERT INTO it_dup.dec SELECT (number % 9) / 10000, number FROM numbers(3000);
+INSERT INTO it_dup.rev SELECT toDateTime('2026-01-01 00:00:00') + intDiv(number, 9), number FROM numbers(3000);
+INSERT INTO it_dup.none SELECT '2026-01-01', number FROM numbers(3000);
+SQL
+  local t q=""
+  for t in one days ms dst str low expr nul dec rev none; do
+    q="$q${q:+ UNION ALL }SELECT '$t' AS t, count(), uniqExact(v), sum(cityHash64(toString(k), v)) FROM it_dup.$t"
+  done
+  q="SELECT * FROM ($q) ORDER BY t"
+  local want; want="$(ch_q $IT_NAME-ch-src "$q")"
+
+  dbdr_ch_src -db=it_dup --fetch-batch-size=250 --split-insert-size=500 -o="$WORK/dup.sql"
+  expect_eq "ch-duplicate-keys (rows in the manifest)" 33000 "$(jq '[.databases[].tables[].rows] | add' "$WORK/dup.sql.manifest.json")"
+  ch_multi $IT_NAME-ch-dst < "$WORK/dup.sql"
+  compare "ch-duplicate-keys (sql)" "$want" "$(ch_q $IT_NAME-ch-dst "$q")"
+
+  local fmt ext schema
+  for fmt in native portable; do
+    [ "$fmt" = native ] && ext=zip schema=sql || ext=dbdata schema=dbschema
+    ch_q $IT_NAME-ch-dst "DROP DATABASE it_dup SYNC"
+    dbdr_ch_src -db=it_dup --only=data -fmt=$fmt --fetch-batch-size=250 --schema-output="$WORK/dup-$fmt.$schema" -o="$WORK/dup.$ext"
+    restore_ch_dst -s="$WORK/dup-$fmt.$schema" -d="$WORK/dup.$ext"
+    if [ "$fmt" = portable ]; then # it cuts fractions of a second: rows only
+      q="${q//cityHash64(toString(k), v)/v}"
+      want="$(ch_q $IT_NAME-ch-src "$q")"
+    fi
+    compare "ch-duplicate-keys ($fmt)" "$want" "$(ch_q $IT_NAME-ch-dst "$q")"
+  done
 }
 
 case_pg-null-key() {

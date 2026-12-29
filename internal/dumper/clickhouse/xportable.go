@@ -182,7 +182,7 @@ func (d *Dumper) DumpPortableSchema(ctx context.Context, w io.Writer, cfg *confi
 // format. Tables at or under --fetch-batch-size are grouped into one
 // file at outputBase; a table over that threshold gets its own
 // "<base>_<table>.dbdata" instead, extracted via retried, key-paginated
-// chunks (mirroring writeDataChunked in data.go, built for the same
+// chunks (as writeData in data.go does, built for the same
 // reason: a single unbounded query over a 100M+ row table risks
 // stalling past clickhouse-go's read timeout with no way to resume
 // other than restarting the whole table) -- so a billion-row table is
@@ -310,6 +310,9 @@ func dumpOneTablePortable(ctx context.Context, d *Dumper, pw *portable.Writer, s
 		n, err = streamTableRowsChunked(ctx, d, pw, e, cols, cfg, splitExpr, rowCount, chunkSize)
 	} else {
 		n, err = streamTableRows(ctx, d.conn, pw, e, cols)
+		if err == nil {
+			err = checkAllRead(ctx, d, e, "", rowCount, n)
+		}
 	}
 	if err != nil {
 		return n, err
@@ -419,7 +422,13 @@ func fetchRangePortable(ctx context.Context, d *Dumper, cfg *config.Config, pw *
 	var rows [][]any
 	var err error
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
-		rows, err = fetchRowsBuffered(ctx, d.conn, query, len(cols))
+		var want uint64
+		if want, err = countRows(ctx, d, e, predicate); err == nil {
+			rows, err = fetchRowsBuffered(ctx, d.conn, query, len(cols))
+		}
+		if err == nil {
+			err = checkAllRead(ctx, d, e, predicate, want, len(rows))
+		}
 		if err == nil {
 			break
 		}

@@ -31,6 +31,7 @@ tested). Each bug also has a GitHub issue.
 | 22 | [#47](https://github.com/littlebitlabs/dbdr/issues/47) | A native ClickHouse restore fails if a materialized view has no `TO` table | fixed (v0.23.1) | [research](0022-native-restore-inner-table-view-research.md) | [design](0022-native-restore-inner-table-view-design.md) |
 | 23 | [#48](https://github.com/littlebitlabs/dbdr/issues/48) | The table a materialized view writes to is misread: its rows are left out of the dump, or loaded twice | fixed (v0.23.1) | [research](0023-view-target-misread-research.md) | [design](0023-view-target-misread-design.md) |
 | 24 | [#49](https://github.com/littlebitlabs/dbdr/issues/49) | v0.21.1: a portable restore from `./<file>` without `--schema` loads large tables twice | fixed (v0.21.2) | [research](0024-portable-file-loaded-twice-research.md) | [design](0024-portable-file-loaded-twice-design.md) |
+| 30 | [#51](https://github.com/littlebitlabs/dbdr/issues/51) | A ClickHouse dump with `--format=sql` leaves out rows that share a sorting key, and exits 0 | fixed (v0.23.2) | [research](0030-sql-dump-skips-duplicate-keys-research.md) | [design](0030-sql-dump-skips-duplicate-keys-design.md) |
 
 Bugs 1 to 4 were found on 2026-11-27, while every transcript in the
 `book/` was checked against real ClickHouse 26.6 and Postgres 16
@@ -84,3 +85,7 @@ checked by the integration cases `portable-schemas`, `ch-mv-inner` and
 Bug 24 came with the fix for bug 20 and was found on 2026-12-29, by an
 integration case run on macOS. Three independent reviews approved its
 design that day.
+
+Bug 30 was found on 2026-12-29 by an independent review of another design,
+and reproduced that day on ClickHouse 26.10.40.7. The fix is checked by the
+integration case `ch-duplicate-keys`.

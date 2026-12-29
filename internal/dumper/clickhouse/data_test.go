@@ -35,59 +35,6 @@ func TestSplitTopLevelExpressions(t *testing.T) {
 	}
 }
 
-func TestBuildChunkQuery_FirstChunkOnlyComparableKeys(t *testing.T) {
-	e := &entity{Database: "shop", Name: "orders"}
-	query, args := buildChunkQuery(e, []string{"id"}, nil, 1000)
-
-	wantQuery := "SELECT *, (id) AS __dbdump_key0 FROM `shop`.`orders` WHERE ifNull((id) >= (id), 0) ORDER BY id LIMIT 1000"
-	if query != wantQuery {
-		t.Errorf("query = %q, want %q", query, wantQuery)
-	}
-	if args != nil {
-		t.Errorf("expected no bind args for the first chunk, got %v", args)
-	}
-}
-
-func TestBuildChunkQuery_SubsequentChunkHasWhere(t *testing.T) {
-	e := &entity{Database: "shop", Name: "orders"}
-	query, args := buildChunkQuery(e, []string{"id"}, []any{int64(42)}, 1000)
-
-	wantQuery := "SELECT *, (id) AS __dbdump_key0 FROM `shop`.`orders` WHERE ifNull((id) >= (id), 0) AND (id) > ($1) ORDER BY id LIMIT 1000"
-	if query != wantQuery {
-		t.Errorf("query = %q, want %q", query, wantQuery)
-	}
-	if !reflect.DeepEqual(args, []any{int64(42)}) {
-		t.Errorf("args = %v, want [42]", args)
-	}
-}
-
-func TestBuildChunkQuery_CompositeKey(t *testing.T) {
-	e := &entity{Database: "shop", Name: "events"}
-	query, args := buildChunkQuery(e, []string{"toDate(created_at)", "id"}, []any{"2026-01-01", int64(7)}, 500)
-
-	wantQuery := "SELECT *, (toDate(created_at)) AS __dbdump_key0, (id) AS __dbdump_key1 FROM `shop`.`events` " +
-		"WHERE ifNull((toDate(created_at), id) >= (toDate(created_at), id), 0) AND (toDate(created_at), id) > ($1, $2) ORDER BY toDate(created_at), id LIMIT 500"
-	if query != wantQuery {
-		t.Errorf("query = %q, want %q", query, wantQuery)
-	}
-	if !reflect.DeepEqual(args, []any{"2026-01-01", int64(7)}) {
-		t.Errorf("args = %v, want [2026-01-01, 7]", args)
-	}
-}
-
-// Bug 0012: the rows the cursor cannot reach are exactly the complement
-// of the condition every chunk carries.
-func TestIncomparableKeysPredicateIsTheComplement(t *testing.T) {
-	keys := []string{"toDate(created_at)", "id"}
-	want := "NOT ifNull((toDate(created_at), id) >= (toDate(created_at), id), 0)"
-	if got := incomparableKeysPredicate(keys); got != want {
-		t.Errorf("got %q, want %q", got, want)
-	}
-	if got := "NOT " + comparableKeysPredicate(keys); got != want {
-		t.Errorf("complement mismatch: %q", got)
-	}
-}
-
 func TestIsRetryableErr_ServerErrorNeverRetried(t *testing.T) {
 	err := fmt.Errorf("fetch range: %w", &serverError{Status: 500, Message: "Unexpected EOF, connection reset, i/o timeout"})
 	if isRetryableErr(err) {

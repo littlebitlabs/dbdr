@@ -15,6 +15,7 @@ import (
 	ch "github.com/ClickHouse/clickhouse-go/v2"
 	"github.com/ClickHouse/clickhouse-go/v2/lib/driver"
 
+	"github.com/littlebitlabs/dbdr/internal/compress"
 	"github.com/littlebitlabs/dbdr/internal/config"
 	"github.com/littlebitlabs/dbdr/internal/dumper"
 	"github.com/littlebitlabs/dbdr/internal/limit"
@@ -224,7 +225,7 @@ func (d *Dumper) ListDatabases(ctx context.Context) ([]string, error) {
 
 // Dump writes a dependency-ordered schema (and, unless cfg.SchemaOnly,
 // data) dump of cfg.Database to w.
-func (d *Dumper) Dump(ctx context.Context, w io.Writer, cfg *config.Config) error {
+func (d *Dumper) Dump(ctx context.Context, w io.Writer, cfg *config.Config) (err error) {
 	if d.conn == nil {
 		return fmt.Errorf("clickhouse: not connected")
 	}
@@ -296,6 +297,16 @@ func (d *Dumper) Dump(ctx context.Context, w io.Writer, cfg *config.Config) erro
 		return nil
 	}
 
+	spool, err := compress.OpenSpool(cfg.Output, cfg.EncryptTo)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if cerr := spool.Close(); err == nil && cerr != nil {
+			err = fmt.Errorf("remove spool file: %w", cerr)
+		}
+	}()
+
 	mvTargets := mvTargetSet(ordered)
 	warnRebuiltByViews(os.Stderr, ordered, cfg.DumpMVData)
 	leaveElsewhere(os.Stderr, ordered, cfg)
@@ -308,7 +319,7 @@ func (d *Dumper) Dump(ctx context.Context, w io.Writer, cfg *config.Config) erro
 			if !shouldDumpData(e, cfg.DumpMVData, mvTargets) {
 				continue
 			}
-			if err := writeData(ctx, d, w, e, cfg); err != nil {
+			if err := writeData(ctx, d, w, e, cfg, spool); err != nil {
 				return fmt.Errorf("clickhouse: write data for %s: %w", e.Name, err)
 			}
 		}
@@ -326,7 +337,7 @@ func (d *Dumper) Dump(ctx context.Context, w io.Writer, cfg *config.Config) erro
 			if !shouldDumpData(e, cfg.DumpMVData, mvTargets) {
 				continue
 			}
-			if err := writeData(ctx, d, w, e, cfg); err != nil {
+			if err := writeData(ctx, d, w, e, cfg, spool); err != nil {
 				return fmt.Errorf("clickhouse: write data for %s: %w", e.Name, err)
 			}
 		}
@@ -348,7 +359,7 @@ func (d *Dumper) Dump(ctx context.Context, w io.Writer, cfg *config.Config) erro
 		if !shouldDumpData(e, cfg.DumpMVData, mvTargets) {
 			continue
 		}
-		if err := writeData(ctx, d, w, e, cfg); err != nil {
+		if err := writeData(ctx, d, w, e, cfg, spool); err != nil {
 			return fmt.Errorf("clickhouse: write data for %s: %w", e.Name, err)
 		}
 	}

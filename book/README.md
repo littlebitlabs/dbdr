@@ -40,8 +40,8 @@ dbdr restore -e=postgres -un=postgres -s=shop.dbschema -d=shop.dbdata
   | `native` | the engine's own binary bulk format (ClickHouse `Native`, Postgres binary `COPY`), copied without decoding | the same engine, fastest |
   | `portable` | an engine-neutral JSON schema and a compact binary row format | any supported engine |
 
-- **Safe on big tables.** Large tables are read in bounded pieces, by a
-  key cursor or by precomputed key ranges. Network errors are retried
+- **Safe on big tables.** Large tables are read in bounded pieces, by
+  precomputed key ranges. Network errors are retried
   with backoff, and no row is lost or written twice.
 - **Lossless across engines.** Types that have no exact counterpart,
   such as a ClickHouse `UInt64` stored as a Postgres `numeric(20,0)`,

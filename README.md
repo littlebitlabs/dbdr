@@ -1049,10 +1049,8 @@ HTTP connection instead, because getting `FORMAT Native` as a raw,
 undecoded byte stream isn't something the native-protocol Go driver's
 API supports -- it's built entirely around row-by-row `Scan`.
 
-**Chunking without decoding.** The SQL path paginates a large table by
-cursor (`WHERE key > last_seen_value`), which requires decoding each
-chunk's last row to build the next chunk's query -- impossible here,
-since the whole point is *not* decoding the bytes. Instead:
+**Chunking without decoding.** A large table is cut into ranges before the
+first row is read:
 
 1. Pick the table's *leading* sorting-key column (composite keys just use
    the first column -- quantile functions take one argument, and
@@ -1484,41 +1482,36 @@ snapshot.
 
 ## Large tables: `--fetch-batch-size` and `--fetch-retries`
 
-This section describes the **ClickHouse `--format=sql` data path's**
-cursor-based chunking specifically. `--fetch-batch-size` and
-`--fetch-retries` are shared flags, but `--format=native`'s
-chunking (both backends) works differently and is covered in its own
-section above -- range-based rather than cursor-based, since neither
-native format lets `dbdr` decode a chunk's last row to build the next
-chunk's query.
+This is about `--format=sql`; native chunking (both backends) is covered in
+its own section above and cuts a table in the same way.
 
 A table with a usable sorting key (i.e. `system.tables.sorting_key` isn't
 empty or `tuple()` -- true for essentially every real MergeTree-family
-table) is never read with one unbounded `SELECT * FROM table`. Instead
-it's paginated by key range: `dbdr` fetches `--fetch-batch-size` rows
-at a time (default 100,000), ordered by the table's own sorting key, using
-`WHERE (key...) > (last...)` to pick up where the previous chunk left off
-(row-wise tuple comparison, so this works the same whether the key is one
-column or several). Each chunk is buffered in memory and only written to
-the output file once it completes in full.
+table) is not read with one unbounded `SELECT * FROM table`. `dbdr` cuts it
+into ranges of the leading key column, of about `--fetch-batch-size` rows
+each (default 100,000; 256 ranges at most). The ranges are fixed before the
+first one is read and do not overlap, so every row is in exactly one, also if
+many rows share a key. Within a range, rows are in the order of the sorting
+key. Each range goes to a temporary file beside the output first, and into
+the output only once it is complete.
 
 This matters once a table gets big enough that reading it takes real time.
 A single very long-running streaming query is exactly the kind of thing a
 busy server can stall on for minutes -- background merges, resource
 contention, anything -- and clickhouse-go's read timeout (5 minutes by
-default) then kills the connection. Without chunking, that failure costs
-the entire table's progress; you start over from row zero. With chunking,
-a transient failure only costs the current chunk: `dbdr` reconnects and
-retries it (up to `--fetch-retries` times, default 5, with exponential
-backoff) using the exact same key range, then continues from there.
-Because the previous chunk's cursor is only advanced after a chunk
-succeeds, and a failed chunk's buffered output is discarded rather than
-written, a retry can never produce duplicate or missing rows in the
-output file.
+default) then kills the connection. With ranges, a transient failure costs
+one range: `dbdr` reconnects and reads it again (up to `--fetch-retries`
+times, default 5, with exponential backoff). What the failed attempt had read
+is discarded, so a retry writes no row twice. `dbdr` also counts the rows of
+each range, because a dropped connection can end a result early without an
+error; fewer rows than the server has count as a failure.
 
-Tables with no usable sorting key (Log-family engines, or an explicit
-`ORDER BY tuple()`) fall back to the original single-query read, since
-there's no key to paginate by.
+A table with no sorting key, or with one that `quantiles()` does not take
+(such as a `String`), is read with one query, which is retried as a whole.
+
+> Up to v0.23.1 an SQL dump could leave out rows of a table with more rows
+> than `--fetch-batch-size` if several rows shared a sorting key
+> ([bug 30](docs/bugs/0030-sql-dump-skips-duplicate-keys-research.md)).
 
 ## Limiting the load: `--max-threads`, `--max-memory`, `--max-rate`
 

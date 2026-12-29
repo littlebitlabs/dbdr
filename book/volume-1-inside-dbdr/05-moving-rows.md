@@ -18,85 +18,46 @@ The fix, used in some form on every path, is to read a large table in
 bounded pieces, so that any single failure costs one piece and not the
 table. The three paths differ in how they cut the pieces.
 
-## The SQL path: a cursor on the key
+## The SQL path: ranges of the key
 
-`writeData` in `internal/dumper/clickhouse/data.go` chooses between two
-functions:
-
-```go
-keyExprs := splitTopLevelExpressions(e.SortingKey)
-if len(keyExprs) == 0 {
-    return writeDataUnchunked(ctx, d.conn, w, e, cfg)
-}
-return writeDataChunked(ctx, d, w, e, cfg, keyExprs)
-```
-
-`splitTopLevelExpressions` splits the sorting key on commas that are
-not inside brackets, so `toStartOfMonth(ts), id` gives two expressions,
-not three. A table with no key at all (a Log engine, or
-`ORDER BY tuple()`) is read in one query, because there is nothing to
-page by.
-
-For `shop.orders`, each piece is a query like this:
+`writeData` in `internal/dumper/clickhouse/data.go` asks `tableRanges` for a
+list of conditions and reads the rows of each one with a query of its own:
 
 ```sql
-SELECT *, (product_id) AS __dbdump_key0,
-          (order_date) AS __dbdump_key1,
-          (id)         AS __dbdump_key2
-FROM `shop`.`orders`
-WHERE (product_id, order_date, id) > ($1, $2, $3)
+SELECT * FROM `shop`.`orders`
+WHERE product_id > 120 AND product_id <= 240
 ORDER BY product_id, order_date, id
-LIMIT 100000
 ```
 
-The key expressions are selected again as extra columns. This lets the
-cursor work even when the key is an expression over a column, not a
-plain column. The `WHERE` compares tuples, which ClickHouse evaluates
-in dictionary order, the same order `ORDER BY` produces. The values for
-`$1..$3` are the extra columns from the last row of the previous piece.
-`buildChunkQuery` builds this text, and `data_test.go` tests it without
-a server.
+The bounds are quantiles of the leading key column, computed once, so the
+ranges hold about `--fetch-batch-size` rows each. `splitTopLevelExpressions`
+finds that column: it splits the sorting key on commas that are not inside
+brackets, so `toStartOfMonth(ts), id` gives two expressions, not three. A
+table with no key (a Log engine, or `ORDER BY tuple()`) is one range.
 
-The loop around it holds three decisions, each made because something
-once went wrong:
+Until v0.23.1 this path used a cursor instead: `WHERE (key) > (last key)
+ORDER BY key LIMIT 100000`, with the key of the last row read. That is right
+only if no two rows share a key, and a ClickHouse sorting key promises no such
+thing. The rows that shared the last key of a page and did not fit in it were
+skipped, and the dump exited 0 (bug 0030). The portable path had been written
+with ranges for exactly this reason; its comment said so, and nobody went
+back to the older code. When you find a fault in one path, look at the other
+two.
 
-```go
-for {
-    for attempt := 1; attempt <= maxAttempts; attempt++ {
-        buf.Reset()
-        rowsInChunk, newLastKeyValues, chunkErr = fetchChunk(...)
-        if chunkErr == nil {
-            break
-        }
-        if attempt == maxAttempts || !isRetryableErr(chunkErr) {
-            break
-        }
-        time.Sleep(backoff)              // 1s, 2s, 4s, ... at most 30s
-        d.reconnect(ctx, cfg)
-    }
-    ...
-    w.Write(buf.Bytes())
-    lastKeyValues = newLastKeyValues
-    if rowsInChunk == 0 {
-        break
-    }
-}
-```
+`writeRange` holds three decisions, each made because something once went
+wrong:
 
-1. **A piece is buffered in full before any of it is written.** A
-   retry therefore can't write half a piece twice. The cursor moves
-   only after a successful write.
+1. **A range goes to the spool file in full before any of it is written.** A
+   retry therefore can't write half a range twice.
 2. **Only network errors are retried.** `isRetryableErr` accepts a
    `net.Error`, an EOF, the driver's closed-connection errors, and, as a
    last resort, messages containing `i/o timeout`, `connection reset`,
    `broken pipe` or `connection refused`. A bad query fails the same
    way every time, so retrying it only wastes time.
-3. **Only an empty piece ends the loop.** A short piece doesn't. A
-   dropped connection can cut a result stream short without the driver
-   reporting any error, and a short piece then looks exactly like the
-   last page of the table. Stopping there once lost rows silently. The
-   cost of the fix is one extra, empty query per table. Don't
-   "optimise" it away.
+3. **The rows are counted.** A dropped connection can cut a result stream
+   short without the driver reporting any error. `checkAllRead` compares the
+   rows with the server's `count()` for the same condition, and too few count
+   as a network error. The portable path does the same.
 
 Formatting a value as a SQL literal is the job of `formatValue` in
 `format.go`. Its table-driven tests are the place to add a case for
@@ -106,8 +67,7 @@ any new type.
 
 `--format=native` asks ClickHouse for `FORMAT Native` over HTTP and
 copies the bytes into the zip without decoding them. This is fast
-because nothing is parsed. But since nothing is parsed, there is no
-"last row" to page from, and the cursor method can't be used.
+because nothing is parsed. Its ranges are the ones of the SQL path.
 
 So the native path cuts the table before reading any of it:
 
@@ -227,5 +187,6 @@ fall back to a single unchunked read instead?
 
 **Exercise 5-4.** The Postgres SQL data path isn't written yet: `Dump`
 refuses to run without `--only=schema`. Write it, following the shape
-of `writeDataChunked`, with a `(pk) > ($1)` cursor on the primary key.
+of `writeRange`. The primary key is unique, so a `(pk) > ($1)` cursor would
+be right here.
 What should happen for a table with no primary key?
