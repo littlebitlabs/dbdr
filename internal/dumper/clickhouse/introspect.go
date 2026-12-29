@@ -56,9 +56,7 @@ func introspect(ctx context.Context, conn driver.Conn, database string) ([]*enti
 		}
 
 		if e.Engine == "MaterializedView" {
-			if m := mvToClauseRe.FindStringSubmatch(mvHeader(e.CreateQuery)); m != nil {
-				e.MVTarget = resolveQualifiedName(e.Database, m[1], m[2])
-			}
+			e.readTarget()
 		}
 
 		rawDependents[e.Name] = dependents{databases: depDatabases, tables: depTables}
@@ -80,19 +78,26 @@ func introspect(ctx context.Context, conn driver.Conn, database string) ([]*enti
 		}
 	}
 
-	// system.tables only tracks materialized-view-reads-table
-	// dependencies, and only in that one direction. Plain Views and a
-	// materialized view's TO-target aren't tracked at all, so extract
-	// those directly from the DDL as well.
-	for _, e := range order {
+	addStatementDependencies(order)
+	return order, nil
+}
+
+// addStatementDependencies adds the dependencies that system.tables does
+// not have. It only tracks materialized-view-reads-table dependencies,
+// and only in that one direction. Plain Views and a materialized view's
+// TO-target aren't tracked at all, so extract those directly from the DDL.
+func addStatementDependencies(entities []*entity) {
+	byName := map[string]bool{}
+	for _, e := range entities {
+		byName[e.Name] = true
+	}
+	for _, e := range entities {
 		for _, dep := range extraDependencies(e) {
-			if _, ok := byName[dep]; ok {
+			if byName[dep] {
 				e.addDependency(dep)
 			}
 		}
 	}
-
-	return order, nil
 }
 
 var (
@@ -100,7 +105,6 @@ var (
 	dictSourceTableRe   = regexp.MustCompile(`(?i)TABLE\s+'([^']+)'`)
 	dictSourceDBRe      = regexp.MustCompile(`(?i)\bDB\s+'([^']+)'`)
 
-	mvToClauseRe  = regexp.MustCompile("(?i)\\bTO\\s+(`[^`]+`|\\w+)(?:\\.(`[^`]+`|\\w+))?")
 	fromJoinRefRe = regexp.MustCompile("(?i)\\b(?:FROM|JOIN)\\s+(`[^`]+`|\\w+)(?:\\.(`[^`]+`|\\w+))?")
 	asSelectRe    = regexp.MustCompile(`(?i)\bAS\s+SELECT\b`)
 )
@@ -134,17 +138,6 @@ func extraDependencies(e *entity) []string {
 	}
 
 	return deps
-}
-
-// mvHeader returns the portion of a materialized view's CREATE statement
-// before "AS SELECT", i.e. everything up to and including any TO-target --
-// searching the full statement for "TO" risks matching table/function names
-// inside the SELECT body instead.
-func mvHeader(createQuery string) string {
-	if loc := asSelectRe.FindStringIndex(createQuery); loc != nil {
-		return createQuery[:loc[0]]
-	}
-	return createQuery
 }
 
 // selectSourceRefs extracts table names referenced by FROM/JOIN clauses in

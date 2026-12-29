@@ -47,7 +47,7 @@ func writeFile(t *testing.T, name string, content []byte) string {
 
 func TestCheckFormatVersions_Accepts(t *testing.T) {
 	for name, tc := range map[string]struct{ schema, data string }{
-		"native, current":       {"", writeZip(t, formatver.NativeComment("", ""))},
+		"native, current":       {"", writeZip(t, formatver.NativeComment(formatver.Current, "", "", false))},
 		"native, unversioned":   {"", writeZip(t, "")},
 		"portable, unversioned": {writeFile(t, "a.dbschema", []byte(`{"Name":"shop","Tables":[]}`)), writeFile(t, "a.dbdata", []byte{0})},
 		"portable, current": {writeFile(t, "b.dbschema", []byte(`{"format_version":1,"dbdr_version":"v0.13.1","Name":"shop","Tables":[]}`)),

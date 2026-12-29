@@ -6,7 +6,7 @@ import (
 )
 
 func TestCheck(t *testing.T) {
-	for _, v := range []int{0, 1, Current, Increment} {
+	for _, v := range []int{0, 1, Current, Increment, QualifiedNames, OwnTableViews} {
 		if err := Check("f", v, "v1"); err != nil {
 			t.Errorf("version %d must be accepted: %v", v, err)
 		}
@@ -26,17 +26,26 @@ func TestCheck(t *testing.T) {
 }
 
 func TestNativeComment(t *testing.T) {
-	v, w := ParseNativeComment(NativeComment("d", ""))
+	v, w := ParseNativeComment(NativeComment(Current, "d", "", false))
 	if v != Current || w != Writer {
 		t.Errorf("round trip: got %d %q", v, w)
 	}
 	// An increment has a version that a dbdr from before refuses.
-	c := NativeComment("d", "b")
+	c := NativeComment(Current, "d", "b", false)
 	if v, _ := ParseNativeComment(c); v <= Current {
 		t.Errorf("an increment has version %d", v)
 	}
 	if d, b := NativeIDs(c); d != "d" || b != "b" {
 		t.Errorf("IDs %q %q", d, b)
+	}
+	// The highest version that the archive needs.
+	for _, base := range []string{"", "b"} {
+		if v, _ := ParseNativeComment(NativeComment(OwnTableViews, "d", base, false)); v != OwnTableViews {
+			t.Errorf("base %q: version %d, want %d", base, v, OwnTableViews)
+		}
+	}
+	if NativeRebuildsMVData(c) || NativeRebuildsMVData("") || !NativeRebuildsMVData(NativeComment(Current, "d", "", true)) {
+		t.Error("whether the dump was made with --rebuild-mv-data is lost")
 	}
 	for _, c := range []string{"", "made by hand", `{"format":"other","format_version":7}`} {
 		if v, _ := ParseNativeComment(c); v != 0 {

@@ -72,12 +72,15 @@ func (d *Dumper) DumpNative(ctx context.Context, zipPath string, cfg *config.Con
 	ordered, _ := topoSort(entities)
 	mvTargets := mvTargetSet(ordered)
 	warnRebuiltByViews(os.Stderr, ordered, cfg.DumpMVData)
+	leaveElsewhere(os.Stderr, ordered, cfg)
 
 	if err := cfg.Resume.CheckTables(cfg.Database, shapes(ordered)); err != nil {
 		return nil, err
 	}
 
-	archive, err := compress.CreateArchive(zipPath, cfg)
+	version := nativeVersion(ordered, cfg.DumpMVData)
+	cfg.Report.NeedsVersion(version)
+	archive, err := compress.CreateArchive(zipPath, cfg, version)
 	if err != nil {
 		return nil, err
 	}

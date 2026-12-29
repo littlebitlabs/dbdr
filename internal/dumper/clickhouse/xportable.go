@@ -89,11 +89,18 @@ func portableTables(ctx context.Context, d *Dumper, cfg *config.Config) ([]*enti
 		}
 		if !e.hasData() {
 			if e.Engine == "MaterializedView" || e.Engine == "View" {
-				fmt.Fprintf(os.Stderr, "warning: %s.%s (%s) has no portable equivalent, not included -- its data doesn't live here to begin with (view) or already transfers via its own target table (materialized view)\n", e.Database, e.Name, e.Engine)
+				where := "its data doesn't live here to begin with"
+				if e.MVTarget != "" {
+					where = "its data is in the table it writes to, " + e.MVTarget
+				}
+				fmt.Fprintf(os.Stderr, "warning: %s.%s (%s) has no portable equivalent, not included -- %s\n", e.Database, e.Name, e.Engine, where)
 			}
 			continue
 		}
 		tables = append(tables, e)
+	}
+	if !cfg.SchemaOnly {
+		leaveElsewhere(os.Stderr, entities, cfg)
 	}
 	sort.Slice(tables, func(i, j int) bool { return tables[i].Name < tables[j].Name }) // no real inter-table dependencies exist among plain ClickHouse tables (no FKs)
 	return tables, nil

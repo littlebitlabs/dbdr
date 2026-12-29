@@ -99,12 +99,15 @@ type Config struct {
 	TLS          TLS // connection encryption, for every connection (bugs 0006, 0007)
 	DatabaseType DatabaseType
 
-	SchemaOnly       bool
-	DataOnly         bool
-	SplitInsert      bool // true whenever SplitInsertSize > 0 (see Parse)
-	SplitInsertSize  int
-	DataCompact      bool
-	DumpMVData       bool
+	SchemaOnly      bool
+	DataOnly        bool
+	SplitInsert     bool // true whenever SplitInsertSize > 0 (see Parse)
+	SplitInsertSize int
+	DataCompact     bool
+	DumpMVData      bool
+	// ViewsFire is for a restore: the archive was made with
+	// --rebuild-mv-data, and materialized views stay on during the load.
+	ViewsFire        bool
 	AddDropStatement bool
 
 	// Tables is --include-table / --exclude-table: which tables a dump

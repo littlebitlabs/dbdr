@@ -18,7 +18,8 @@ type entity struct {
     EngineFull  string
     CreateQuery string // verbatim from system.tables
     SortingKey  string // "product_id, order_date, id"
-    MVTarget    string // a materialized view's TO table, if any
+    MVTarget    string // a materialized view's TO table in this database
+    Elsewhere   dumper.TableRef // its TO table in another database
     dependsOn   map[string]struct{}
 }
 ```
@@ -52,16 +53,29 @@ of DDL text, and `extraDependencies` does that:
 
 | Engine | Edge found by |
 |---|---|
-| `MaterializedView` | the `TO <target>` clause (`mvToClauseRe`, searched only in the text before `AS SELECT`) and the `FROM`/`JOIN` tables in its query |
+| `MaterializedView` | the `TO <target>` clause (`readView`, see below) and the `FROM`/`JOIN` tables in its query |
 | `View` | the `FROM`/`JOIN` tables in its query (`selectSourceRefs`) |
 | `Distributed` | the local table named in `engine_full` |
 | `Dictionary` | the `SOURCE(CLICKHOUSE(TABLE '...'))` table |
 
-These are regular expressions, not a SQL parser. They are good enough
+Except for `readView`, these are regular expressions, not a SQL parser. They are good enough
 for the DDL ClickHouse itself produces, and they ignore references to
 other databases, which are out of scope for a dump of this one. If a
 view ever comes out before something it reads from, start here, and
 add the offending `CREATE` text to `introspect_test.go` as a new case.
+
+The target of a materialized view decides whether its rows are dumped, so
+it is not left to a regular expression. `readView` (`viewstatement.go`)
+goes through the `CREATE` statement clause by clause, in the order the
+server writes them, and takes names and strings as units. The word "to" in
+a comment, in the name of the view or in `TTL ... TO DISK` is then no
+target (bug 0023). It gives one of three answers: a table of its own, a
+target, or "cannot be read". The last stops the dump, names the view and
+shows the statement as far as it was read.
+Restore reads the server's views with the same function.
+`testdata/views` holds what three server versions returned for some
+40 views each; add the statement there if a new version writes one that
+cannot be read.
 
 One more rule applies during introspection. Tables named `.inner.` or
 `.inner_id.` are skipped. They hold the storage of materialized views
@@ -162,7 +176,8 @@ func (e *entity) hasData() bool {
         "LiveView", "WindowView", "GenerateRandom", "Null":
         return false
     }
-    if e.Engine == "MaterializedView" && e.MVTarget != "" {
+    if e.Engine == "MaterializedView" &&
+        (e.MVTarget != "" || e.Elsewhere.Table != "" || e.Unread) {
         return false
     }
     // Kafka, RabbitMQ, NATS, S3Queue: data comes from outside
@@ -192,6 +207,11 @@ With the default settings `dumpMVData` is true, and a materialized view
 and the table it writes to are dumped like any other table. With
 `--rebuild-mv-data` it is false: neither gets its rows dumped, and they
 are rebuilt by the view's trigger when the source rows are loaded again.
+
+A view may write to a table of another database. Its rows are in a dump of
+that database, not in this one, and `leaveElsewhere` says so in the
+manifest's `left_out`. On restore such a view is detached while its source
+is loaded.
 
 Each choice needs its own order of statements. Dumped rows must be
 loaded while the view does not yet exist, or it fires and the target
@@ -229,10 +249,9 @@ and a third view that joins the first two. Confirm the sort puts them
 in order. Then write the same case as a test in `order_test.go`, using
 hand-built entities and no server.
 
-**Exercise 4-2.** `mvToClauseRe` is applied only to the text before
-`AS SELECT`. Construct a materialized view whose query would fool the
-expression if it were applied to the whole statement. (Hint: a column
-or function name.)
+**Exercise 4-2.** Write three `CREATE MATERIALIZED VIEW` statements
+without a `TO` table that would fool the expression `\bTO\s+(\w+)`. Then
+check with a test that `readView` takes none of them for a target.
 
 **Exercise 4-3.** Postgres records view dependencies in `pg_depend`
 through `pg_rewrite`, but a function used in a column default can

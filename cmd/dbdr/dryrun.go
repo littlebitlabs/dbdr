@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 
@@ -280,6 +281,9 @@ func restorePlans(rargs *restoreArgs, files *dumpFiles, schemaStmts []string, po
 			return nil, err
 		}
 		for _, e := range entries {
+			if slices.Contains(files.leaveOut, dumper.TableRef{Database: e.Database, Table: e.Table}) {
+				continue
+			}
 			p := plan(e.Database)
 			p.Tables = append(p.Tables, e.Table)
 			p.DataBytes += e.size()
@@ -366,6 +370,14 @@ func dryRunRestore(ctx context.Context, d dumper.Dumper, cfg *config.Config, rar
 	if n := files.encrypted(); n > 0 {
 		failed += printChecks("", []dumper.Check{{Name: "decrypt", Status: dumper.CheckOK,
 			Detail: fmt.Sprintf("%d encrypted file(s) open with key %s, and every chunk is authentic", n, rargs.Key.ID())}})
+	}
+
+	if _, ok := d.(dumper.LoadGuard); ok && rargs.DataPath != "" && !portableData {
+		c := dumper.Check{Name: "views", Status: dumper.CheckOK, Detail: "no materialized view of the server or of the schema file is in the way of the load"}
+		if err := checkLoad(ctx, d, cfg, files, rargs, schemaStmts); err != nil {
+			c.Status, c.Detail = dumper.CheckFail, err.Error()
+		}
+		failed += printChecks("", []dumper.Check{c})
 	}
 
 	plans, err := restorePlans(rargs, files, schemaStmts, portableSchema, portableData)

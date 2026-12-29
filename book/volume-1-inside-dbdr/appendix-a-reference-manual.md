@@ -182,7 +182,7 @@ container that another follows.
 Every native dump has a random `dump_id`, in its manifest and in the
 comment of each archive. With `--base`, the manifest and the comment also
 name the base's (`base`, `base_id`), and the archive's format version is
-2, so that a `dbdr` from before increments refuses it. The archive has one
+2 or higher, so that a `dbdr` from before increments refuses it. The archive has one
 more entry, `<db>/increment.json`:
 
 ```json
@@ -364,9 +364,22 @@ str    := uvarint:len byte{len}
 A stream written by v0.12 or earlier has no header and starts with a
 table's `0x01` or the final `0x00`; neither is `D`, so one byte tells a
 reader which it has. `dbdr restore` refuses a `format_version` greater
-than the newest it knows (3) before it connects to the server. The native
+than the newest it knows (4) before it connects to the server. The native
 archive carries the same two values as its zip comment, and the
 `.dbschema` as two JSON fields.
+
+| `format_version` | Written for |
+|---|---|
+| 1 | every file that needs no higher one |
+| 2 | a native archive that is an increment (A.3b) |
+| 3 | a portable dump with names as in the next table |
+| 4 | a native ClickHouse archive, also an increment, with the rows of a materialized view that has no `TO` table |
+
+A file has the highest version it needs. The manifest has the highest of
+the run; one of several archives beside it can have a lower one.
+The comment of a ClickHouse archive made with `--rebuild-mv-data` has
+`"rebuild_mv_data":true` as well: restore then lets views fire into
+databases that the archive does not hold.
 
 The `name` of a table is, by format version:
 

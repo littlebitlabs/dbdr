@@ -11,7 +11,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -152,9 +152,9 @@ func (l *nativeLoader) queryRunning(ctx context.Context, queryID string) (bool, 
 	return out != "0", nil
 }
 
-// insertSettleTimeout is how long a retry waits for the server to stop
-// working on the attempt that failed.
-const insertSettleTimeout = 30 * time.Second
+// settleTimeout is how long dbdr waits for the server to finish what an
+// earlier attempt left it with.
+const settleTimeout = 30 * time.Second
 
 // RestoreNative loads a Native-format data stream into database.table via
 // an HTTP INSERT, for `dbdr restore`. open is called fresh for each
@@ -241,7 +241,7 @@ func (l *nativeLoader) load(ctx context.Context, database, table string, open fu
 // queryID. Emptying the table while the failed attempt is still writing
 // to it would leave rows behind for the next attempt to add to.
 func (l *nativeLoader) waitForInsertToStop(ctx context.Context, queryID string) error {
-	deadline := time.Now().Add(insertSettleTimeout)
+	deadline := time.Now().Add(settleTimeout)
 	for {
 		running, err := l.queryRunning(ctx, queryID)
 		if err != nil {
@@ -251,7 +251,7 @@ func (l *nativeLoader) waitForInsertToStop(ctx context.Context, queryID string) 
 			return nil
 		}
 		if time.Now().After(deadline) {
-			return fmt.Errorf("the failed attempt is still running on the server after %s", insertSettleTimeout)
+			return fmt.Errorf("the failed attempt is still running on the server after %s", settleTimeout)
 		}
 		l.wait(500 * time.Millisecond)
 	}
@@ -302,23 +302,69 @@ func httpInsertNative(ctx context.Context, client *http.Client, cfg *config.Conf
 
 // viewInfo is one materialized view on the destination server and the
 // table it writes to. A view created without a TO table stores its rows
-// itself, and is then its own target.
+// itself, and is then its own target. One whose statement cannot be read
+// has no target here.
 type viewInfo struct {
 	Database, Name             string
 	TargetDatabase, TargetName string
+	// Stopped is the statement as far as it could be read; "" if it
+	// could be, or if the server does not show it.
+	Stopped string
 }
+
+func (v viewInfo) ref() dumper.TableRef {
+	return dumper.TableRef{Database: v.Database, Table: v.Name}
+}
+
+func (v viewInfo) target() dumper.TableRef {
+	return dumper.TableRef{Database: v.TargetDatabase, Table: v.TargetName}
+}
+
+func (v viewInfo) unread() bool { return v.TargetName == "" }
+
+// ownsRows reports whether the view has a table of its own.
+func (v viewInfo) ownsRows() bool { return v.target() == v.ref() }
 
 // newViewInfo works out a view's target from its CREATE statement.
 func newViewInfo(database, name, createQuery string) viewInfo {
-	v := viewInfo{Database: database, Name: name, TargetDatabase: database, TargetName: name}
-	if m := mvToClauseRe.FindStringSubmatch(mvHeader(createQuery)); m != nil {
-		if m[2] != "" {
-			v.TargetDatabase, v.TargetName = unquoteIdent(m[1]), unquoteIdent(m[2])
-		} else {
-			v.TargetName = unquoteIdent(m[1])
-		}
+	v := viewInfo{Database: database, Name: name}
+	st, ok := readView(createQuery)
+	switch {
+	case !ok:
+		v.Stopped = st.stopped
+	case st.target.Table == "":
+		v.TargetDatabase, v.TargetName = database, name
+	default:
+		v.TargetDatabase, v.TargetName = st.target.Database, st.target.Table
 	}
 	return v
+}
+
+// serverViews is the materialized views of a server.
+type serverViews struct {
+	views []viewInfo
+	// readers are the views that get the rows inserted into a table, for
+	// a view with a table of its own those that read that one. They may
+	// be views that the server does not show to this login.
+	readers map[dumper.TableRef][]dumper.TableRef
+}
+
+// nativeLoad is what is about to be loaded.
+type nativeLoad struct {
+	tables    []dumper.TableRef // every table that the archive has rows of
+	keep      func(table string) bool
+	viewsFire bool // the archive was made with --rebuild-mv-data
+}
+
+func newNativeLoad(cfg *config.Config, tables []dumper.TableRef) nativeLoad {
+	return nativeLoad{tables: tables, viewsFire: cfg.ViewsFire,
+		keep: func(table string) bool { return cfg.Tables.Keep(table) }}
+}
+
+func (n nativeLoad) holds(t dumper.TableRef) bool { return slices.Contains(n.tables, t) }
+
+func (n nativeLoad) holdsDatabase(name string) bool {
+	return slices.ContainsFunc(n.tables, func(t dumper.TableRef) bool { return t.Database == name })
 }
 
 // viewsToDetach applies the rule that keeps a load exact: a materialized
@@ -332,16 +378,72 @@ func newViewInfo(database, name, createQuery string) viewInfo {
 // meant to fire, and stays attached. The rule needs nothing from the
 // archive but its list of tables, and it holds for a chain of views and
 // for a view in a database other than its target's.
-func viewsToDetach(views []viewInfo, tables []dumper.TableRef) []viewInfo {
-	inArchive := make(map[dumper.TableRef]bool, len(tables))
-	for _, t := range tables {
-		inArchive[t] = true
-	}
-	var out []viewInfo
-	for _, v := range views {
-		if inArchive[dumper.TableRef{Database: v.TargetDatabase, Table: v.TargetName}] {
-			out = append(out, v)
+//
+// A view that gets loaded rows and writes to a database that the archive
+// does not hold is detached too: the rows it would write are in the dump
+// of that database (bug 0023). With --rebuild-mv-data it fires.
+//
+// It refuses rows that the archive has under the name of a view that
+// writes to another database, and a view that matters here and whose target
+// cannot be read. The second is off during the load, and not refused, if
+// --exclude-table names it.
+func viewsToDetach(on serverViews, load nativeLoad) ([]viewInfo, error) {
+	known := map[dumper.TableRef]viewInfo{}
+	off := map[dumper.TableRef]viewInfo{}
+	var unread []unreadView
+	takeOff := func(v viewInfo) {
+		if u := (unreadView{v.Database + "." + v.Name, v.Stopped}); v.unread() && load.keep(v.Name) && !slices.Contains(unread, u) {
+			unread = append(unread, u)
 		}
+		off[v.ref()] = v
+	}
+	for _, v := range on.views {
+		known[v.ref()] = v
+		switch {
+		case v.unread():
+			if v.Name == "" || load.holdsDatabase(v.Database) {
+				takeOff(v)
+			}
+		case v.TargetDatabase != v.Database && load.holds(v.ref()) && load.keep(v.Name):
+			return nil, misplacedRowsError(v)
+		case load.holds(v.target()):
+			takeOff(v)
+		}
+	}
+
+	// Follow the rows: into the tables that are loaded, and on through
+	// the views that stay on.
+	var filled []dumper.TableRef
+	for _, t := range load.tables {
+		if load.keep(t.Table) {
+			filled = append(filled, t)
+		}
+	}
+	for i := 0; i < len(filled); i++ {
+		for _, ref := range on.readers[filled[i]] {
+			v, ok := known[ref]
+			if !ok {
+				v = viewInfo{Database: ref.Database, Name: ref.Table}
+			}
+			if _, is := off[ref]; is {
+				continue
+			}
+			if v.unread() || !load.viewsFire && !load.holdsDatabase(v.TargetDatabase) {
+				takeOff(v)
+			} else if !slices.Contains(filled, v.target()) {
+				filled = append(filled, v.target())
+			}
+		}
+	}
+	if len(unread) > 0 {
+		sort.Slice(unread, func(i, j int) bool { return unread[i].name < unread[j].name })
+		return nil, unreadError(unread, "use one that can see and detach the view ("+viewGrants+" on it)",
+			"No row was loaded. To load the rest with the view off, use --exclude-table=<view>, with --data alone and a login that may detach the view")
+	}
+
+	var out []viewInfo
+	for _, v := range off {
+		out = append(out, v)
 	}
 	sort.Slice(out, func(i, j int) bool {
 		if out[i].Database != out[j].Database {
@@ -349,28 +451,105 @@ func viewsToDetach(views []viewInfo, tables []dumper.TableRef) []viewInfo {
 		}
 		return out[i].Name < out[j].Name
 	})
-	return out
+	return out, nil
 }
 
-func (l *nativeLoader) materializedViews(ctx context.Context) ([]viewInfo, error) {
-	out, err := l.query(ctx, "SELECT database, name, create_table_query FROM system.tables WHERE engine = 'MaterializedView' FORMAT JSONEachRow")
+// viewGrants is what a login needs on a view to take it off and put it
+// back. An ATTACH asks for CREATE TABLE, also for a view.
+const viewGrants = "SHOW, DROP VIEW and CREATE TABLE"
+
+// misplacedRowsError refuses an archive of a dbdr before v0.23.1, which
+// dumped the rows of a view's target in another database with the view.
+func misplacedRowsError(v viewInfo) error {
+	target := tableName(v.TargetDatabase, v.TargetName)
+	return exitcode.Wrap(exitcode.Refused, fmt.Errorf("the archive holds rows of materialized view %s.%s, which writes to %s.%s: they are rows of that table, and a dump of database %s has them as well. Nothing was loaded. Leave the view out with --exclude-table=%s (apply the schema first, without --data). If these rows are the only copy, then load them by hand into the empty table: insert %s.native from the archive (INSERT INTO %s FORMAT Native)",
+		v.Database, v.Name, v.TargetDatabase, v.TargetName, v.TargetDatabase, v.Name, v.Name, target))
+}
+
+func (l *nativeLoader) materializedViews(ctx context.Context) (serverViews, error) {
+	on := serverViews{readers: map[dumper.TableRef][]dumper.TableRef{}}
+	out, err := l.query(ctx, "SELECT database, name, toString(uuid) AS uuid, engine, if(engine = 'MaterializedView', create_table_query, '') AS statement, "+
+		"dependencies_database, dependencies_table FROM system.tables WHERE engine LIKE '%View' OR notEmpty(dependencies_table) FORMAT JSONEachRow")
 	if err != nil {
-		return nil, err
+		return on, err
 	}
-	var views []viewInfo
+	other := map[dumper.TableRef]bool{}                // views of other kinds
+	ownTables := map[dumper.TableRef]dumper.TableRef{} // hidden tables by their view
 	dec := json.NewDecoder(strings.NewReader(out))
 	for dec.More() {
 		var row struct {
-			Database string `json:"database"`
-			Name     string `json:"name"`
-			Create   string `json:"create_table_query"`
+			Database  string   `json:"database"`
+			Name      string   `json:"name"`
+			UUID      string   `json:"uuid"`
+			Engine    string   `json:"engine"`
+			Statement string   `json:"statement"`
+			Databases []string `json:"dependencies_database"`
+			Tables    []string `json:"dependencies_table"`
 		}
 		if err := dec.Decode(&row); err != nil {
-			return nil, fmt.Errorf("read the server's list of materialized views: %w", err)
+			return on, fmt.Errorf("read the server's list of materialized views: %w", err)
 		}
-		views = append(views, newViewInfo(row.Database, row.Name, row.Create))
+		t := dumper.TableRef{Database: row.Database, Table: row.Name}
+		switch {
+		case row.Engine == "MaterializedView":
+			v := newViewInfo(row.Database, row.Name, row.Statement)
+			on.views = append(on.views, v)
+			if v.ownsRows() {
+				ownTables[t] = dumper.TableRef{Database: row.Database, Table: hiddenTable(row.Name, row.UUID)}
+			}
+		case strings.HasSuffix(row.Engine, "View"):
+			other[t] = true
+		}
+		for i := range min(len(row.Databases), len(row.Tables)) {
+			on.readers[t] = append(on.readers[t], dumper.TableRef{Database: row.Databases[i], Table: row.Tables[i]})
+		}
 	}
-	return views, nil
+	for view, table := range ownTables {
+		on.readers[view] = append(on.readers[view], on.readers[table]...)
+	}
+	for t := range on.readers {
+		on.readers[t] = slices.DeleteFunc(on.readers[t], func(r dumper.TableRef) bool { return other[r] })
+	}
+	return on, nil
+}
+
+// CheckLoad refuses a load that BeforeLoad would refuse, as far as that
+// can be told before the schema file's statements are applied.
+func (d *Dumper) CheckLoad(ctx context.Context, cfg *config.Config, statements []string, tables []dumper.TableRef, empty func(dumper.TableRef) bool) ([]dumper.TableRef, error) {
+	l, err := newNativeLoader(cfg)
+	if err != nil {
+		return nil, err
+	}
+	on, err := l.materializedViews(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("list materialized views: %w", err)
+	}
+	for _, s := range statements {
+		if strings.HasPrefix(s, "CREATE MATERIALIZED VIEW") {
+			st, _ := readView(s)
+			v := newViewInfo(st.view.Database, st.view.Table, s)
+			on.views = append(slices.DeleteFunc(on.views, func(o viewInfo) bool { return o.ref() == v.ref() }), v)
+		}
+	}
+	// An old archive has an entry for a view that writes to another
+	// database. Without rows it is in nobody's way.
+	var leaveOut []dumper.TableRef
+	for _, v := range on.views {
+		if !v.unread() && v.TargetDatabase != v.Database && slices.Contains(tables, v.ref()) && empty(v.ref()) {
+			leaveOut = append(leaveOut, v.ref())
+		}
+	}
+	tables = slices.DeleteFunc(slices.Clone(tables), func(t dumper.TableRef) bool { return slices.Contains(leaveOut, t) })
+	_, err = viewsToDetach(on, newNativeLoad(cfg, tables))
+	return leaveOut, err
+}
+
+// hiddenTable is the name of the table of a view without a TO table.
+func hiddenTable(view, uuid string) string {
+	if uuid == nilUUID { // a database of the old kind
+		return ".inner." + view
+	}
+	return ".inner_id." + uuid
 }
 
 // ownTable returns the hidden table of a view without a TO table, and
@@ -388,52 +567,22 @@ func (l *nativeLoader) ownTable(ctx context.Context, v viewInfo) (string, refres
 	if err := json.Unmarshal([]byte(out), &view); err != nil {
 		return "", refreshNone, fmt.Errorf("read the server's description of the view: %w", err)
 	}
-	table := ".inner_id." + view.UUID
-	if view.UUID == nilUUID { // a database of the old kind
-		table = ".inner." + v.Name
-	}
+	table := hiddenTable(v.Name, view.UUID)
 	n, err := l.query(ctx, "SELECT count() "+where+quoteString(table)+" FORMAT TabSeparated")
 	if err == nil && n == "0" {
 		err = exitcode.Wrap(exitcode.Refused, fmt.Errorf("the server shows no table %s, where the view's rows belong. It is not there, or this login has no grant on it; one on the whole database covers it. Nothing was loaded", tableName(v.Database, table)))
 	}
-	return table, refreshOf(view.Create), err
-}
-
-// refreshKind is what a view with a schedule of its own (REFRESH EVERY)
-// does to the rows it has.
-type refreshKind int
-
-const (
-	refreshNone refreshKind = iota
-	refreshReplaces
-	refreshAppends
-)
-
-// refreshRe finds the schedule, which is between the view's name and its
-// TO table or list of columns. Either may hold names in backticks.
-var (
-	refreshRe = regexp.MustCompile("(?is)^CREATE MATERIALIZED VIEW (?:`(?:[^`\\\\]|\\\\.)*`|[^` ])+ REFRESH ((?:`(?:[^`\\\\]|\\\\.)*`|[^`(])*)")
-	appendRe  = regexp.MustCompile(`(?i)\sAPPEND\b`)
-)
-
-func refreshOf(createQuery string) refreshKind {
-	m := refreshRe.FindStringSubmatch(createQuery)
-	switch {
-	case m == nil:
-		return refreshNone
-	case appendRe.MatchString(m[1]):
-		return refreshAppends
-	}
-	return refreshReplaces
+	st, _ := readView(view.Create)
+	return table, st.refresh, err
 }
 
 // findHidden looks up the hidden tables of the views about to be detached
 // whose rows this run loads. It refuses a view that would add rows to the
 // restored ones as soon as it is attached again.
-func (l *nativeLoader) findHidden(ctx context.Context, views []viewInfo) (hiddenTables, error) {
+func (l *nativeLoader) findHidden(ctx context.Context, views []viewInfo, load nativeLoad) (hiddenTables, error) {
 	hidden := hiddenTables{}
 	for _, v := range views {
-		if v.TargetDatabase != v.Database || v.TargetName != v.Name || !l.cfg.Tables.Keep(v.Name) {
+		if !v.ownsRows() || !load.holds(v.ref()) || !load.keep(v.Name) {
 			continue
 		}
 		table, refresh, err := l.ownTable(ctx, v)
@@ -459,16 +608,32 @@ func (d *Dumper) PutBack(ctx context.Context, cfg *config.Config) error {
 		return err
 	}
 	for _, name := range cfg.Loaded.Detached() {
-		if _, err := l.query(ctx, "ATTACH TABLE "+name); err != nil && !d.AlreadyExists(err) {
+		if err := l.attachView(ctx, name); err != nil {
 			return fmt.Errorf("attach the materialized view %s again, which the interrupted restore had detached: %w", name, err)
 		}
 	}
 	return nil
 }
 
-// BeforeLoad detaches the materialized views that would write to a table
-// the archive is about to load (see viewsToDetach) and returns the
-// function that attaches them again.
+// attachView attaches a view that may be off. The server's "already
+// exists" can also mean that it is off and that a query still uses it.
+func (l *nativeLoader) attachView(ctx context.Context, name string) error {
+	for deadline := time.Now().Add(settleTimeout); ; l.wait(500 * time.Millisecond) {
+		_, err := l.query(ctx, "ATTACH TABLE "+name)
+		if err == nil || !(&Dumper{}).AlreadyExists(err) {
+			return err
+		}
+		if there, eerr := l.query(ctx, "EXISTS TABLE "+name+" FORMAT TabSeparated"); eerr != nil || there == "1" {
+			return eerr
+		}
+		if time.Now().After(deadline) {
+			return err
+		}
+	}
+}
+
+// BeforeLoad detaches the materialized views that would write rows twice
+// (see viewsToDetach) and returns the function that attaches them again.
 //
 // The detach is not PERMANENTLY, so a server restart also brings the
 // views back if dbdr is killed before it can.
@@ -501,20 +666,8 @@ func (d *Dumper) EmptyTable(ctx context.Context, cfg *config.Config, database, t
 
 func (l *nativeLoader) emptyTable(ctx context.Context, database, table string) error {
 	name := database + "." + table
-	insert := quoteString("INSERT INTO " + l.tableName(database, table))
-	deadline := time.Now().Add(insertSettleTimeout)
-	for {
-		out, err := l.query(ctx, "SELECT count() FROM system.processes WHERE startsWith(query, "+insert+") FORMAT TabSeparated")
-		if err != nil {
-			return fmt.Errorf("could not confirm that no insert into %s is running: %w", name, err)
-		}
-		if out == "0" {
-			break
-		}
-		if time.Now().After(deadline) {
-			return fmt.Errorf("an insert into %s is still running on the server after %s", name, insertSettleTimeout)
-		}
-		l.wait(500 * time.Millisecond)
+	if err := l.waitForStatement(ctx, "INSERT INTO "+l.tableName(database, table)); err != nil {
+		return err
 	}
 	has, err := l.hasRows(ctx, database, table)
 	if err != nil || !has {
@@ -529,6 +682,31 @@ func (l *nativeLoader) emptyTable(ctx context.Context, database, table string) e
 	}
 	_, err = l.query(ctx, "TRUNCATE TABLE "+l.tableName(database, table))
 	return err
+}
+
+// waitForStatement returns once the server runs no statement that starts
+// like this.
+func (l *nativeLoader) waitForStatement(ctx context.Context, start string) error {
+	deadline := time.Now().Add(settleTimeout)
+	for {
+		out, err := l.query(ctx, "SELECT count() FROM system.processes WHERE startsWith(query, "+quoteString(start)+") FORMAT TabSeparated")
+		if err != nil {
+			return fmt.Errorf("could not confirm that the server has finished %s: %w", start, err)
+		}
+		if out == "0" {
+			return nil
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("%s is still running on the server after %s", start, settleTimeout)
+		}
+		l.wait(500 * time.Millisecond)
+	}
+}
+
+// denied reports whether the login lacks a grant; the server's message names it.
+func denied(err error) bool {
+	var se *serverError
+	return errors.As(err, &se) && se.Code == 497
 }
 
 // AlreadyExists reports whether err is the server's refusal to create a
@@ -555,16 +733,42 @@ func (d *Dumper) ServerID(ctx context.Context) (string, error) {
 	return id, err
 }
 
+// whyOff is the reason a view is off, for a person.
+func whyOff(v viewInfo, load nativeLoad) string {
+	switch {
+	case v.unread():
+		return "for the load: what it writes to cannot be read"
+	case load.holds(v.target()):
+		return fmt.Sprintf("while %s.%s is loaded from the archive", v.TargetDatabase, v.TargetName)
+	}
+	return fmt.Sprintf("for the load: it writes to database %s, which the archive does not hold", v.TargetDatabase)
+}
+
+// mayNotDetach refuses a load for which a view has to be off, by a login
+// that may not take it off or put it back.
+func mayNotDetach(v viewInfo, err error) error {
+	return exitcode.Wrap(exitcode.Refused, fmt.Errorf("materialized view %s.%s has to be off during the load, and this login may not do that. Nothing was loaded. Use one that has %s on it: %w", v.Database, v.Name, viewGrants, err))
+}
+
 func (l *nativeLoader) detachViews(ctx context.Context, tables []dumper.TableRef) (func(context.Context) error, error) {
-	views, err := l.materializedViews(ctx)
+	on, err := l.materializedViews(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("list materialized views: %w", err)
 	}
-	detach := viewsToDetach(views, tables)
+	load := newNativeLoad(l.cfg, tables)
+	detach, err := viewsToDetach(on, load)
+	if err != nil {
+		return nil, err
+	}
+	for _, v := range on.views {
+		if v.ownsRows() && load.holdsDatabase(v.Database) && !load.holds(v.ref()) {
+			fmt.Fprintf(os.Stderr, "%s.%s: its rows are not in the dump; it holds what its source gives\n", v.Database, v.Name)
+		}
+	}
 	if len(detach) == 0 {
 		return nil, nil
 	}
-	if l.hidden, err = l.findHidden(ctx, detach); err != nil {
+	if l.hidden, err = l.findHidden(ctx, detach, load); err != nil {
 		return nil, err
 	}
 
@@ -573,7 +777,7 @@ func (l *nativeLoader) detachViews(ctx context.Context, tables []dumper.TableRef
 		var failed []string
 		for _, v := range detached {
 			name := tableName(v.Database, v.Name)
-			if _, err := l.query(ctx, "ATTACH TABLE "+name); err != nil {
+			if err := l.attachView(ctx, name); err != nil {
 				failed = append(failed, fmt.Sprintf("  ATTACH TABLE %s;   -- %v", name, err))
 				continue
 			}
@@ -594,21 +798,40 @@ func (l *nativeLoader) detachViews(ctx context.Context, tables []dumper.TableRef
 	names := make([]string, len(detach))
 	for i, v := range detach {
 		names[i] = tableName(v.Database, v.Name)
+		// It is on, so this changes nothing: it finds out now, and not
+		// after the load, that the login may not put it back.
+		if _, err := l.query(ctx, "ATTACH TABLE "+names[i]); denied(err) {
+			return nil, mayNotDetach(v, err)
+		}
 	}
 	if err := l.cfg.Loaded.SetDetached(names); err != nil {
 		return nil, err
 	}
 	for _, v := range detach {
-		if _, err := l.query(ctx, "DETACH TABLE "+tableName(v.Database, v.Name)); err != nil {
-			// Put back the ones already detached before giving up.
-			if aerr := attach(context.WithoutCancel(ctx)); aerr != nil {
-				return nil, fmt.Errorf("detach materialized view %s.%s: %w; and %v", v.Database, v.Name, err, aerr)
-			}
-			return nil, fmt.Errorf("detach materialized view %s.%s: %w", v.Database, v.Name, err)
-		}
+		statement := "DETACH TABLE " + tableName(v.Database, v.Name)
+		// Before the query: if its answer is lost, the view may be off.
 		detached = append(detached, v)
-		fmt.Fprintf(os.Stderr, "detached materialized view %s.%s while %s.%s is loaded from the archive\n",
-			v.Database, v.Name, v.TargetDatabase, v.TargetName)
+		if _, err := l.query(ctx, statement); err != nil {
+			// Put back every one before giving up.
+			actx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Minute)
+			defer cancel()
+			var se *serverError
+			if errors.As(err, &se) && se.Code != 0 { // the server's word, not a proxy's
+				detached = detached[:len(detached)-1] // it is on
+			} else if werr := l.waitForStatement(actx, statement); werr != nil {
+				fmt.Fprintf(os.Stderr, "%v\n", werr)
+			}
+			if denied(err) {
+				err = mayNotDetach(v, err)
+			} else {
+				err = fmt.Errorf("detach materialized view %s.%s: %w", v.Database, v.Name, err)
+			}
+			if aerr := attach(actx); aerr != nil {
+				return nil, fmt.Errorf("%w; and %v", err, aerr)
+			}
+			return nil, err
+		}
+		fmt.Fprintf(os.Stderr, "detached materialized view %s.%s %s\n", v.Database, v.Name, whyOff(v, load))
 	}
 	return attach, nil
 }

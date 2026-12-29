@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/littlebitlabs/dbdr/internal/dumper"
+	"github.com/littlebitlabs/dbdr/internal/formatver"
 )
 
 // Bugs 0013 and 0015: what `dbdr restore` does around a native load.
@@ -27,7 +28,9 @@ func nativeZip(t *testing.T, entries ...string) string {
 		if err != nil {
 			t.Fatal(err)
 		}
-		_, _ = w.Write([]byte("rows"))
+		if !strings.Contains(name, "empty") {
+			_, _ = w.Write([]byte("rows"))
+		}
 	}
 	if err := zw.Close(); err != nil {
 		t.Fatal(err)
@@ -265,5 +268,55 @@ func TestRestore_PutsBackBeforeItLooks(t *testing.T) {
 	want := []string{"before", "count shop.a", "empty shop.b", "count shop.b", "load shop.b", "count shop.b", "after"}
 	if !reflect.DeepEqual(lastFake.events, want) {
 		t.Errorf("events %v, want %v", lastFake.events, want)
+	}
+}
+
+// Bug 0023: a load that cannot be right is refused before the schema is
+// applied and before the tables are looked at.
+func TestRestore_ChecksTheLoadFirst(t *testing.T) {
+	resetFake(t)
+	zipPath := nativeZip(t, "shop/a.native")
+	path := schemaFile(t, "CREATE DATABASE IF NOT EXISTS `shop`;\n\nCREATE MATERIALIZED VIEW shop.mv TO o.t AS SELECT 1;\n")
+	fakeCheckErr = errors.New("rows of another database")
+	t.Cleanup(func() { fakeCheckErr = nil })
+	args := []string{"-e=mysql", "-un=u", "--schema=" + path, "--data=" + zipPath}
+	if err := runRestore(args); err == nil || !strings.Contains(err.Error(), "rows of another database") {
+		t.Fatalf("got %v, want the backend's refusal", err)
+	}
+	if len(lastFake.events) != 0 || lastFake.applied != 0 || lastFake.checked == nil || len(lastFake.checkedStatements) != 2 {
+		t.Errorf("events %v, %d applied, checked %v with %d statement(s)", lastFake.events, lastFake.applied, lastFake.checked, len(lastFake.checkedStatements))
+	}
+	if lastFake.viewsFire {
+		t.Error("the archive does not say that it was made with --rebuild-mv-data")
+	}
+
+	resetFake(t)
+	fakeCheckErr = nil
+	rebuild := writeZip(t, formatver.NativeComment(formatver.Current, "", "", true))
+	if err := runRestore([]string{"-e=mysql", "-un=u", "--data=" + rebuild}); err != nil {
+		t.Fatal(err)
+	}
+	if !lastFake.viewsFire {
+		t.Error("the backend was not told that the archive was made with --rebuild-mv-data")
+	}
+}
+
+// Bug 0023: an empty entry of a view that writes to another database is
+// not loaded, and that other table is not asked for rows under its name.
+func TestRestore_LeavesOutAnEmptyViewOfAnotherDatabase(t *testing.T) {
+	resetFake(t)
+	fakeElsewhere = map[string]bool{"shop.empty_mv": true, "shop.mv": true}
+	fakeNonEmpty = map[string]bool{"shop.empty_mv": true}
+	t.Cleanup(func() { fakeElsewhere, fakeNonEmpty = nil, nil })
+	if err := runRestore([]string{"-e=mysql", "-un=u", "--data=" + nativeZip(t, "shop/a.native", "shop/empty_mv.native", "shop/empty_t.native", "shop/mv.native")}); err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range lastFake.events {
+		if strings.Contains(e, "empty_mv") {
+			t.Errorf("events %v", lastFake.events)
+		}
+	}
+	if len(lastFake.guardTables) != 3 {
+		t.Errorf("BeforeLoad was given %v, want the other three", lastFake.guardTables)
 	}
 }

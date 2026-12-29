@@ -6,6 +6,7 @@ import (
 	"os"
 	"strings"
 
+	"github.com/littlebitlabs/dbdr/internal/dumper"
 	"github.com/littlebitlabs/dbdr/internal/envelope"
 	"github.com/littlebitlabs/dbdr/internal/exitcode"
 	"github.com/littlebitlabs/dbdr/internal/portable"
@@ -28,6 +29,9 @@ type dumpFiles struct {
 	version int
 	known   []schema.Table
 	resolve portable.Resolver
+
+	// Of a native dump, set by checkLoad: tables not to be loaded.
+	leaveOut []dumper.TableRef
 }
 
 // dumpFile is the plain content of one file of a dump.

@@ -56,8 +56,8 @@ func (s *archiveSink) Write(p []byte) (int, error) {
 }
 
 // CreateArchive starts the archive at path, or goes on with it, as
-// cfg.Resume says.
-func CreateArchive(path string, cfg *config.Config) (*Archive, error) {
+// cfg.Resume says. version is the format version its tables need.
+func CreateArchive(path string, cfg *config.Config, version int) (*Archive, error) {
 	a := &Archive{dump: cfg.Resume, method: zip.Store}
 	if cfg.Compression == config.CompressionZip {
 		a.method = zip.Deflate
@@ -78,7 +78,9 @@ func CreateArchive(path string, cfg *config.Config) (*Archive, error) {
 	a.zw = zip.NewWriter(a.sink)
 	// The archive's format version travels as the zip comment, which a
 	// dbdr from before versioning ignores (issue #33).
-	if err := a.zw.SetComment(formatver.NativeComment(ids(cfg))); err != nil {
+	dumpID, baseID := ids(cfg)
+	rebuild := cfg.DatabaseType == config.ClickHouse && !cfg.DumpMVData
+	if err := a.zw.SetComment(formatver.NativeComment(version, dumpID, baseID, rebuild)); err != nil {
 		_ = a.Abort()
 		return nil, err
 	}

@@ -298,6 +298,7 @@ func (d *Dumper) Dump(ctx context.Context, w io.Writer, cfg *config.Config) erro
 
 	mvTargets := mvTargetSet(ordered)
 	warnRebuiltByViews(os.Stderr, ordered, cfg.DumpMVData)
+	leaveElsewhere(os.Stderr, ordered, cfg)
 
 	if cfg.DataOnly {
 		// No schema at all -- just the data, in the same dependency

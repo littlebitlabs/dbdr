@@ -235,6 +235,10 @@ func (fs *dumpFiles) nativeData(path string, increments []string) (*nativeData, 
 	return d, nil
 }
 
+// rebuildsMVData reports whether the dump that is restored was made with
+// --rebuild-mv-data.
+func (d *nativeData) rebuildsMVData() bool { return formatver.NativeRebuildsMVData(d.last.Comment) }
+
 // moment is when the last archive was finished, for a person.
 func (d *nativeData) moment() string {
 	for _, f := range d.last.File {

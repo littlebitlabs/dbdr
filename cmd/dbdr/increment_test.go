@@ -33,7 +33,7 @@ func chainZip(t *testing.T, path, id, base string, rows []string, layer []increm
 			t.Fatal(err)
 		}
 	}
-	_ = zw.SetComment(formatver.NativeComment(id, base))
+	_ = zw.SetComment(formatver.NativeComment(formatver.Current, id, base, false))
 	if err := zw.Close(); err != nil {
 		t.Fatal(err)
 	}

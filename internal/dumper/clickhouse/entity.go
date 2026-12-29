@@ -3,8 +3,13 @@ package clickhouse
 import (
 	"fmt"
 	"io"
+	"slices"
 	"sort"
 	"strings"
+
+	"github.com/littlebitlabs/dbdr/internal/config"
+	"github.com/littlebitlabs/dbdr/internal/dumper"
+	"github.com/littlebitlabs/dbdr/internal/formatver"
 )
 
 // entity is one dumpable object in a ClickHouse database: a table, view,
@@ -26,13 +31,30 @@ type entity struct {
 	// UUID is the table's, or nilUUID in a database of the old kind.
 	UUID string
 
-	// MVTarget is the explicit TO-target table name for a
-	// MaterializedView, or "" if it uses an implicit internal target.
-	MVTarget string
+	// Where the rows of a MaterializedView go (see readTarget). MVTarget
+	// is the TO-target if it is in the same database, Elsewhere if it is
+	// in another one, and Unread says that the statement does not tell.
+	// With none of them set the view has a table of its own.
+	MVTarget  string
+	Elsewhere dumper.TableRef
+	Unread    bool
 
 	// dependsOn holds the names (within the same database) of entities
 	// that must be created before this one.
 	dependsOn map[string]struct{}
+}
+
+// readTarget finds out where the rows of a MaterializedView go.
+func (e *entity) readTarget() {
+	v, ok := readView(e.CreateQuery)
+	switch {
+	case !ok:
+		e.Unread = true
+	case v.target.Database == e.Database:
+		e.MVTarget = v.target.Table
+	default:
+		e.Elsewhere = v.target
+	}
 }
 
 func (e *entity) addDependency(name string) {
@@ -61,14 +83,15 @@ func (e *entity) isView() bool {
 // have no storage of their own; Distributed/Dictionary/streaming engines
 // source their data from elsewhere and dumping them would duplicate or
 // misrepresent it. A MaterializedView with an explicit TO-target shares
-// storage with that target table, which is dumped separately -- dumping
-// the view's data too would insert every row twice on replay.
+// storage with that target table, which is dumped separately, or with
+// its own database -- dumping the view's data too would insert every row
+// twice on replay.
 func (e *entity) hasData() bool {
 	switch e.Engine {
 	case "View", "Distributed", "Dictionary", "Merge", "Buffer", "LiveView", "WindowView", "GenerateRandom", "Null":
 		return false
 	}
-	if e.Engine == "MaterializedView" && e.MVTarget != "" {
+	if e.Engine == "MaterializedView" && (e.MVTarget != "" || e.Elsewhere.Table != "" || e.Unread) {
 		return false
 	}
 	if strings.Contains(e.Engine, "Kafka") || strings.Contains(e.Engine, "RabbitMQ") || strings.Contains(e.Engine, "NATS") || strings.Contains(e.Engine, "S3Queue") {
@@ -172,4 +195,35 @@ func shouldDumpData(e *entity, dumpMVData bool, mvTargets map[string]bool) bool 
 		return false
 	}
 	return true
+}
+
+// leaveElsewhere says, on the terminal and in the manifest, which views
+// write to a database that this run does not dump: their rows are in a
+// dump of that one, and only there (bug 0023).
+func leaveElsewhere(w io.Writer, entities []*entity, cfg *config.Config) {
+	first := true
+	for _, e := range entities {
+		if e.Elsewhere.Table == "" || slices.Contains(cfg.Databases, e.Elsewhere.Database) {
+			continue
+		}
+		line := fmt.Sprintf("%s: writes to %s.%s; its rows are not in this dump, dump database %s as well",
+			e.qualifiedName(), e.Elsewhere.Database, e.Elsewhere.Table, e.Elsewhere.Database)
+		if first {
+			fmt.Fprintln(w) // the caller's progress line is still open
+			first = false
+		}
+		fmt.Fprintf(w, "  %s\n", line)
+		cfg.Report.AddLeftOut(e.Database, line)
+	}
+}
+
+// nativeVersion is the format version that an archive of these entities
+// needs.
+func nativeVersion(entities []*entity, dumpMVData bool) int {
+	for _, e := range entities {
+		if e.Engine == "MaterializedView" && dumpMVData && e.hasData() {
+			return formatver.OwnTableViews
+		}
+	}
+	return formatver.Current
 }

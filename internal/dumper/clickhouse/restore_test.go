@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"context"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -30,7 +32,11 @@ type fakeServer struct {
 	insert        func(n int, w http.ResponseWriter, r *http.Request) // n is 1 for the first insert
 	truncateFails bool
 	attachFails   bool
-	stillRunning  int // how many times the processes check says the insert is running
+	gone          map[string]bool                                                // the tables that are detached, as SQL names
+	noCreate      bool                                                           // the login may not attach
+	inUse         int                                                            // how many times an ATTACH says that a query still uses the view
+	detach        func(name string, w http.ResponseWriter, r *http.Request) bool // true: it has answered
+	stillRunning  int                                                            // how many times the processes check says the insert is running
 
 	own    string   // answer to the lookup of a view with a table of its own (JSONEachRow)
 	noOwn  bool     // the server shows no such table
@@ -75,6 +81,9 @@ func (f *fakeServer) handler(w http.ResponseWriter, r *http.Request) {
 			n = "0\n"
 		}
 		_, _ = io.WriteString(w, n)
+	case strings.Contains(stmt, "engine LIKE '%View'"):
+		f.seen = append(f.seen, "views")
+		_, _ = io.WriteString(w, f.views)
 	case strings.Contains(stmt, "toString(uuid)"):
 		f.seen = append(f.seen, "own")
 		_, _ = io.WriteString(w, f.own)
@@ -94,20 +103,59 @@ func (f *fakeServer) handler(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(403)
 			_, _ = io.WriteString(w, "Code: 497. DB::Exception: Not enough privileges. (ACCESS_DENIED)")
 		}
-	case strings.Contains(stmt, "engine = 'MaterializedView'"):
-		f.seen = append(f.seen, "views")
-		_, _ = io.WriteString(w, f.views)
 	case strings.HasPrefix(stmt, "DETACH TABLE"):
 		f.seen = append(f.seen, strings.ToLower(stmt))
+		name := strings.TrimPrefix(stmt, "DETACH TABLE ")
+		if f.detach != nil && f.detach(name, w, r) {
+			return
+		}
+		f.off(name)
+	case strings.HasPrefix(stmt, "EXISTS TABLE"):
+		n := "1\n"
+		if f.gone[strings.TrimSuffix(strings.TrimPrefix(stmt, "EXISTS TABLE "), " FORMAT TabSeparated")] {
+			n = "0\n"
+		}
+		_, _ = io.WriteString(w, n)
 	case strings.HasPrefix(stmt, "ATTACH TABLE"):
 		f.seen = append(f.seen, strings.ToLower(stmt))
 		if f.attachFails {
 			w.WriteHeader(500)
 			_, _ = io.WriteString(w, "Code: 1. DB::Exception: cannot attach")
+			return
+		}
+		name := strings.TrimPrefix(stmt, "ATTACH TABLE ")
+		switch {
+		case f.noCreate:
+			w.WriteHeader(403)
+			_, _ = io.WriteString(w, "Code: 497. DB::Exception: u: Not enough privileges. To execute this query, it's necessary to have the grant CREATE TABLE ON "+name+". (ACCESS_DENIED)")
+		case !f.gone[name]:
+			w.WriteHeader(500)
+			_, _ = io.WriteString(w, "Code: 57. DB::Exception: Table "+name+" already exists. (TABLE_ALREADY_EXISTS)")
+		case f.inUse > 0:
+			f.inUse--
+			w.WriteHeader(500)
+			_, _ = io.WriteString(w, "Code: 57. DB::Exception: Cannot attach table, because it was detached but still used by some query. Retry later. (TABLE_ALREADY_EXISTS)")
+		default:
+			delete(f.gone, name)
 		}
 	default:
 		http.Error(w, "unexpected statement: "+stmt, 400)
 	}
+}
+
+// off takes a table off the fake server.
+func (f *fakeServer) off(name string) {
+	if f.gone == nil {
+		f.gone = map[string]bool{}
+	}
+	f.gone[name] = true
+}
+
+// stillOff is the tables that are detached.
+func (f *fakeServer) stillOff() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Sorted(maps.Keys(f.gone))
 }
 
 // requests returns what the server has seen so far. The handler runs on
@@ -227,13 +275,13 @@ func TestNewViewInfo(t *testing.T) {
 		want   viewInfo
 	}{
 		{"CREATE MATERIALIZED VIEW d1.mv TO d1.hourly (`h` DateTime) AS SELECT h FROM d1.src",
-			viewInfo{"d1", "mv", "d1", "hourly"}},
+			viewInfo{"d1", "mv", "d1", "hourly", ""}},
 		{"CREATE MATERIALIZED VIEW d1.mv TO `other db`.`t.x` AS SELECT 1 FROM d1.src",
-			viewInfo{"d1", "mv", "other db", "t.x"}},
+			viewInfo{"d1", "mv", "other db", "t.x", ""}},
 		{"CREATE MATERIALIZED VIEW d1.mv TO hourly AS SELECT 1 FROM d1.src",
-			viewInfo{"d1", "mv", "d1", "hourly"}},
+			viewInfo{"d1", "mv", "d1", "hourly", ""}},
 		{"CREATE MATERIALIZED VIEW d1.mv (`h` DateTime) ENGINE = SummingMergeTree ORDER BY h AS SELECT h FROM d1.src WHERE toDate(h) > '2026-01-01'",
-			viewInfo{"d1", "mv", "d1", "mv"}},
+			viewInfo{"d1", "mv", "d1", "mv", ""}},
 	}
 	for _, c := range cases {
 		if got := newViewInfo("d1", "mv", c.create); got != c.want {
@@ -244,11 +292,11 @@ func TestNewViewInfo(t *testing.T) {
 
 func TestViewsToDetach(t *testing.T) {
 	ref := func(db, t string) dumper.TableRef { return dumper.TableRef{Database: db, Table: t} }
-	toHourly := viewInfo{"d1", "mv_hourly", "d1", "hourly"} // src -> hourly
-	toDaily := viewInfo{"d1", "mv_daily", "d1", "daily"}    // hourly -> daily: a chain
-	inner := viewInfo{"d1", "mv_inner", "d1", "mv_inner"}   // no TO table: its own target
-	elsewhere := viewInfo{"ops", "mv_copy", "d1", "hourly"} // in another database, same target
-	unrelated := viewInfo{"d2", "mv", "d2", "t"}
+	toHourly := viewInfo{"d1", "mv_hourly", "d1", "hourly", ""} // src -> hourly
+	toDaily := viewInfo{"d1", "mv_daily", "d1", "daily", ""}    // hourly -> daily: a chain
+	inner := viewInfo{"d1", "mv_inner", "d1", "mv_inner", ""}   // no TO table: its own target
+	elsewhere := viewInfo{"ops", "mv_copy", "d1", "hourly", ""} // in another database, same target
+	unrelated := viewInfo{"d2", "mv", "d2", "t", ""}
 	all := []viewInfo{toDaily, unrelated, inner, toHourly, elsewhere}
 
 	cases := []struct {
@@ -263,14 +311,15 @@ func TestViewsToDetach(t *testing.T) {
 		{"same table name in another database", []dumper.TableRef{ref("d9", "hourly")}, nil},
 	}
 	for _, c := range cases {
-		if got := viewsToDetach(all, c.archive); !reflect.DeepEqual(got, c.want) {
-			t.Errorf("%s:\n got %+v\nwant %+v", c.name, got, c.want)
+		got, err := viewsToDetach(serverViews{views: all}, newNativeLoad(&config.Config{}, c.archive))
+		if err != nil || !reflect.DeepEqual(got, c.want) {
+			t.Errorf("%s:\n got %+v, %v\nwant %+v", c.name, got, err, c.want)
 		}
 	}
 }
 
-const viewRows = `{"database":"d1","name":"mv_hourly","create_table_query":"CREATE MATERIALIZED VIEW d1.mv_hourly TO d1.hourly AS SELECT 1 FROM d1.src"}
-{"database":"d1","name":"mv_other","create_table_query":"CREATE MATERIALIZED VIEW d1.mv_other TO d1.other AS SELECT 1 FROM d1.src"}
+const viewRows = `{"database":"d1","name":"mv_hourly","engine":"MaterializedView","statement":"CREATE MATERIALIZED VIEW d1.mv_hourly TO d1.hourly AS SELECT 1 FROM d1.src"}
+{"database":"d1","name":"mv_other","engine":"MaterializedView","statement":"CREATE MATERIALIZED VIEW d1.mv_other TO d1.other AS SELECT 1 FROM d1.src"}
 `
 
 func TestDetachViews_DetachesThenAttaches(t *testing.T) {
@@ -283,7 +332,7 @@ func TestDetachViews_DetachesThenAttaches(t *testing.T) {
 	if err := after(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	want := []string{"views", "detach table `d1`.`mv_hourly`", "attach table `d1`.`mv_hourly`"}
+	want := []string{"views", "attach table `d1`.`mv_hourly`", "detach table `d1`.`mv_hourly`", "attach table `d1`.`mv_hourly`"}
 	if !reflect.DeepEqual(f.requests(), want) {
 		t.Errorf("requests %v, want %v", f.requests(), want)
 	}

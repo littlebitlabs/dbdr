@@ -86,7 +86,8 @@ Three things happen before that loop.
 - A backend that implements `dumper.LoadGuard` prepares the destination
   and returns the function that undoes it; restore defers that function,
   so it runs however the load ends. ClickHouse uses this to detach the
-  materialized views whose targets are in the archive
+  materialized views whose targets are in the archive, and those that
+  would write loaded rows to a database that is not in it
   (`viewsToDetach`, a pure function of the server's views and the
   archive's entries).
 

@@ -15,6 +15,7 @@ import (
 
 	"github.com/littlebitlabs/dbdr/internal/config"
 	"github.com/littlebitlabs/dbdr/internal/exitcode"
+	"github.com/littlebitlabs/dbdr/internal/formatver"
 	"github.com/littlebitlabs/dbdr/internal/portable"
 	"github.com/littlebitlabs/dbdr/internal/report"
 	"github.com/littlebitlabs/dbdr/internal/resume"
@@ -52,7 +53,7 @@ var errKilled = errors.New("killed")
 // writeArchive writes an archive of tables entries. With stopAt >= 0 it
 // stops in the middle of that entry.
 func writeArchive(path string, cfg *config.Config, tables, stopAt int) error {
-	a, err := CreateArchive(path, cfg)
+	a, err := CreateArchive(path, cfg, formatver.Current)
 	if err != nil {
 		return err
 	}

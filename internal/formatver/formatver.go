@@ -30,8 +30,15 @@ const Increment = 2
 // that does not need it stays Current; see portable.VersionFor.
 const QualifiedNames = 3
 
+// OwnTableViews is the format version of a native archive, full or an
+// increment, of a ClickHouse database with a materialized view that has a
+// table of its own and whose rows are dumped (bug 0023). An older dbdr
+// may take a name out of the view's statement for the table it writes to,
+// leave the view on during the load, and so load its rows twice.
+const OwnTableViews = 4
+
 // newest is the highest version this dbdr reads.
-const newest = QualifiedNames
+const newest = OwnTableViews
 
 // Writer is the dbdr version recorded beside the format version. main
 // sets it at startup; it is information for a person, never checked.
@@ -64,19 +71,29 @@ type nativeStamp struct {
 	DbdrVersion   string `json:"dbdr_version"`
 	DumpID        string `json:"dump_id,omitempty"`
 	BaseID        string `json:"base_id,omitempty"`
+	RebuildMVData bool   `json:"rebuild_mv_data,omitempty"`
 }
 
 const nativeFormatName = "dbdr-native"
 
 // NativeComment is the zip comment for a native archive written now by
 // the dump dumpID; baseID is the dump an increment is made on top of.
-func NativeComment(dumpID, baseID string) string {
-	v := Current
+// version is what the tables in it need. rebuildMVData says that the dump
+// was made with --rebuild-mv-data.
+func NativeComment(version int, dumpID, baseID string, rebuildMVData bool) string {
 	if baseID != "" {
-		v = Increment
+		version = max(version, Increment)
 	}
-	b, _ := json.Marshal(nativeStamp{Format: nativeFormatName, FormatVersion: v, DbdrVersion: Writer, DumpID: dumpID, BaseID: baseID})
+	b, _ := json.Marshal(nativeStamp{Format: nativeFormatName, FormatVersion: version, DbdrVersion: Writer,
+		DumpID: dumpID, BaseID: baseID, RebuildMVData: rebuildMVData})
 	return string(b)
+}
+
+// NativeRebuildsMVData reports whether the archive says that it was made
+// with --rebuild-mv-data. One written before v0.23.1 does not say.
+func NativeRebuildsMVData(comment string) bool {
+	var s nativeStamp
+	return json.Unmarshal([]byte(comment), &s) == nil && s.Format == nativeFormatName && s.RebuildMVData
 }
 
 // NativeIDs reads the two IDs back; empty if the archive has none.

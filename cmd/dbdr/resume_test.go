@@ -13,6 +13,7 @@ import (
 	"github.com/littlebitlabs/dbdr/internal/compress"
 	"github.com/littlebitlabs/dbdr/internal/config"
 	"github.com/littlebitlabs/dbdr/internal/exitcode"
+	"github.com/littlebitlabs/dbdr/internal/formatver"
 	"github.com/littlebitlabs/dbdr/internal/resume"
 	"github.com/littlebitlabs/dbdr/internal/store"
 )
@@ -30,7 +31,7 @@ func fakeResumable(t *testing.T, failAt *string, read *[]string) {
 	resume.SaveAlways()
 	t.Cleanup(func() { fakeNative = nil; store.Suspend() })
 	fakeNative = func(ctx context.Context, zipPath string, cfg *config.Config) ([]string, error) {
-		a, err := compress.CreateArchive(zipPath, cfg)
+		a, err := compress.CreateArchive(zipPath, cfg, formatver.Current)
 		if err != nil {
 			return nil, err
 		}

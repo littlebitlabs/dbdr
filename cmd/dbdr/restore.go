@@ -249,6 +249,12 @@ func runRestore(args []string) (err error) {
 		}
 	}
 
+	if rargs.DataPath != "" && !portableData {
+		if err := checkLoad(ctx, d, connCfg, files, rargs, schemaStmts); err != nil {
+			return err
+		}
+	}
+
 	if rargs.ResumeFile != "" {
 		if err := resumeRestore(ctx, d, connCfg, rargs, files); err != nil {
 			return err
@@ -473,6 +479,39 @@ func retargetEntries(entries []nativeEntry, database, zipPath string) error {
 	return nil
 }
 
+// tableRefs names the tables of entries for the backend.
+func tableRefs(entries []nativeEntry) []dumper.TableRef {
+	refs := make([]dumper.TableRef, len(entries))
+	for i, e := range entries {
+		refs[i] = dumper.TableRef{Database: e.Database, Table: e.Table}
+	}
+	return refs
+}
+
+// checkLoad has the backend refuse a native load that cannot be right,
+// before the schema is applied.
+func checkLoad(ctx context.Context, d dumper.Dumper, cfg *config.Config, files *dumpFiles, rargs *restoreArgs, schemaStmts []string) error {
+	guard, ok := d.(dumper.LoadGuard)
+	if !ok {
+		return nil
+	}
+	data, err := files.nativeData(rargs.DataPath, rargs.Increments)
+	if err != nil {
+		return err
+	}
+	if err := retargetEntries(data.entries, rargs.Database, rargs.lastData()); err != nil {
+		return err
+	}
+	cfg.ViewsFire = data.rebuildsMVData()
+	empty := func(t dumper.TableRef) bool {
+		return slices.ContainsFunc(data.entries, func(e nativeEntry) bool {
+			return e.Database == t.Database && e.Table == t.Table && e.size() == 0
+		})
+	}
+	files.leaveOut, err = guard.CheckLoad(ctx, cfg, schemaStmts, tableRefs(data.entries), empty)
+	return err
+}
+
 // checkTablesEmpty refuses a load into tables that already hold rows. A
 // native load adds to what is there, so a restore run twice, or run
 // against the wrong database, doubles the data and reports success. It
@@ -535,6 +574,11 @@ func restoreData(ctx context.Context, d dumper.Dumper, cfg *config.Config, files
 		return err
 	}
 
+	left := func(e nativeEntry) bool {
+		return slices.Contains(files.leaveOut, dumper.TableRef{Database: e.Database, Table: e.Table})
+	}
+	archive, entries = slices.DeleteFunc(slices.Clone(archive), left), slices.DeleteFunc(entries, left)
+
 	guard, guarded := d.(dumper.LoadGuard)
 	if guarded {
 		if err := guard.PutBack(ctx, cfg); err != nil {
@@ -552,11 +596,7 @@ func restoreData(ctx context.Context, d dumper.Dumper, cfg *config.Config, files
 	}
 
 	if guarded {
-		refs := make([]dumper.TableRef, len(archive))
-		for i, e := range archive {
-			refs[i] = dumper.TableRef{Database: e.Database, Table: e.Table}
-		}
-		after, gerr := guard.BeforeLoad(ctx, cfg, refs)
+		after, gerr := guard.BeforeLoad(ctx, cfg, tableRefs(archive))
 		if gerr != nil {
 			return fmt.Errorf("prepare the destination for loading: %w", gerr)
 		}

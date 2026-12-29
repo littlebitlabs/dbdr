@@ -34,6 +34,11 @@ type fakeDumper struct {
 	guardTables []dumper.TableRef
 	afterCtxErr error
 	putBack     []string // the events before PutBack was called, or nil
+
+	checked           []string // the same for CheckLoad
+	checkedStatements []string
+	viewsFire         bool
+	applied           int // statements given to Exec
 }
 
 var lastFake *fakeDumper
@@ -88,7 +93,12 @@ func (f *fakeDumper) DumpNative(ctx context.Context, zipPath string, cfg *config
 	}
 	return nil, nil
 }
-func (f *fakeDumper) Exec(ctx context.Context, statement string) error { return nil }
+func (f *fakeDumper) Exec(ctx context.Context, statement string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.applied++
+	return nil
+}
 func (f *fakeDumper) RestoreNative(ctx context.Context, cfg *config.Config, database, table string, open func() (io.ReadCloser, error)) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -114,6 +124,19 @@ func (f *fakeDumper) PutBack(ctx context.Context, cfg *config.Config) error {
 	f.putBack = append([]string{}, f.events...)
 	return nil
 }
+func (f *fakeDumper) CheckLoad(ctx context.Context, cfg *config.Config, statements []string, tables []dumper.TableRef, empty func(dumper.TableRef) bool) ([]dumper.TableRef, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.checked = append([]string{}, f.events...)
+	f.checkedStatements, f.viewsFire = statements, cfg.ViewsFire
+	var leaveOut []dumper.TableRef
+	for _, t := range tables {
+		if fakeElsewhere[t.Database+"."+t.Table] && empty(t) {
+			leaveOut = append(leaveOut, t)
+		}
+	}
+	return leaveOut, fakeCheckErr
+}
 func (f *fakeDumper) BeforeLoad(ctx context.Context, cfg *config.Config, tables []dumper.TableRef) (func(context.Context) error, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -132,7 +155,9 @@ var (
 	fakeNonEmpty      map[string]bool // "db.table" -> already holds rows
 	fakeLoadErr       error           // returned by RestoreNative for fakeLoadFailTable
 	fakeLoadFailTable string
-	fakeAfterErr      error // returned by the function BeforeLoad hands back
+	fakeCheckErr      error           // returned by CheckLoad
+	fakeElsewhere     map[string]bool // CheckLoad: not to be loaded if empty
+	fakeAfterErr      error           // returned by the function BeforeLoad hands back
 )
 
 // resumableFake is the fake with what --resume needs of a backend.

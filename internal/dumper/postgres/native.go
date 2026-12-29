@@ -40,6 +40,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/littlebitlabs/dbdr/internal/exitcode"
+	"github.com/littlebitlabs/dbdr/internal/formatver"
 	"io"
 	"os"
 	"strconv"
@@ -104,7 +105,7 @@ func (d *Dumper) DumpNative(ctx context.Context, zipPath string, cfg *config.Con
 		return nil, err
 	}
 
-	archive, err := compress.CreateArchive(zipPath, cfg)
+	archive, err := compress.CreateArchive(zipPath, cfg, formatver.Current)
 	if err != nil {
 		return nil, err
 	}

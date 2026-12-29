@@ -29,7 +29,7 @@ const (
 )
 
 func viewRow(name, create string) string {
-	return fmt.Sprintf("{\"database\":\"d1\",\"name\":%q,\"create_table_query\":%q}\n", name, create)
+	return fmt.Sprintf("{\"database\":\"d1\",\"name\":%q,\"engine\":\"MaterializedView\",\"statement\":%q}\n", name, create)
 }
 
 func ownRow(uuid, create string) string {
@@ -169,7 +169,7 @@ func TestLoad_ViewWithTargetIsLoadedAsBefore(t *testing.T) {
 	if want := []string{"count `d1`.`hourly`", "insert `d1`.`hourly`"}; !reflect.DeepEqual(f.tablesSeen(), want) {
 		t.Errorf("got %v, want %v", f.tablesSeen(), want)
 	}
-	if want := []string{"views", "detach table `d1`.`mv_hourly`", "count", "deps", "insert"}; !reflect.DeepEqual(f.requests(), want) {
+	if want := []string{"views", "attach table `d1`.`mv_hourly`", "detach table `d1`.`mv_hourly`", "count", "deps", "insert"}; !reflect.DeepEqual(f.requests(), want) {
 		t.Errorf("requests %v, want %v", f.requests(), want)
 	}
 }
@@ -198,23 +198,6 @@ func TestPutBack_AttachesWhatAKilledRunLeftOff(t *testing.T) {
 	f.attachFails = true
 	if err := d.PutBack(context.Background(), cfg); err == nil || !strings.Contains(err.Error(), "`d1`.`mv`") {
 		t.Errorf("want an error that names the view, got %v", err)
-	}
-}
-
-func TestRefreshOf(t *testing.T) {
-	const cols = " (`h` UInt32 COMMENT 'refresh every (append) day') ENGINE = MergeTree ORDER BY h AS SELECT h FROM d1.src"
-	for create, want := range map[string]refreshKind{
-		innerDDL:                                refreshNone,
-		"CREATE MATERIALIZED VIEW d1.mv" + cols: refreshNone,
-		"CREATE MATERIALIZED VIEW d1.mv REFRESH EVERY 1 HOUR" + cols:                                                         refreshReplaces,
-		"CREATE MATERIALIZED VIEW d1.append REFRESH AFTER 1 DAY RANDOMIZE FOR 10 MINUTE" + cols:                              refreshReplaces,
-		"CREATE MATERIALIZED VIEW d1.`REFRESH EVERY 1 HOUR APPEND`" + cols:                                                   refreshNone,
-		"CREATE MATERIALIZED VIEW d1.`m (v` REFRESH EVERY 1 HOUR APPEND" + cols:                                              refreshAppends,
-		"CREATE MATERIALIZED VIEW d1.mv REFRESH AFTER 1 HOUR DEPENDS ON d1.`a(b` SETTINGS refresh_retries = 3 APPEND" + cols: refreshAppends,
-	} {
-		if got := refreshOf(create); got != want {
-			t.Errorf("%s: got %d, want %d", create, got, want)
-		}
 	}
 }
 

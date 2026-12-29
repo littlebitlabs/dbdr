@@ -20,7 +20,51 @@ import (
 // table is gone, a view over a missing table: the file would not apply,
 // or the view would be created over nothing. A data-only run has no such
 // rule; what it leaves out is simply not in the archive.
+//
+// What is left must be views whose target is known (bug 0023).
 func applyTableFilter(entities []*entity, cfg *config.Config, writesSchema bool) ([]*entity, error) {
+	kept, err := filterTables(entities, cfg, writesSchema)
+	if err != nil {
+		return nil, err
+	}
+	var unread []unreadView
+	for _, e := range kept {
+		if e.Unread {
+			v, _ := readView(e.CreateQuery)
+			unread = append(unread, unreadView{e.qualifiedName(), v.stopped})
+		}
+	}
+	if len(unread) > 0 {
+		return nil, unreadError(unread, "grant it SHOW COLUMNS on the view (SELECT includes it)",
+			fmt.Sprintf("Nothing of database %q was written. To dump the rest without the view, use --exclude-table=<view>", cfg.Database))
+	}
+	return kept, nil
+}
+
+// unreadView is a view, as "db.view", whose target is not known. stopped
+// is its statement as far as it could be read, "" if the server does not
+// show it.
+type unreadView struct{ name, stopped string }
+
+// unreadError is the refusal to go on with such views. grant is what a
+// login that is not shown one needs, rest what was not done and how to go
+// on without the view.
+func unreadError(views []unreadView, grant, rest string) error {
+	var hidden, why []string
+	for _, v := range views {
+		if v.stopped == "" {
+			hidden = append(hidden, v.name)
+			continue
+		}
+		why = append(why, fmt.Sprintf("cannot read which table materialized view %s writes to: this dbdr does not know what its statement says at the end of [%s]. Use a newer dbdr", v.name, v.stopped))
+	}
+	if len(hidden) > 0 {
+		why = append(why, fmt.Sprintf("cannot read which table materialized view(s) %s write to: the server does not show this login their CREATE statement; %s", strings.Join(hidden, ", "), grant))
+	}
+	return exitcode.Wrap(exitcode.Refused, fmt.Errorf("%s. %s", strings.Join(why, ". Also, "), rest))
+}
+
+func filterTables(entities []*entity, cfg *config.Config, writesSchema bool) ([]*entity, error) {
 	if err := checkRequiredTables(entities, cfg); err != nil {
 		return nil, err
 	}

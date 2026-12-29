@@ -31,6 +31,12 @@ type LoadGuard interface {
 	// killed, had prepared. It is called before anything looks at the
 	// tables.
 	PutBack(ctx context.Context, cfg *config.Config) error
+	// CheckLoad is called before anything is changed. It refuses a load
+	// of tables that cannot be right at this destination, once the
+	// statements of the schema file, if there is one, are applied. empty
+	// says which tables have no rows in the archive. leaveOut are those
+	// of them that are not to be loaded.
+	CheckLoad(ctx context.Context, cfg *config.Config, statements []string, tables []TableRef, empty func(TableRef) bool) (leaveOut []TableRef, err error)
 	// BeforeLoad is called once, before the first table of the archive
 	// is loaded. tables are the archive's entries. The returned after
 	// function is called once the load has ended, whether it succeeded or

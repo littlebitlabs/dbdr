@@ -387,7 +387,8 @@ dbdr restore -un=loader -d=shop.zip --include-table=orders
   materialized view whose target's rows are also in the archive stays
   detached, so loading `orders` alone changes `orders` only, and the
   view's target can be loaded from the archive afterwards without being
-  doubled.
+  doubled. The same goes for a view that reads `orders` and writes to
+  another database.
 
 ## The manifest and `dbdr verify`
 
@@ -658,6 +659,16 @@ and `Dictionary` `SOURCE(CLICKHOUSE(...))` clauses), then topologically
 sorts the result. Any dependency cycle falls back to alphabetical order for
 the affected objects, with a warning comment in the output file.
 
+A materialized view's target is read from its `CREATE` statement clause by
+clause, by one function for dump and restore. Only a `TO` in its own place
+counts, not one in a name, a comment or `TTL ... TO DISK`; a view with
+`ENGINE` instead keeps its rows in a table of its own. If that cannot be
+told, dbdr does not guess: the dump stops before it writes anything (exit 4)
+and names the view. Either the login may not see the statement (it needs
+`SHOW COLUMNS` on the view), or the statement has a clause that this dbdr
+does not know; the message then shows it up to there, and a newer dbdr may
+read it. `--exclude-table=<view>` dumps the rest.
+
 ## How dependency ordering works (Postgres)
 
 Postgres's own catalog views make this considerably less work than
@@ -787,6 +798,36 @@ dumped like any other table, so a backup is complete.
   with `APPEND` would add rows to the restored ones as soon as it is back,
   so restore refuses it before it loads anything (exit 4) and says how to
   load it by hand.
+
+**A view that writes to another database** (`g.mv TO fo.tgt`): the rows
+belong to `fo` and are in a dump of `fo`, not in one of `g`. A dump of `g`
+alone says so, on the terminal and in the manifest's `left_out`:
+`g.mv: writes to fo.tgt; its rows are not in this dump, dump database fo as well`.
+
+- A restore of `g` detaches the view while it loads, so `fo.tgt` keeps what
+  it holds, and `g` and `fo` can be restored in either order, one after the
+  other. **Do not run the two at the same time:** the first to end attaches
+  the view while the other still loads, and rows are then in `fo.tgt` twice.
+- This goes for every view on the server that a loaded row would reach and
+  that writes to a database the archive does not hold, so the login needs
+  `SHOW`, `DROP VIEW` and `CREATE TABLE` on those too (ClickHouse asks for
+  `CREATE TABLE` to attach a view). Without them restore stops before it
+  loads anything (exit 4). It prints a line for each view.
+- With `--rebuild-mv-data` the views fire, as that flag asks: loading `g`
+  adds to `fo.tgt`. If `fo` is restored as well, those rows are in it twice.
+  Do not use the flag for such a database. (The archive says that it was made
+  with the flag since v0.23.1. With an older one the view is detached, and
+  its target stays without those rows.)
+- An archive made before v0.23.1 can hold the target's rows under the view's
+  name. Restore refuses it (exit 4) before it changes anything. Leave the
+  view out with `--exclude-table=<view>` and restore the rows from a dump of
+  the other database; if there is none, the message says how to load them
+  from the archive by hand.
+
+**Dumps made before v0.23.1** may lack the rows of a view without `TO`, if
+the word "to" is somewhere in its statement. Restore prints a line for each
+view that has no entry in the archive:
+`g.mv: its rows are not in the dump; it holds what its source gives`.
 
 **`--rebuild-mv-data`:** no materialized view's own data is dumped, and
 neither is the data of any table that is an explicit `TO`-target of one.
@@ -1645,13 +1686,19 @@ which dbdr wrote it:
 | `.dbdata` | a header: the bytes `DBDR`, the version, the dbdr version |
 | encrypted file (`.enc`) | the 8th byte of the file is the container's own version, 1; the file inside has its version as above |
 
-The format version of the first three is **1**, except for two kinds of
-dump that an older dbdr would restore wrongly:
+The format version of the first three is **1**, except for three kinds
+of dump that an older dbdr would restore wrongly:
 
 - **2**: the archive of an [incremental dump](#incremental-backups---base-and---increment) (v0.20.2).
 - **3**: a portable dump with a table outside the schema `public`, or with
   a `%`, `.`, `/` or `\` in a table's name (in ClickHouse, a `/` or `\`).
   Its files name each table with its schema.
+- **4**: a native ClickHouse archive, full or incremental, of a database with
+  a materialized view that has no `TO` table, with its rows (v0.23.1). An
+  older dbdr can fail on such a view, or load its rows twice.
+
+A file has the highest version that it needs. The manifest has the highest
+one of the run: of several archives, one beside it can have a lower one.
 
 The promise:
 
@@ -1665,8 +1712,10 @@ The promise:
   would read a new file wrongly or not at all. A new dbdr release does
   not by itself change it.
 
-A native archive written by this version still restores with an older
-dbdr, which ignores the zip comment. `.dbdata` and `.dbschema` files
+A native archive of format version 1 still restores with an older dbdr.
+One of version 4 needs v0.23.1, so upgrade the hosts you restore on first:
+v0.13.1 and later refuse it, but v0.12 and earlier do not look at the
+version. `.dbdata` and `.dbschema` files
 written by this version need v0.13.1 or later to restore: an older dbdr
 does not know the `.dbdata` header. Those of format version 3 need v0.22.1.
 A portable dump written before that, with a table outside `public`,

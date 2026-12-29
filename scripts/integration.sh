@@ -21,6 +21,7 @@
 #        ch-native-faults                              (bug 0010)
 #        ch-mv-history                                 (bug 0013)
 #        ch-mv-inner                                   (bug 0022)
+#        ch-mv-target                                  (bug 0023)
 #        ch-restore-beside pg-restore-beside           (bug 0015)
 #        pg-partitions                                 (bug 0016)
 #        pg-generated                                  (bug 0017)
@@ -93,7 +94,7 @@ CASES=()
 for arg in "$@"; do
   case "$arg" in
     --keep) KEEP=1 ;;
-    -h|--help) sed -n '2,67p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,68p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) CASES+=("$arg") ;;
   esac
 done
@@ -103,7 +104,7 @@ ALL_CASES=(ch-sql ch-native ch-portable-ch ch-portable-pg pg-native pg-portable-
   pg-generated pg-fk-cycle pg-password-file pg-left-out ch-writes-during-dump table-filter pg-snapshot manifest-verify exit-codes dry-run
   pg-objects pg-load-order pg-row-security load-limits pg-vector ch-encrypt pg-encrypt
   s3-formats s3-failures resume-dump resume-restore ch-incremental pg-incremental
-  portable-missing-file portable-schemas ch-mv-inner)
+  portable-missing-file portable-schemas ch-mv-inner ch-mv-target)
 [ ${#CASES[@]} -eq 0 ] && CASES=("${ALL_CASES[@]}")
 for c in "${CASES[@]}"; do
   [[ " ${ALL_CASES[*]} " == *" $c "* ]] || { echo "unknown case: $c" >&2; exit 2; }
@@ -830,6 +831,299 @@ SQL
   ch_q $dst "SYSTEM START VIEW it_in.adds"; sleep 2
   compare "ch-mv-inner (REFRESH ... APPEND, by hand)" "$(echo "$want" | grep -v redo)" "$(in_totals $dst it_in | grep -v redo)"
   for db in it_in it_ino; do ch_q $src "DROP DATABASE $db SYNC"; ch_q $dst "DROP DATABASE $db SYNC"; done
+}
+
+# mt_totals <container> <database> -- rows, sum(v) and checksum of every
+# table and of every view with a table of its own, whatever its name.
+mt_totals() {
+  local t
+  ch_q "$1" "SELECT concat(char(96), replaceAll(replaceAll(name, char(92), char(92, 92)), char(96), char(92, 96)), char(96)) FROM system.tables WHERE database = '$2' AND NOT startsWith(name, '.inner') AND NOT (engine = 'MaterializedView' AND create_table_query LIKE '% TO $2.%') ORDER BY name FORMAT TSVRaw" |
+    while IFS= read -r t; do printf '%s %s\n' "$t" "$(ch_q "$1" "SELECT count(), sum(v), sum(cityHash64(*)) FROM $2.$t" | tr '\t' ' ')"; done
+}
+mt_drop() { local db; for db in "$@"; do ch_q $IT_NAME-ch-dst "DROP DATABASE IF EXISTS $db SYNC"; done; }
+# mt_zip <in> <out> <python statement on e, a dict of name and bytes> --
+# rewrites an archive, as a dbdr from before format versions.
+mt_zip() {
+  python3 - "$@" <<'PY'
+import sys, zipfile
+z = zipfile.ZipFile(sys.argv[1]); e = {n: z.read(n) for n in z.namelist()}
+exec(sys.argv[3])
+with zipfile.ZipFile(sys.argv[2], "w") as o:
+    for n, b in e.items(): o.writestr(n, b)
+PY
+}
+# mt_version <archive> -- the format version in it and in its manifest.
+mt_version() { python3 -c 'import json, sys, zipfile; print(json.loads(zipfile.ZipFile(sys.argv[1]).comment)["format_version"], json.load(open(sys.argv[1] + ".manifest.json"))["format_version"])' "$1"; }
+# mt_said <label> <text> <file>
+mt_said() { grep -qF "$2" "$3" || { echo "FAIL $1: the output does not say [$2]:" >&2; cat "$3" >&2; return 1; }; echo "ok   $1 (said: $2)"; }
+
+# Bug 0023: the table that a view writes to is read from its statement,
+# and a "to" elsewhere in it is not taken for one.
+case_ch-mv-target() {
+  local d="$WORK/target" src=$IT_NAME-ch-src dst=$IT_NAME-ch-dst db want v; rm -rf "$d"; mkdir -p "$d"
+  ch_fresh it_mt
+  ch_multi $src <<'SQL'
+CREATE TABLE it_mt.src (ts DateTime, `to` UInt8, v Int64) ENGINE = MergeTree PARTITION BY toDate(ts) ORDER BY ts;
+CREATE MATERIALIZED VIEW it_mt.plain ENGINE = SummingMergeTree ORDER BY h AS SELECT toStartOfHour(ts) AS h, sum(v) AS v FROM it_mt.src GROUP BY h;
+CREATE MATERIALIZED VIEW it_mt.ttl_disk ENGINE = SummingMergeTree ORDER BY h TTL h + INTERVAL 1 DAY TO DISK 'default' AS SELECT toStartOfHour(ts) AS h, sum(v) AS v FROM it_mt.src GROUP BY h;
+CREATE MATERIALIZED VIEW it_mt.ttl_vol ENGINE = SummingMergeTree ORDER BY h TTL h + INTERVAL 1 DAY TO VOLUME 'default' AS SELECT toStartOfHour(ts) AS h, sum(v) AS v FROM it_mt.src GROUP BY h;
+CREATE MATERIALIZED VIEW it_mt.colcomment (h DateTime COMMENT 'rounded to hour', v Int64) ENGINE = SummingMergeTree ORDER BY h AS SELECT toStartOfHour(ts) AS h, sum(v) AS v FROM it_mt.src GROUP BY h;
+CREATE MATERIALIZED VIEW it_mt.viewcomment ENGINE = SummingMergeTree ORDER BY h AS SELECT toStartOfHour(ts) AS h, sum(v) AS v FROM it_mt.src GROUP BY h COMMENT 'moved to cold storage';
+CREATE MATERIALIZED VIEW it_mt.keycol ENGINE = SummingMergeTree PARTITION BY `to` ORDER BY h AS SELECT toStartOfHour(ts) AS h, `to`, sum(v) AS v FROM it_mt.src GROUP BY h, `to`;
+INSERT INTO it_mt.src SELECT toDateTime('2026-01-01 00:00:00') + number * 60, 1, 1 FROM numbers(2880);
+ALTER TABLE it_mt.src DROP PARTITION '2026-01-01';
+SQL
+  local views="colcomment keycol plain ttl_disk ttl_vol viewcomment"
+  for v in $views; do ch_q $src "OPTIMIZE TABLE it_mt.$v FINAL"; done
+  want="$(mt_totals $src it_mt)"
+  expect_eq "ch-mv-target fixture (sum per table)" '`colcomment` 2880 `keycol` 2880 `plain` 2880 `src` 1440 `ttl_disk` 2880 `ttl_vol` 2880 `viewcomment` 2880' \
+    "$(echo "$want" | awk '{print $1, $3}' | paste -sd' ' -)"
+
+  # Every format holds every view.
+  dbdr_ch_src -db=it_mt --only=data -fmt=native --manifest-checksums --schema-output="$d/s.sql" -o="$d/full.zip"
+  restore_ch_dst -s="$d/s.sql" -d="$d/full.zip"
+  compare "ch-mv-target (native)" "$want" "$(mt_totals $dst it_mt)"
+  expect_eq "ch-mv-target (format version of the archive and its manifest)" "4 4" "$(mt_version "$d/full.zip")"
+  rc_is "ch-mv-target (verify)" 0 "table it_mt.viewcomment: 48 rows, checksum as recorded" verify_ "$d/full.zip.manifest.json" -un=default -pn="$CH_DST_TCP" --tls=disable
+  ch_q $dst "INSERT INTO it_mt.src VALUES ('2026-02-02 10:00:00', 1, 1000)"
+  for v in $views; do expect_eq "ch-mv-target (one new row reaches $v once)" 3880 "$(ch_q $dst "SELECT sum(v) FROM it_mt.$v")"; done
+  mt_drop it_mt
+  dbdr_ch_src -db=it_mt -o="$d/all.sql"
+  ch_multi $dst < "$d/all.sql"
+  compare "ch-mv-target (SQL)" "$want" "$(mt_totals $dst it_mt)"
+  mt_drop it_mt
+  dbdr_ch_src -db=it_mt --only=data -fmt=portable --schema-output="$d/p.dbschema" -o="$d/p.dbdata"
+  restore_ch_dst -s="$d/p.dbschema" -d="$d/p.dbdata"
+  compare "ch-mv-target (portable)" "$want" "$(mt_totals $dst it_mt)"
+
+  # An increment holds the views too, also one that did not change.
+  dbdr_ch_src -db=it_mt --only=data -fmt=native -o="$d/0.zip" --base="$d/full.zip.manifest.json"
+  expect_eq "ch-mv-target (format version of an increment without a change)" "4 4" "$(mt_version "$d/0.zip")"
+  ch_q $src "INSERT INTO it_mt.src VALUES ('2026-01-02 10:00:00', 1, 5)"
+  for v in $views; do ch_q $src "OPTIMIZE TABLE it_mt.$v FINAL"; done
+  dbdr_ch_src -db=it_mt --only=data -fmt=native -o="$d/1.zip" --base="$d/0.zip.manifest.json"
+  mt_drop it_mt
+  restore_ch_dst -s="$d/s.sql" -d="$d/full.zip" --increment="$d/0.zip" --increment="$d/1.zip"
+  compare "ch-mv-target (full and two increments)" "$(mt_totals $src it_mt)" "$(mt_totals $dst it_mt)"
+  # A base made before the fix lacks a view: the increment holds it whole.
+  python3 - "$d" <<'PY'
+import json, sys, zipfile
+d = sys.argv[1]
+m = json.load(open(d + "/full.zip.manifest.json")); t = m["databases"][0]
+t["tables"] = [x for x in t["tables"] if x["name"] != "ttl_disk"]
+json.dump(m, open(d + "/base.zip.manifest.json", "w"))
+z = zipfile.ZipFile(d + "/full.zip")
+with zipfile.ZipFile(d + "/base.zip", "w") as o:
+    for n in z.namelist():
+        if n != "it_mt/ttl_disk.native": o.writestr(n, z.read(n))
+    o.comment = z.comment
+PY
+  dbdr_ch_src -db=it_mt --only=data -fmt=native -o="$d/2.zip" --base="$d/base.zip.manifest.json"
+  mt_drop it_mt
+  restore_ch_dst -s="$d/s.sql" -d="$d/base.zip" --increment="$d/2.zip"
+  compare "ch-mv-target (an increment on a base that lacks a view)" "$(mt_totals $src it_mt)" "$(mt_totals $dst it_mt)"
+  # A dump made before the fix: the restore says what it lacks.
+  mt_zip "$d/full.zip" "$d/old.zip" 'del e["it_mt/ttl_disk.native"]'
+  mt_drop it_mt; restore_ch_dst -s="$d/s.sql" -d="$d/old.zip" 2>"$d/old.log"
+  mt_said "ch-mv-target (an old dump)" "it_mt.ttl_disk: its rows are not in the dump; it holds what its source gives" "$d/old.log"
+  expect_eq "ch-mv-target (an old dump: the view and another)" "1440 2880" "$(ch_q $dst "SELECT (SELECT sum(v) FROM it_mt.ttl_disk), (SELECT sum(v) FROM it_mt.plain)" | tr '\t' ' ')"
+
+  # Logins: one whose statements have UUIDs in them, and one with grants on
+  # single tables.
+  ch_q $src "DROP USER IF EXISTS it_mt_uuid, it_mt_lim"; ch_q $dst "DROP USER IF EXISTS it_mt_uuid"
+  for db in $src $dst; do
+    ch_q $db "CREATE USER it_mt_uuid IDENTIFIED BY '$PASSWORD' SETTINGS show_table_uuid_in_table_create_query_if_not_nil = 1"
+    ch_q $db "GRANT SELECT, INSERT, CREATE TABLE, CREATE VIEW, DROP TABLE, DROP VIEW ON it_mt.* TO it_mt_uuid"
+    ch_q $db "GRANT SELECT ON system.parts TO it_mt_uuid"
+  done
+  want="$(mt_totals $src it_mt)"
+  "$WORK/dbdr" -un=it_mt_uuid -pn="$CH_SRC_TCP" --http-port="$CH_SRC_HTTP" --tls=disable -db=it_mt --only=data -fmt=native --schema-output="$d/uuid.sql" -o="$d/uuid.zip"
+  mt_said "ch-mv-target (this login's statements have UUIDs)" "TO INNER UUID" "$d/uuid.sql"
+  mt_drop it_mt; restore_ch_dst -s="$d/s.sql"
+  "$WORK/dbdr" restore -un=it_mt_uuid -pn="$CH_DST_TCP" --http-port="$CH_DST_HTTP" --tls=disable -d="$d/uuid.zip"
+  compare "ch-mv-target (statements with UUIDs, dump and restore)" "$want" "$(mt_totals $dst it_mt)"
+  ch_q $src "CREATE USER it_mt_lim IDENTIFIED BY '$PASSWORD'"
+  for v in src $views; do ch_q $src "GRANT SELECT ON it_mt.$v TO it_mt_lim"; done
+  "$WORK/dbdr" -un=it_mt_lim -pn="$CH_SRC_TCP" --http-port="$CH_SRC_HTTP" --tls=disable -db=it_mt --only=data -fmt=native -o="$d/lim.zip"
+  mt_drop it_mt; restore_ch_dst -s="$d/s.sql" -d="$d/lim.zip"
+  compare "ch-mv-target (grants on single tables)" "$want" "$(mt_totals $dst it_mt)"
+  ch_q $src "DROP USER it_mt_uuid, it_mt_lim"; ch_q $dst "DROP USER it_mt_uuid"
+
+  # Targets and names that were misread: each target is loaded once.
+  ch_fresh it_mt
+  ch_multi $src <<'SQL'
+CREATE TABLE it_mt.src (ts DateTime, v Int64) ENGINE = MergeTree ORDER BY ts;
+CREATE TABLE it_mt.a0 (h DateTime, v Int64) ENGINE = SummingMergeTree ORDER BY h;
+CREATE TABLE it_mt.`a1``y` AS it_mt.a0;
+CREATE TABLE it_mt.`a2\\z` AS it_mt.a0;
+CREATE TABLE it_mt.`x.d` AS it_mt.a0;
+CREATE TABLE it_mt.hour (ts DateTime, v Int64) ENGINE = MergeTree ORDER BY ts;
+CREATE MATERIALIZED VIEW it_mt.`z copy to disk` TO it_mt.a0 AS SELECT toStartOfHour(ts) AS h, v FROM it_mt.src;
+CREATE MATERIALIZED VIEW it_mt.`a copy to disk` TO it_mt.`x.d` AS SELECT toStartOfHour(ts) AS h, v FROM it_mt.src;
+CREATE MATERIALIZED VIEW it_mt.z1 TO it_mt.`a1``y` AS SELECT toStartOfHour(ts) AS h, v FROM it_mt.src;
+CREATE MATERIALIZED VIEW it_mt.z2 TO it_mt.`a2\\z` AS SELECT toStartOfHour(ts) AS h, v FROM it_mt.src;
+CREATE MATERIALIZED VIEW it_mt.mv ENGINE = SummingMergeTree ORDER BY h AS SELECT toStartOfHour(ts) AS h, sum(v) AS v FROM it_mt.src GROUP BY h COMMENT 'rounded to hour';
+INSERT INTO it_mt.src SELECT toDateTime('2026-01-01 00:00:00') + number * 60, 1 FROM numbers(2880);
+INSERT INTO it_mt.hour SELECT ts, v FROM it_mt.src;
+ALTER TABLE it_mt.src DELETE WHERE ts < toDateTime('2026-01-02 00:00:00') SETTINGS mutations_sync = 2;
+SQL
+  dbdr_ch_src -db=it_mt --only=data -fmt=native --schema-output="$d/t.sql" -o="$d/t.zip"
+  restore_ch_dst -s="$d/t.sql" -d="$d/t.zip"
+  expect_eq "ch-mv-target (misread targets, each loaded once)" '`a0` 2880 `a1\`y` 2880 `a2\\z` 2880 `hour` 2880 `mv` 2880 `src` 1440 `x.d` 2880' \
+    "$(mt_totals $dst it_mt | awk '{print $1, $3}' | paste -sd' ' -)"
+  mt_drop it_mt
+  dbdr_ch_src -db=it_mt --only=data -fmt=native --rebuild-mv-data -o="$d/tr.zip"
+  restore_ch_dst -s="$d/t.sql" -d="$d/tr.zip"
+  expect_eq "ch-mv-target (misread targets, --rebuild-mv-data)" '`a0` 1440 `a1\`y` 1440 `a2\\z` 1440 `hour` 2880 `mv` 1440 `src` 1440 `x.d` 1440' \
+    "$(mt_totals $dst it_mt | awk '{print $1, $3}' | paste -sd' ' -)"
+  echo "ok   ch-mv-target (misread targets, also with --rebuild-mv-data)"
+
+  # A view in it_mg that writes to it_mo, and one that only the destination
+  # has, in it_mx, that reads it_mg.
+  ch_fresh it_mg it_mo
+  ch_multi $src <<'SQL'
+CREATE TABLE it_mo.tgt (h DateTime, v Int64) ENGINE = MergeTree ORDER BY h;
+CREATE TABLE it_mg.src (ts DateTime, v Int64) ENGINE = MergeTree ORDER BY ts;
+CREATE MATERIALIZED VIEW it_mg.mv TO it_mo.tgt AS SELECT toStartOfHour(ts) AS h, v FROM it_mg.src;
+INSERT INTO it_mg.src SELECT toDateTime('2026-01-01 00:00:00') + number * 60, 1 FROM numbers(2880);
+ALTER TABLE it_mg.src DELETE WHERE ts < toDateTime('2026-01-02 00:00:00') SETTINGS mutations_sync = 2;
+SQL
+  local rows="SELECT (SELECT count() FROM it_mg.src), (SELECT count() FROM it_mo.tgt)"
+  for db in it_mg it_mo; do dbdr_ch_src -db=$db --only=data -fmt=native --schema-output="$d/$db.sql" -o="$d/$db.zip" 2>"$d/$db.log"; done
+  local said="it_mg.mv: writes to it_mo.tgt; its rows are not in this dump, dump database it_mo as well"
+  mt_said "ch-mv-target (a target in another database)" "$said" "$d/it_mg.log"
+  expect_eq "ch-mv-target (what the archive of it_mg holds, and its version)" "it_mg/src.native 1 1" \
+    "$(python3 -c 'import sys, zipfile; print(*zipfile.ZipFile(sys.argv[1]).namelist())' "$d/it_mg.zip") $(mt_version "$d/it_mg.zip")"
+
+  restore_ch_dst -s="$d/it_mo.sql" -d="$d/it_mo.zip"
+  restore_ch_dst -s="$d/it_mg.sql"
+  ch_q $dst "DROP DATABASE IF EXISTS it_mx SYNC"; ch_q $dst "CREATE DATABASE it_mx"
+  ch_q $dst "CREATE MATERIALIZED VIEW it_mx.copy ENGINE = MergeTree ORDER BY ts AS SELECT ts FROM it_mg.src"
+  # A login that is not shown the view in it_mx: it cannot turn it off.
+  ch_q $dst "DROP USER IF EXISTS it_mt_lim"; ch_q $dst "CREATE USER it_mt_lim IDENTIFIED BY '$PASSWORD'"
+  ch_q $dst "GRANT SELECT, INSERT, TRUNCATE, CREATE TABLE, CREATE VIEW, DROP TABLE, DROP VIEW ON it_mg.* TO it_mt_lim"
+  rc_is "ch-mv-target (a view that the login is not shown)" 4 "materialized view(s) it_mx.copy write to" \
+    "$WORK/dbdr" restore -un=it_mt_lim -pn="$CH_DST_TCP" --http-port="$CH_DST_HTTP" --tls=disable -d="$d/it_mg.zip"
+  expect_eq "ch-mv-target (the refusal loaded nothing)" "0 2880" "$(ch_q $dst "$rows" | tr '\t' ' ')"
+  # One that is shown it and may not put it back, or not take it off.
+  local lim=("$WORK/dbdr" restore -un=it_mt_lim -pn="$CH_DST_TCP" --http-port="$CH_DST_HTTP" --tls=disable -d="$d/it_mg.zip")
+  ch_q $dst "GRANT SHOW ON it_mx.* TO it_mt_lim"
+  rc_is "ch-mv-target (a view that the login may not attach)" 4 "grant CREATE TABLE ON it_mx.copy" "${lim[@]}"
+  ch_q $dst "GRANT CREATE TABLE ON it_mx.* TO it_mt_lim"
+  rc_is "ch-mv-target (a view that the login may not detach)" 4 "grant DROP VIEW ON it_mx.copy" "${lim[@]}"
+  expect_eq "ch-mv-target (both views are on, nothing is loaded)" "2 0 2880" \
+    "$(ch_q $dst "SELECT count() FROM system.tables WHERE database IN ('it_mg', 'it_mx') AND engine = 'MaterializedView'") $(ch_q $dst "$rows" | tr '\t' ' ')"
+  # With these grants it may.
+  ch_q $dst "GRANT DROP VIEW ON it_mx.* TO it_mt_lim"
+  "${lim[@]}" 2>"$d/g.log"
+  ch_q $dst "DROP USER it_mt_lim"
+  mt_said "ch-mv-target (the view is off)" "detached materialized view it_mg.mv for the load: it writes to database it_mo" "$d/g.log"
+  mt_said "ch-mv-target (the view is on again)" "attached materialized view it_mg.mv again" "$d/g.log"
+  expect_eq "ch-mv-target (it_mo, then it_mg)" "1440 2880 0" "$(ch_q $dst "$rows, (SELECT count() FROM it_mx.copy)" | tr '\t' ' ')"
+  rc_is "ch-mv-target (verify names what is not in the dump)" 0 "$said" verify_ "$d/it_mg.zip.manifest.json" -un=default -pn="$CH_DST_TCP" --tls=disable
+  ch_q $dst "INSERT INTO it_mg.src VALUES ('2026-02-02 10:00:00', 1)"
+  expect_eq "ch-mv-target (one new row reaches the other databases once)" "1441 2881 1" "$(ch_q $dst "$rows, (SELECT count() FROM it_mx.copy)" | tr '\t' ' ')"
+  mt_drop it_mx it_mg it_mo
+
+  restore_ch_dst -s="$d/it_mo.sql"
+  restore_ch_dst -s="$d/it_mg.sql" -d="$d/it_mg.zip"
+  expect_eq "ch-mv-target (it_mg alone)" "1440 0" "$(ch_q $dst "$rows" | tr '\t' ' ')"
+  restore_ch_dst -d="$d/it_mo.zip"
+  expect_eq "ch-mv-target (it_mg, then it_mo)" "1440 2880" "$(ch_q $dst "$rows" | tr '\t' ' ')"
+  echo "ok   ch-mv-target (it_mg and it_mo in either order, and it_mg alone)"
+
+  dbdr_ch_src -db=it_mg --only=data -fmt=native --rebuild-mv-data -o="$d/gr.zip"
+  mt_drop it_mg it_mo; restore_ch_dst -s="$d/it_mo.sql"; restore_ch_dst -s="$d/it_mg.sql" -d="$d/gr.zip"
+  expect_eq "ch-mv-target (--rebuild-mv-data: the view fires into it_mo)" "1440 1440" "$(ch_q $dst "$rows" | tr '\t' ' ')"
+
+  # An archive made before the fix holds the target's rows under the
+  # view's name.
+  mt_zip "$d/it_mg.zip" "$d/go.zip" "e['it_mg/mv.native'] = zipfile.ZipFile('$d/it_mo.zip').read('it_mo/tgt.native')"
+  mt_drop it_mg it_mo; restore_ch_dst -s="$d/it_mo.sql"
+  rc_is "ch-mv-target (old rows of another database, --dry-run)" 4 "--exclude-table=mv" restore_ch_dst -s="$d/it_mg.sql" -d="$d/go.zip" --dry-run
+  rc_is "ch-mv-target (old rows of another database)" 4 "--exclude-table=mv" restore_ch_dst -s="$d/it_mg.sql" -d="$d/go.zip"
+  expect_eq "ch-mv-target (the refusal changed nothing)" 0 "$(ch_q $dst "SELECT count() FROM system.databases WHERE name = 'it_mg'")"
+  # What the refusal says to do.
+  restore_ch_dst -s="$d/it_mg.sql"; restore_ch_dst -d="$d/go.zip" --exclude-table=mv
+  expect_eq "ch-mv-target (the view left out)" "1440 0" "$(ch_q $dst "$rows" | tr '\t' ' ')"
+  python3 -c 'import sys, zipfile; sys.stdout.buffer.write(zipfile.ZipFile(sys.argv[1]).read("it_mg/mv.native"))' "$d/go.zip" |
+    docker exec -i $dst clickhouse-client --password "$PASSWORD" --query "INSERT INTO it_mo.tgt FORMAT Native"
+  expect_eq "ch-mv-target (its rows loaded by hand)" "1440 2880" "$(ch_q $dst "$rows" | tr '\t' ' ')"
+  echo "ok   ch-mv-target (old rows of another database, by hand)"
+  # An old archive in which that view has no rows is in nobody's way.
+  mt_zip "$d/it_mg.zip" "$d/ge.zip" "e['it_mg/mv.native'] = b''"
+  mt_drop it_mg it_mo; restore_ch_dst -s="$d/it_mo.sql" -d="$d/it_mo.zip"
+  rc_is "ch-mv-target (an old archive with no rows of the view, --dry-run)" 0 "dry run passed" restore_ch_dst -s="$d/it_mg.sql" -d="$d/ge.zip" --dry-run
+  restore_ch_dst -s="$d/it_mg.sql" -d="$d/ge.zip"
+  expect_eq "ch-mv-target (an old archive with no rows of the view)" "1440 2880" "$(ch_q $dst "$rows" | tr '\t' ' ')"
+  # A schema file with a clause that dbdr does not know.
+  mt_drop it_mg
+  sed 's/^CREATE MATERIALIZED VIEW it_mg.mv /&NEWCLAUSE 1 /' "$d/it_mg.sql" > "$d/new.sql"
+  local new="at the end of [CREATE MATERIALIZED VIEW it_mg.mv NEWCLAUSE]. Use a newer dbdr"
+  rc_is "ch-mv-target (an unknown clause in the schema file, --dry-run)" 4 "$new" restore_ch_dst -s="$d/new.sql" -d="$d/it_mg.zip" --dry-run
+  rc_is "ch-mv-target (an unknown clause in the schema file)" 4 "$new" restore_ch_dst -s="$d/new.sql" -d="$d/it_mg.zip"
+  expect_eq "ch-mv-target (that refusal changed nothing)" 0 "$(ch_q $dst "SELECT count() FROM system.databases WHERE name = 'it_mg'")"
+
+  # Column aliases, a schedule that is only DEPENDS ON, and a view that
+  # reads the hidden table of another one.
+  ch_fresh it_mg it_mo
+  ch_multi $src <<'SQL'
+CREATE TABLE it_mg.src (ts DateTime, v Int64) ENGINE = MergeTree ORDER BY ts;
+CREATE TABLE it_mg.a0 (h DateTime, v Int64) ENGINE = MergeTree ORDER BY h;
+CREATE TABLE it_mg.a1 AS it_mg.a0;
+CREATE TABLE it_mg.a2 AS it_mg.a0;
+CREATE MATERIALIZED VIEW it_mg.z_own (h, v) ENGINE = MergeTree ORDER BY h AS SELECT ts, v FROM it_mg.src;
+CREATE MATERIALIZED VIEW it_mg.z_to TO it_mg.a0 (h, v) AS SELECT ts, v FROM it_mg.src;
+CREATE MATERIALIZED VIEW it_mg.z_every REFRESH EVERY 1 YEAR TO it_mg.a1 AS SELECT ts AS h, v FROM it_mg.src;
+CREATE MATERIALIZED VIEW it_mg.z_depends REFRESH DEPENDS ON it_mg.z_every TO it_mg.a2 AS SELECT ts AS h, v FROM it_mg.src;
+INSERT INTO it_mg.src SELECT toDateTime('2026-01-01 00:00:00') + number, 1 FROM numbers(100);
+SQL
+  ch_q $src "SYSTEM REFRESH VIEW it_mg.z_every"; ch_q $src "SYSTEM WAIT VIEW it_mg.z_every"
+  for v in $(seq 60); do [ "$(ch_q $src "SELECT count() FROM it_mg.a2")" = 100 ] && break; sleep 0.5; done
+  dbdr_ch_src -db=it_mg --only=data -fmt=native --schema-output="$d/h.sql" -o="$d/h.zip"
+  mt_drop it_mg it_mo
+  restore_ch_dst -s="$d/h.sql" -d="$d/h.zip"
+  ch_q $dst "SYSTEM WAIT VIEW it_mg.z_every"; ch_q $dst "SYSTEM WAIT VIEW it_mg.z_depends"
+  want="100 100 100 100 100"
+  expect_eq "ch-mv-target (aliases and REFRESH DEPENDS ON)" "$want" \
+    "$(ch_q $dst "SELECT (SELECT count() FROM it_mg.src), (SELECT count() FROM it_mg.a0), (SELECT count() FROM it_mg.a1), (SELECT count() FROM it_mg.a2), (SELECT count() FROM it_mg.z_own)" | tr '\t' ' ')"
+  mt_drop it_mg; restore_ch_dst -s="$d/h.sql"
+  v="$(ch_q $dst "SELECT concat('.inner_id.', toString(uuid)) FROM system.tables WHERE database = 'it_mg' AND name = 'z_own'")"
+  ch_q $dst "CREATE DATABASE it_mo"; ch_q $dst "CREATE TABLE it_mo.t (h DateTime) ENGINE = MergeTree ORDER BY h"
+  ch_q $dst "INSERT INTO it_mo.t SELECT toDateTime('2026-01-01 00:00:00') + number FROM numbers(100)"
+  ch_q $dst "CREATE MATERIALIZED VIEW it_mg.y TO it_mo.t AS SELECT h FROM it_mg.\`$v\`"
+  restore_ch_dst -d="$d/h.zip" 2>"$d/h.log"
+  mt_said "ch-mv-target (a view that reads a hidden table is off)" "detached materialized view it_mg.y for the load: it writes to database it_mo" "$d/h.log"
+  expect_eq "ch-mv-target (a view that reads a hidden table adds nothing)" "100 100" "$(ch_q $dst "SELECT (SELECT count() FROM it_mg.z_own), (SELECT count() FROM it_mo.t)" | tr '\t' ' ')"
+  echo "ok   ch-mv-target (aliases, REFRESH DEPENDS ON, a reader of a hidden table)"
+  for db in it_mt it_mg it_mo; do ch_q $src "DROP DATABASE IF EXISTS $db SYNC"; mt_drop $db; done
+
+  # What dbdr reads in a statement is what this server says of the view.
+  if [ "$(ch_q $src "SELECT count() FROM system.columns WHERE database = 'system' AND table = 'tables' AND name = 'target_table'")" = 0 ]; then
+    echo "skip ch-mv-target (dbdr's reading and the server's): the server has no system.tables.target_table"; return 0
+  fi
+  local kept="$ROOT/internal/dumper/clickhouse/testdata/views/26.10.jsonl"
+  ch_fresh z zo; ch_q $src 'DROP USER IF EXISTS `ann to bob`'
+  { cat <<'SQL'
+CREATE USER `ann to bob` IDENTIFIED WITH no_password;
+GRANT CREATE TABLE, INSERT, SELECT ON z.* TO `ann to bob`;
+CREATE TABLE z.src (ts DateTime, `to` UInt32, v Int64) ENGINE = MergeTree ORDER BY ts SETTINGS enable_block_number_column = 1, enable_block_offset_column = 1;
+CREATE TABLE zo.tgt (h DateTime, v Int64) ENGINE = MergeTree ORDER BY h;
+SQL
+    python3 - "$kept" <<'PY'
+import json, sys
+views = [json.loads(l) for l in open(sys.argv[1])]
+for t in sorted({v["target_table"] for v in views if v.get("target_database") == "z"}):
+    print("CREATE TABLE z.`" + t.replace("\\", "\\\\").replace("`", "\\`") + "` AS zo.tgt;")
+for v in views: print(v["create_table_query"] + ";")
+PY
+  } > "$d/zoo.sql"
+  ch_multi $src < "$d/zoo.sql"
+  ch_q $src "SELECT name, create_table_query, if(startsWith(t.target_table, '.inner'), '', t.target_database) AS target_database, if(startsWith(t.target_table, '.inner'), '', t.target_table) AS target_table FROM system.tables AS t WHERE database = 'z' AND engine = 'MaterializedView' FORMAT JSONEachRow" > "$d/zoo.jsonl"
+  expect_eq "ch-mv-target (views to compare)" "$(wc -l < "$kept" | tr -d ' ')" "$(wc -l < "$d/zoo.jsonl" | tr -d ' ')"
+  (cd "$ROOT" && DBDR_TEST_VIEWS="$d/zoo.jsonl" go test -count=1 -run '^TestReadView_ThisServer$' ./internal/dumper/clickhouse) >"$d/zoo.log" 2>&1 || { cat "$d/zoo.log" >&2; return 1; }
+  echo "ok   ch-mv-target (dbdr reads every view as the server's target_table has it)"
+  for db in z zo; do ch_q $src "DROP DATABASE $db SYNC"; done; ch_q $src 'DROP USER `ann to bob`'
 }
 
 # Bug 0015: --database is honoured or refused, a table that holds rows is
