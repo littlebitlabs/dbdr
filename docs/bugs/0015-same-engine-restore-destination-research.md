@@ -1,14 +1,14 @@
 # 0015 — A same-engine restore ignores `--database` and appends to existing rows (research)
 
-Prompted by Commotion's item D7, reported on 2026-12-24 from reading
+Prompted by a user's item D7, reported on 2026-12-24 from reading
 dbdr v0.10.1. The findings were read from the code at `31d59a8` and then reproduced
-on 2026-12-24 against ClickHouse 26.10.39.10; see "Reproduction" below. One of Commotion's three claims does not match the
+on 2026-12-24 against ClickHouse 26.10.39.10; see "Reproduction" below. One of the reporter's three claims does not match the
 code and is corrected under "Not a bug in the code".
 
 ## Symptom
 
-- `dbdr restore -db=commotion_test --data=backup.zip` loads into the
-  database the dump was taken from, not into `commotion_test`. The flag
+- `dbdr restore -db=shop_test --data=backup.zip` loads into the
+  database the dump was taken from, not into `shop_test`. The flag
   is accepted and ignored.
 - Loading into a table that already has rows adds to them. The restore
   reports success.
@@ -40,7 +40,7 @@ enforce it.
 
 ## Not a bug in the code
 
-Commotion wrote that a schema file drops the views it names "even
+The reporter wrote that a schema file drops the views it names "even
 without `--add-drop-statement`". The code does not do that:
 
 - ClickHouse writes the view-drop preamble only when

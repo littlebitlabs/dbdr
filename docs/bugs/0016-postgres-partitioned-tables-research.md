@@ -1,6 +1,6 @@
 # 0016 — A partitioned Postgres table is dumped twice and restored unpartitioned (research)
 
-Reported by Commotion on 2026-12-24 (their item D24), from a run
+Reported by a user on 2026-12-24 (their item D24), from a run
 against PostgreSQL 18 with dbdr v0.10.1. Reproduced here on 2026-12-24 with dbdr built from `31d59a8`, against
 PostgreSQL 18.7; see "Reproduction" below.
 

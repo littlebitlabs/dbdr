@@ -1,6 +1,6 @@
 # 0011 — A native fetch trusts HTTP 200, and retries failures the server reported (research)
 
-Reported by Commotion on 2026-12-24 (their items D3 and D27), from runs
+Reported by a user on 2026-12-24 (their items D3 and D27), from runs
 against ClickHouse 26.10.4 with dbdr v0.10.1. Reproduced here on 2026-12-24 with dbdr built from `31d59a8`, against
 ClickHouse 26.10.39.10 and PostgreSQL 18.7; see "Reproduction" below.
 
@@ -58,13 +58,13 @@ contain it would be retried too.
   closing the connection, so a failed query and a finished one end the
   same way. nginx does this unless `proxy_http_version 1.1` is set.
   dbdr then sees a complete 200 response and writes the truncated
-  range, with the error text after it, into the archive. Commotion
+  range, with the error text after it, into the archive. The reporter
   listed this as possible but not run; it is reproduced below.
 - Restore is the only backstop today, and it comes too late: the
   backup was reported good and is found to be unusable when it is
   needed. In the run below the restore did fail, on the error text. A
   Native entry cut in the middle of a block fails with
-  `CANNOT_READ_ALL_DATA` (Commotion, run). A body cut on a block
+  `CANNOT_READ_ALL_DATA` (the reporter, run). A body cut on a block
   boundary with no error text, as a proxy timeout would produce, has
   nothing for the restore to trip on.
 
@@ -77,7 +77,7 @@ misleading message.
 
 ## Note for the design
 
-Commotion found that `wait_end_of_query=1` turns the failure into an
+The reporter found that `wait_end_of_query=1` turns the failure into an
 HTTP 500 with the error text, and that `X-ClickHouse-Summary` cannot be
 used for a row check because it is sent at the start and showed
 `result_rows: 0`. `wait_end_of_query=1` makes the server buffer the
@@ -99,4 +99,4 @@ Restoring that archive failed with `clickhouse http 400 ... While
 executing Native` and loaded 0 rows.
 
 With `wait_end_of_query=1` added to the URL, the same query by `curl`
-answered `HTTP 500` with a 173-byte body, as Commotion found.
+answered `HTTP 500` with a 173-byte body, as the reporter found.

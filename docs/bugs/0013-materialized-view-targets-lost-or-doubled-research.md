@@ -1,12 +1,12 @@
 # 0013 — Materialized-view target tables restore short by default, and doubled with `--dump-mv-data` (research)
 
-Reported by Commotion on 2026-12-24 (their item D1), from runs against
+Reported by a user on 2026-12-24 (their item D1), from runs against
 ClickHouse 26.10.4 with dbdr v0.10.1. Reproduced here on 2026-12-24 with dbdr built from `31d59a8`, against
 ClickHouse 26.10.39.10 and PostgreSQL 18.7; see "Reproduction" below.
 
 ## Symptom
 
-Commotion's store keeps detailed tables for 1 to 7 days and rollup
+The reporter's store keeps detailed tables for 1 to 7 days and rollup
 tables, filled by materialized views, for up to about 3 years.
 
 - **Default flags:** 16 of 40 tables came back short, with exit status
@@ -50,7 +50,7 @@ true for the native format.
 - With default flags: SQL and native formats both.
 - With `--dump-mv-data`: the native format only. The SQL format
   replayed through `dbdr restore` came back exact.
-- Commotion's workaround, which restored every table exactly: restore
+- The reporter's workaround, which restored every table exactly: restore
   the schema, `DETACH VIEW ... PERMANENTLY` each view, restore the
   data, `ATTACH TABLE` each view.
 

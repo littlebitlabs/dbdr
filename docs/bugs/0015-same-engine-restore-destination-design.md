@@ -16,12 +16,12 @@ Four small fixes. Parts 1 and 2 each have a choice for you.
 
 Alternative: refuse `--database` in both cases. That is the smaller
 change, but the first case is safe, is what the help text already
-promises, and gives Commotion a test restore beside live data as soon
+promises, and gives the reporter a test restore beside live data as soon
 as the schema exists there.
 
 Rewriting the name inside `schema.sql` is not proposed here. It means
 editing SQL text, including view definitions that name other tables,
-and belongs with Commotion's D7 as a feature.
+and belongs with the reporter's D7 as a feature.
 
 ## Fix, part 2: a table that already has rows is not loaded into silently
 

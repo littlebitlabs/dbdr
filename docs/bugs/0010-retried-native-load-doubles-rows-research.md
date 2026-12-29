@@ -1,6 +1,6 @@
 # 0010 — A retried native load stores the rows twice (research)
 
-Reported by Commotion on 2026-12-24 (their item D2), from a run against
+Reported by a user on 2026-12-24 (their item D2), from a run against
 ClickHouse 26.10.4 with dbdr v0.10.1. Reproduced here on 2026-12-24 with dbdr built from `31d59a8`, against
 ClickHouse 26.10.39.10 and PostgreSQL 18.7; see "Reproduction" below.
 
@@ -43,7 +43,7 @@ and a clean load look the same (`cmd/dbdr/restore.go:182-188`).
   load balancers with idle timeouts make this more likely for large
   tables, which take longest to acknowledge.
 - **A connection cut in the middle of a load also doubles rows.**
-  Commotion expected the server to abort the whole insert (from
+  The reporter expected the server to abort the whole insert (from
   reading). It does not: the server keeps the blocks it had already
   stored. A 6,000,000-row load cut after 100 MB of 170 MB left
   2,129,920 rows in the table, and the retry added all 6,000,000 on

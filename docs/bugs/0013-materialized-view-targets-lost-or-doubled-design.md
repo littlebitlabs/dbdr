@@ -92,7 +92,7 @@ Part 1 is needed for either option.
   one, each holding history the source no longer has. Dump and restore
   natively. All three tables must match the source on count and on a
   hash of `toString(tuple(*))`, and one row inserted afterwards must
-  reach each rollup once. This is Commotion's own acceptance test.
+  reach each rollup once. This is the reporter's own acceptance test.
 - **By hand:** the three rows of the research note's reproduction
   table.
 

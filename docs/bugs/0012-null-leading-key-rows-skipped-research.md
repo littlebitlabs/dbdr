@@ -1,6 +1,6 @@
 # 0012 — Chunked dumps skip rows whose leading key is NULL (research)
 
-Reported by Commotion on 2026-12-24 (their item D5), from a run against
+Reported by a user on 2026-12-24 (their item D5), from a run against
 ClickHouse 26.10.4 with dbdr v0.10.1. Reproduced here on 2026-12-24 with dbdr built from `31d59a8`, against
 ClickHouse 26.10.39.10 and PostgreSQL 18.7; see "Reproduction" below.
 
@@ -67,7 +67,7 @@ ClickHouse and ordinary on Postgres.
 
 ## A related trap for testing
 
-Commotion's first check missed this loss: `sum(cityHash64(*))` ignores
+The reporter's first check missed this loss: `sum(cityHash64(*))` ignores
 any row containing a NULL, so 300,000 rows and the surviving 270,000
 gave the same checksum. A test for this bug must compare row counts, or
 hash `toString(tuple(*))`.

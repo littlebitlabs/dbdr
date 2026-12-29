@@ -1,6 +1,6 @@
 # 0014 — A native dump holds a whole range, or a whole table, in memory (research)
 
-Reported by Commotion on 2026-12-24 (their item D4), from runs against
+Reported by a user on 2026-12-24 (their item D4), from runs against
 ClickHouse 26.10.4 with dbdr v0.10.1 on a 2 CPU, 4 GiB VM. Reproduced here on 2026-12-24 with dbdr built from `31d59a8`, against
 ClickHouse 26.10.39.10 and PostgreSQL 18.7; see "Reproduction" below.
 
@@ -19,7 +19,7 @@ is the dbdr process's `VmHWM`.
 | UInt64 | 300,000 | 10,000 | 71 MB | chunked |
 
 With a text key, memory is about 3.5 times the table's size and
-`--fetch-batch-size` has no effect. In Commotion's store, 22 of the 37
+`--fetch-batch-size` has no effect. In the reporter's store, 22 of the 37
 tables dbdr tried to chunk are keyed by text, among them the largest.
 
 ## Root cause
@@ -41,7 +41,7 @@ uncompressed size, and more while the buffer grows by reallocating.
 2. *Few distinct values.* Equal boundaries are merged
    (`native.go:243-245`), and all rows sharing one leading value land in
    one range whatever the batch size. Reproduced with 2 distinct
-   values; Commotion's `UInt8` key with 20 values did chunk at this
+   values; the reporter's `UInt8` key with 20 values did chunk at this
    size.
 3. *The range cap.* A table is never split into more than 256 ranges
    (`native.go:29`), so past 256 batches each range grows with the

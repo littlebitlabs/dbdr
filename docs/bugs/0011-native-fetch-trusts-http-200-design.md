@@ -89,7 +89,7 @@ ClickHouse, for example on its own timeout, and then ends the body
 cleanly towards dbdr, still produces a short archive that looks
 complete. Nothing in the HTTP exchange can reveal it once the proxy has
 re-framed the body. Closing this needs the dump to record a row count
-per table and the restore to check it, which is Commotion's manifest
+per table and the restore to check it, which is the reporter's manifest
 request (D6) and is feature work. I propose to ship this fix without
 it and say so in Volume II, Chapter 5.
 

@@ -83,9 +83,9 @@ they stay in the portable dump, and their parent is read with `ONLY`.
 
 - Partition-level settings that `pg_dump` carries and dbdr still does
   not (tablespaces, storage parameters, ownership, grants). Those are
-  part of Commotion's D9.
+  part of the reporter's D9.
 - `scripts/integration.sh` defaults to PostgreSQL 17.10. This case is
-  written to pass on 17 and 18; moving the default to 18 is Commotion's
+  written to pass on 17 and 18; moving the default to 18 is the reporter's
   D18 and is not part of this fix.
 
 ## As implemented (2026-12-24)

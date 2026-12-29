@@ -71,7 +71,7 @@ not needed to bound memory. I suggest it as a feature after these bugs.
   integration case measures the process, but `/usr/bin/time` reports
   peak memory differently on macOS and Linux, so the script handles
   both.
-- Commotion's acceptance figure is a 10 GB table under 256 MB. The
+- The reporter's acceptance figure is a 10 GB table under 256 MB. The
   integration case uses 285 MiB tables to keep the suite short. One
   10 GB run by hand before release is the check for the full figure.
 

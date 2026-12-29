@@ -32,13 +32,13 @@ tested). Each bug also has a GitHub issue.
 | 23 | [#48](https://github.com/littlebitlabs/dbdr/issues/48) | The table a materialized view writes to is misread: its rows are left out of the dump, or loaded twice | fixed (v0.23.1) | [research](0023-view-target-misread-research.md) | [design](0023-view-target-misread-design.md) |
 | 24 | [#49](https://github.com/littlebitlabs/dbdr/issues/49) | v0.21.1: a portable restore from `./<file>` without `--schema` loads large tables twice | fixed (v0.21.2) | [research](0024-portable-file-loaded-twice-research.md) | [design](0024-portable-file-loaded-twice-design.md) |
 | 25 | [#50](https://github.com/littlebitlabs/dbdr/issues/50) | ClickHouse: a restore doubles, replaces or sends out rows around materialized views, and a dump does not say what it leaves out | fixed (v0.24.1) | [research](0025-views-on-restore-research.md) | [design](0025-views-on-restore-design.md) |
-| 26 | - | Dumps leave something out, or change it, without a word: ClickHouse values in SQL, PostgreSQL comments, constraints, sequence values and more, tables with one name | fixed (v0.24.1) | [research](0026-silent-omissions-research.md) | [design](0026-silent-omissions-design.md) |
-| 27 | - | The portable format changes dates, times and arrays of arrays without a message | fixed (v0.24.1) | [research](0027-portable-values-research.md) | [design](0027-portable-values-design.md) |
-| 28 | - | Dumps that exit 0 and cannot be restored (`bytea`, arrays, `NOT VALID`), and `MATERIALIZED` columns that are computed anew | fixed (v0.24.1) | [research](0028-unrestorable-dumps-research.md) | [design](0028-unrestorable-dumps-design.md) |
+| 26 | [#54](https://github.com/littlebitlabs/dbdr/issues/54) | Dumps leave something out, or change it, without a word: ClickHouse values in SQL, PostgreSQL comments, constraints, sequence values and more, tables with one name | fixed (v0.24.1) | [research](0026-silent-omissions-research.md) | [design](0026-silent-omissions-design.md) |
+| 27 | [#55](https://github.com/littlebitlabs/dbdr/issues/55) | The portable format changes dates, times and arrays of arrays without a message | fixed (v0.24.1) | [research](0027-portable-values-research.md) | [design](0027-portable-values-design.md) |
+| 28 | [#56](https://github.com/littlebitlabs/dbdr/issues/56) | Dumps that exit 0 and cannot be restored (`bytea`, arrays, `NOT VALID`), and `MATERIALIZED` columns that are computed anew | fixed (v0.24.1) | [research](0028-unrestorable-dumps-research.md) | [design](0028-unrestorable-dumps-design.md) |
 | 29 | none before the release | Security: a table's or column's name can put its own SQL into a dump, which runs when the dump is replayed; names with a backslash lose rows | fixed (v0.23.2) | [research](0029-name-quoting-research.md) | [design](0029-name-quoting-design.md) |
 | 30 | [#51](https://github.com/littlebitlabs/dbdr/issues/51), [#53](https://github.com/littlebitlabs/dbdr/issues/53) | A ClickHouse dump with `--format=sql` leaves out rows that share a sorting key; `native` and `portable` hold some rows twice | fixed (v0.23.2) | [research](0030-sql-dump-skips-duplicate-keys-research.md) | [design](0030-sql-dump-skips-duplicate-keys-design.md) |
 | 31 | [#52](https://github.com/littlebitlabs/dbdr/issues/52) | A portable dump of PostgreSQL changes `numeric` values of 20 digits and more | fixed (v0.23.2) | [research](0031-portable-decimals-inexact-research.md) | [design](0031-portable-decimals-inexact-design.md) |
-| 32 | - | PostgreSQL: a schema dump also writes the views and tables of an extension, such as `pg_stat_statements`, and cannot be restored | fixed (v0.24.1) | [research](0032-extension-objects-research.md) | [design](0032-extension-objects-design.md) |
+| 32 | [#57](https://github.com/littlebitlabs/dbdr/issues/57) | PostgreSQL: a schema dump also writes the views and tables of an extension, such as `pg_stat_statements`, and cannot be restored | fixed (v0.24.1) | [research](0032-extension-objects-research.md) | [design](0032-extension-objects-design.md) |
 
 Bugs 1 to 4 were found on 2026-11-27, while every transcript in the
 `book/` was checked against real ClickHouse 26.6 and Postgres 16
@@ -46,7 +46,7 @@ servers loaded with `book/volume-1-inside-dbdr/shop-database.sql`. Bug
 5 was found on 2026-11-28, while checking the fix for bug 1. Bugs 6
 to 8 were found the same day, while writing Volume II of the book. Bug
 9 was found on 2026-12-03, while adding a `govulncheck` job to CI.
-Bugs 10 to 16 were reported by Commotion on 2026-12-24, from runs of
+Bugs 10 to 16 were reported by a user on 2026-12-24, from runs of
 v0.10.1 against ClickHouse 26.10.4 and PostgreSQL 18. All seven were
 reproduced the same day against ClickHouse 26.10.39.10 and PostgreSQL
 18.7.
