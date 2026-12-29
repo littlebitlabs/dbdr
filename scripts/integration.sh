@@ -5908,7 +5908,12 @@ lc_rows() { pg_q $IT_NAME-pg-dst it_lc "SET statement_timeout = 5000; SELECT cou
 lc_schema() { lc_new; LC_PORT=$PG_DST lc_pg -s="$LC/s.sql"; }
 lc_cut() { start_proxy "$PG_DST" cut-client "${1:-10000000}" -on="${2:-from stdin}" "${@:3}"; }
 lc_ended() { docker logs $IT_NAME-pg-dst 2>&1 | grep -c "terminating connection due to administrator command" || true; }
-lc_left() { pg_q $IT_NAME-pg-dst postgres "SELECT count(*) FROM pg_stat_activity WHERE datname = 'it_lc' AND pid <> pg_backend_pid()"; }
+lc_left() { # clients that stay: not autovacuum, nor one that is just going
+  local n i; for i in $(seq 50); do
+    n="$(pg_q $IT_NAME-pg-dst postgres "SELECT count(*) FROM pg_stat_activity WHERE datname = 'it_lc' AND backend_type = 'client backend' AND pid <> pg_backend_pid()")"
+    [ "$n" = 0 ] && break; sleep 0.2
+  done; echo "$n"
+}
 # lc_run <label> <exit status> <text> <most seconds> <command...>
 lc_run() {
   local label="$1" want="$2" needle="$3" most="$4" t0=$SECONDS pid rc=0; shift 4
