@@ -469,6 +469,13 @@ func (r *Run) Tables(database string) []Table {
 	return append([]Table(nil), r.database(database).Tables...)
 }
 
+// NeedsVersion records that a file of the dump has format version v.
+func (r *Run) NeedsVersion(v int) {
+	if r != nil {
+		r.FormatVersion = max(r.FormatVersion, v)
+	}
+}
+
 // AddFile records a file the dump wrote. It is hashed by Finish.
 func (r *Run) AddFile(path string) {
 	if r != nil && path != "" {

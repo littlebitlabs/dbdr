@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/littlebitlabs/dbdr/internal/compress"
 	"github.com/littlebitlabs/dbdr/internal/config"
 	"github.com/littlebitlabs/dbdr/internal/dumper"
 	"github.com/littlebitlabs/dbdr/internal/envelope"
@@ -461,6 +462,11 @@ func dumpPortableData(ctx context.Context, d dumper.Dumper, cfg *config.Config) 
 	overallStart := time.Now()
 	totalFiles := 0
 	base := cfg.Output
+	if len(cfg.Databases) > 1 {
+		for _, dbName := range cfg.Databases {
+			cfg.PortableGroups = append(cfg.PortableGroups, compress.EnsureExt(perDatabasePath(base, dbName), ".dbdata"))
+		}
+	}
 
 	for _, dbName := range cfg.Databases {
 		if skipFinished(cfg, dbName) {

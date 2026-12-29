@@ -8,6 +8,8 @@ import (
 
 	"github.com/littlebitlabs/dbdr/internal/envelope"
 	"github.com/littlebitlabs/dbdr/internal/exitcode"
+	"github.com/littlebitlabs/dbdr/internal/portable"
+	"github.com/littlebitlabs/dbdr/internal/schema"
 	"github.com/littlebitlabs/dbdr/internal/store"
 )
 
@@ -18,7 +20,14 @@ import (
 type dumpFiles struct {
 	key  *envelope.PrivateKey // --decrypt-key, or nil
 	open map[string]*dumpFile
-	rows []string // the .dbdata files to load, once checkFormatVersions has located them
+
+	// Of a portable dump, set by checkFormatVersions: the .dbdata files to
+	// load, their highest format version, the tables the manifest lists
+	// (nil without one), and which table a section is of.
+	rows    []string
+	version int
+	known   []schema.Table
+	resolve portable.Resolver
 }
 
 // dumpFile is the plain content of one file of a dump.

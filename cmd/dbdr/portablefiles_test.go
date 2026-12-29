@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/littlebitlabs/dbdr/internal/exitcode"
+	"github.com/littlebitlabs/dbdr/internal/formatver"
 	"github.com/littlebitlabs/dbdr/internal/portable"
 	"github.com/littlebitlabs/dbdr/internal/report"
 	"github.com/littlebitlabs/dbdr/internal/schema"
@@ -25,8 +26,14 @@ import (
 // rowsFile is a .dbdata file with an empty section for each table.
 func rowsFile(t *testing.T, tables ...string) []byte {
 	t.Helper()
+	return rowsFileOf(t, formatver.Current, tables...)
+}
+
+func rowsFileOf(t *testing.T, version int, tables ...string) []byte {
+	t.Helper()
 	var b bytes.Buffer
 	w := portable.NewWriter(&b)
+	w.SetVersion(version)
 	for _, n := range tables {
 		if err := w.WriteTable(n, []schema.Column{{Name: "id", Type: schema.Type{Kind: schema.KindInt, Width: 64}}}); err != nil {
 			t.Fatal(err)

@@ -1,0 +1,45 @@
+{
+  "manifest_version": 1,
+  "dbdr_version": "v0.20.2",
+  "dump_id": "c612570798613a74cfdaa92b3afd0f05",
+  "engine": "postgres",
+  "server_version": "17.10",
+  "format": "portable",
+  "format_version": 1,
+  "only": "data",
+  "started": "2026-12-29T13:48:38.260349Z",
+  "finished": "2026-12-29T13:48:38.312627Z",
+  "databases": [
+    {
+      "name": "twice",
+      "tables": [
+        {
+          "name": "audit.t",
+          "rows": 5,
+          "rows_exact": true,
+          "bytes": 139,
+          "duration_ms": 1
+        },
+        {
+          "name": "public.t",
+          "rows": 6,
+          "rows_exact": true,
+          "bytes": 151,
+          "duration_ms": 0
+        }
+      ]
+    }
+  ],
+  "files": [
+    {
+      "path": "twice.dbschema",
+      "bytes": 923,
+      "sha256": "5fde63c87ef615e70d93ecf3f4ca79fc329fafd219e8910d24596f1e09a6d1df"
+    },
+    {
+      "path": "twice.dbdata",
+      "bytes": 291,
+      "sha256": "1b27169d4bfb5f0f4d420c8f6e63ee345a2fe6228a4e036397f6ab5f749b7407"
+    }
+  ]
+}

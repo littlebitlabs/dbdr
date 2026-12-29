@@ -121,12 +121,13 @@ materialized view reads from, gets one attempt.
 ## Loading portable data
 
 A portable data dump may be several files: the base `.dbdata`, plus one
-`<base>_<table>.dbdata` for every table that was too big to group.
+`<base>_<table>.dbdata` for every table that was too big to group. `<table>`
+is a section's name, with the schema or without (Chapter 6).
 `discoverPortableDataFiles` finds them:
 
 1. If the base file exists, it comes first.
 2. If a `.dbschema` was given, it looks for `<base>_<table>.dbdata` for
-   each table the schema names. This is exact.
+   each table the schema names, in both spellings. This is exact.
 3. Otherwise it globs `<base>_*.dbdata`. This is a best guess.
 
 Names say what is there, not what should be. A file lost on the way
@@ -142,7 +143,9 @@ server is connected to:
    empty table too, so a table with neither has lost its data.
 3. With neither, there is nothing to compare with, and a note says so.
 
-The check, the dry run and the load all use this one result.
+The check, the dry run and the load all use this one result. It also says
+which schema each section is of, and `checkNamesFor` uses that to refuse a
+restore into ClickHouse in which two tables would become one.
 
 Each file goes to `LoadPortableData`, which reads table headers and
 rows from the stream and streams them into the destination's bulk

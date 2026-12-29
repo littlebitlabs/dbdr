@@ -115,6 +115,15 @@ type Config struct {
 	// nothing.
 	Report *report.Run
 
+	// PortableGroups are the grouped files of all databases of a portable
+	// dump, none of which may be the file of a single table.
+	PortableGroups []string
+
+	// PortableTable says which table a section of a portable data file is
+	// of: version is the file's format version, section the name in it.
+	// The schema is "" if nothing says it. nil goes by the section alone.
+	PortableTable func(version int, section string) (schemaName, table string, err error)
+
 	// ResumeFile is --resume; Resume is the state kept in it, set up once
 	// the databases are known. nil for a dump that cannot be resumed.
 	ResumeFile string

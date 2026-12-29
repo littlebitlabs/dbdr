@@ -271,7 +271,7 @@ recorded size, with the recorded SHA-256. It needs no server.
 | `.zip` (increment) | as above, for the tables and partitions that changed, and `<db>/increment.json` (A.3b) | the same |
 | `.dbschema` | the schema IR as JSON (A.9) | `dbdr_portable_<ts>.dbschema` |
 | `.dbdata` | portable rows (A.10); small tables grouped | `dbdr_portable_<ts>.dbdata` |
-| `<base>_<table>.dbdata` | one large table's rows | next to the base file |
+| `<base>_<table>.dbdata` | one large table's rows; `<table>` is the section's name (A.10) | next to the base file |
 | `<name>.enc` | any of the above, encrypted (A.2b) | added to the file's name after every other extension |
 | `<output>.manifest.json` | the record of the dump: versions, tables with rows, bytes and duration, what was left out, files with size and SHA-256; mode 0600 | beside the output, written last; never encrypted, but in an encrypted dump its table checksums are (`sealed_checksums`), and `encryption` lists the key ids. A dump that was resumed has `resumed`, and on Postgres `not_one_moment` for each database read in several snapshots |
 
@@ -364,9 +364,18 @@ str    := uvarint:len byte{len}
 A stream written by v0.12 or earlier has no header and starts with a
 table's `0x01` or the final `0x00`; neither is `D`, so one byte tells a
 reader which it has. `dbdr restore` refuses a `format_version` greater
-than the one it knows (1) before it connects to the server. The native
+than the newest it knows (3) before it connects to the server. The native
 archive carries the same two values as its zip comment, and the
 `.dbschema` as two JSON fields.
+
+The `name` of a table is, by format version:
+
+| `format_version` | `name` | Written for |
+|---|---|---|
+| none, 1 | the table's name, as it is | ClickHouse, and PostgreSQL if every table is in `public` |
+| 3 | `schema.table`, or `table` from ClickHouse, with `%` `.` `/` `\` inside a part written `%25` `%2E` `%2F` `%5C` | PostgreSQL if a table is elsewhere or its name has one of the four; ClickHouse if a table's name has a `/` or `\` |
+
+Version 2 is the native archive of an increment, never a `.dbdata` file.
 
 ## A.11 Type mapping
 

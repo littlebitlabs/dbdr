@@ -14,8 +14,9 @@ import (
 	"fmt"
 )
 
-// Current is the format version this dbdr writes: one number for all
-// three formats (the native archive, .dbschema and .dbdata).
+// Current is the format version this dbdr writes, unless a dump needs one
+// of those below: one number for all three formats (the native archive,
+// .dbschema and .dbdata).
 const Current = 1
 
 // Increment is the format version of the archive of an incremental dump
@@ -23,8 +24,14 @@ const Current = 1
 // held whole tables.
 const Increment = 2
 
+// QualifiedNames is the format version of a portable dump that names its
+// tables with their schema (bug 0021). A dbdr that knows only Current
+// would load a table's rows into another one of the same name. A dump
+// that does not need it stays Current; see portable.VersionFor.
+const QualifiedNames = 3
+
 // newest is the highest version this dbdr reads.
-const newest = Increment
+const newest = QualifiedNames
 
 // Writer is the dbdr version recorded beside the format version. main
 // sets it at startup; it is information for a person, never checked.

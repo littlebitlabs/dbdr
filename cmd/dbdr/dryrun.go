@@ -254,14 +254,12 @@ func restorePlans(rargs *restoreArgs, files *dumpFiles, schemaStmts []string, po
 		if portableDB == nil {
 			// No schema file says which tables the data is for; the
 			// data files name them.
-			names, err := files.portableTables(files.rows, rargs.DataPath)
+			in, err := files.portableTables(files.rows, rargs.DataPath)
 			if err != nil {
 				return nil, err
 			}
-			for _, n := range names {
-				if rargs.Tables.Keep(n) {
-					p.Tables = append(p.Tables, portableTableName(schema.Table{Name: n}, rargs.DatabaseType))
-				}
+			for _, t := range keptTables(rargs.Tables, in) {
+				p.Tables = append(p.Tables, portableTableName(t, rargs.DatabaseType))
 			}
 		}
 		for _, path := range files.rows {
@@ -311,12 +309,12 @@ func restorePlans(rargs *restoreArgs, files *dumpFiles, schemaStmts []string, po
 	return plans, nil
 }
 
-// portableTables reads the table names out of portable data
-// files. The grouped file (dataPath itself) holds many small tables and
-// is read through; a file of its own holds one large table, named at
-// its start, and is not read past that.
-func (fs *dumpFiles) portableTables(paths []string, dataPath string) ([]string, error) {
-	var names []string
+// portableTables reads which tables are in portable data files. The
+// grouped file (dataPath itself) holds many small tables and is read
+// through; a file of its own holds one large table, named at its start,
+// and is not read past that.
+func (fs *dumpFiles) portableTables(paths []string, dataPath string) ([]schema.Table, error) {
+	var tables []schema.Table
 	for _, path := range paths {
 		f, err := fs.get(path)
 		if err != nil {
@@ -324,23 +322,23 @@ func (fs *dumpFiles) portableTables(paths []string, dataPath string) ([]string, 
 		}
 		pr := portable.NewReader(f.reader())
 		for {
-			name, cols, ok, err := pr.NextTable()
+			t, ok, err := pr.NextNamed(fs.resolve)
 			if err != nil {
 				return nil, fmt.Errorf("read %s: %w", path, err)
 			}
 			if !ok {
 				break
 			}
-			names = append(names, name)
+			tables = append(tables, t)
 			if path != dataPath {
 				break
 			}
-			if err := pr.SkipTable(cols); err != nil {
+			if err := pr.SkipTable(t.Columns); err != nil {
 				return nil, fmt.Errorf("read %s: %w", path, err)
 			}
 		}
 	}
-	return names, nil
+	return tables, nil
 }
 
 // portableTableName spells a portable table as the destination names it.

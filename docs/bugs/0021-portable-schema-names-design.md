@@ -2,8 +2,8 @@
 
 Research: [0021 research](0021-portable-schema-names-research.md).
 Issue: [#46](https://github.com/littlebitlabs/dbdr/issues/46).
-**Not approved yet; nothing is implemented.** Four decisions for the
-reviewer are marked below.
+**Approved on 2026-12-29** with the recommended option for each of the four
+decisions below; see "As implemented" at the end.
 
 ## Fix, part 1: the dump writes the whole name
 
@@ -220,3 +220,49 @@ the unit test of `RowFiles` covers it; on macOS it is step 1 with tables
 - Release note: dumps with same-named large tables in two schemas, made
   by any earlier version, have lost rows and should be taken again; new
   dumps with a table outside `public` need this version to restore.
+
+## As implemented
+
+As designed, except:
+
+- **Decision 4, the exit status.** The design says 5, but that is
+  "the connection broke", on which a script would try again. The dump
+  fails with status 1, an error of no more specific class.
+- **The same guard covers several databases in one dump.** The table `b_c`
+  of database `a` and the table `c` of database `a_b` have the same file
+  name. The second no longer empties the first; the dump fails and says to
+  dump the databases apart. So does a large table `eu` of `shop` beside a
+  database `shop_eu`, whose grouped file would have that name. A dump with
+  such a pair that an earlier version made is still restored wrongly: `eu`
+  is left out of `shop`, or loaded into `shop_eu`.
+- **A resumed dump keeps to one kind of name.** If a table was created or
+  dropped in between that would change it, the dump is refused, exit 4.
+- **Which table a file holds is read from the file**, not from its name:
+  `d_x.y.dbdata` is the table `y` of schema `x` in version 3, and in version
+  1 a table called `x.y`.
+- **Files of both kinds, with neither a manifest nor `--schema`,** are two
+  dumps, and are refused.
+- **Where a version 1 name is looked up.** In the manifest first and then
+  in `--schema`, not the other way round. The manifest lists the tables
+  whose rows were dumped, so it can still decide if the schema file has a
+  name twice and only one of the two was dumped. So a schema file edited to
+  put a table elsewhere no longer moves its rows if the manifest is there:
+  the load says that the table does not exist. Move the manifest away.
+- **Into ClickHouse** the tables of the schema file, of the manifest and,
+  without a manifest, of the data files are all compared. With the schema
+  file alone, data of a second schema would have gone into the first
+  one's table.
+- **`--include-table='audit.*'` skipped a table with a `/` in its name**,
+  in every command: the pattern's `*` did not match a slash, although it
+  is documented to match any character. The way out in decision 2 needs
+  it, so it does now.
+- The double load that the integration run showed on the way is a bug of
+  its own, [0024](0024-portable-file-loaded-twice-research.md).
+
+Checked by the unit tests in `internal/portable/names_test.go`,
+`cmd/dbdr/portablenames_test.go` and `internal/compress/archive_test.go`,
+and by the integration case `portable-schemas`. The version 1 files in
+`cmd/dbdr/testdata/v0.20.2` were written by that release. Decision 4 is
+tested on macOS only and not on Windows; a resumed dump to `s3://` was not
+tried with two schemas. Two tables such as `"a.b".c` and `a."b.c"` still
+share one entry in a `--resume` state.

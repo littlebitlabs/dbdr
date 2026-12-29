@@ -13,6 +13,8 @@ import (
 	"github.com/littlebitlabs/dbdr/internal/config"
 	"github.com/littlebitlabs/dbdr/internal/envelope"
 	"github.com/littlebitlabs/dbdr/internal/exitcode"
+	"github.com/littlebitlabs/dbdr/internal/formatver"
+	"github.com/littlebitlabs/dbdr/internal/portable"
 	"github.com/littlebitlabs/dbdr/internal/report"
 	"github.com/littlebitlabs/dbdr/internal/schema"
 	"github.com/littlebitlabs/dbdr/internal/store"
@@ -27,17 +29,14 @@ import (
 
 // locatePortableData returns the .dbdata files that belong to the dump at
 // dataPath and hold the tables of db (nil without --schema). It fails if
-// a file that holds a table this restore loads is missing.
+// a file that holds a table this restore loads is missing. It also sets
+// how the tables in them are named (df.resolve, bug 0021).
 func (df *dumpFiles) locatePortableData(dataPath string, db *schema.Database, f *tablefilter.Filter) ([]string, error) {
 	f.Reset()
 	defer f.Reset()
 	var tables []schema.Table
 	if db != nil {
-		for _, t := range db.Tables {
-			if keepsTable(f, t) {
-				tables = append(tables, t)
-			}
-		}
+		tables = keptTables(f, db.Tables)
 	}
 	found, err := discoverPortableDataFiles(dataPath, tables)
 	if err != nil {
@@ -48,16 +47,43 @@ func (df *dumpFiles) locatePortableData(dataPath string, db *schema.Database, f 
 	if err != nil {
 		return nil, exitcode.Wrap(exitcode.Archive, err)
 	}
+	if m != nil {
+		if found, err = m.check(dataPath, found, db, f); err != nil {
+			return nil, exitcode.Wrap(exitcode.Archive, err)
+		}
+		df.known = m.tables(m.db, db)
+	}
+	known := df.known
+	if known == nil && db != nil {
+		known = db.Tables
+	}
+	df.resolve = resolverFor(known, db)
+
+	df.version = 0
+	oldest := formatver.QualifiedNames
+	for _, path := range found {
+		v, err := df.checkPortableDataVersion(path)
+		if err != nil {
+			return nil, exitcode.Wrap(exitcode.Archive, err)
+		}
+		df.version, oldest = max(df.version, v), min(oldest, v)
+	}
+	if oldest < formatver.QualifiedNames {
+		if a, b, ok := sameName(keptTables(f, known), known); ok {
+			return nil, exitcode.Wrap(exitcode.Archive, fmt.Errorf("%s names its tables without their schema, and there are both %s and %s: whose rows it has cannot be told. Nothing was changed. If only one of them was dumped, put the dump's manifest beside the files. Otherwise take a new dump: dbdr before v0.22.1 left the schema out, and if both tables were large, the rows of one are lost", dataPath, a, b))
+		}
+	}
+
 	switch {
 	case m != nil:
-		found, err = m.check(dataPath, found, db, f)
 	case len(tables) > 0:
-		err = df.checkAgainstSchema(dataPath, found, tables)
+		if found, err = df.checkAgainstSchema(dataPath, found, db, tables); err != nil {
+			return nil, exitcode.Wrap(exitcode.Archive, err)
+		}
+	case db == nil && df.version >= formatver.QualifiedNames && oldest < formatver.QualifiedNames:
+		return nil, exitcode.Wrap(exitcode.Archive, fmt.Errorf("the files named after %s are of two dumps: some name their tables with the schema, and some without. Nothing was changed. Move those of the other dump away, or put the manifest beside the files", dataPath))
 	case db == nil && len(found) > 0:
 		fmt.Fprintf(os.Stderr, "note: no manifest and no --schema: cannot tell whether every file of this dump is here\n")
-	}
-	if err != nil {
-		return nil, exitcode.Wrap(exitcode.Archive, err)
 	}
 	if len(found) == 0 {
 		return nil, exitcode.Wrap(exitcode.Archive, fmt.Errorf("no portable data file found at or named after %s. Nothing was changed", dataPath))
@@ -65,54 +91,161 @@ func (df *dumpFiles) locatePortableData(dataPath string, db *schema.Database, f 
 	return found, nil
 }
 
-func keepsTable(f *tablefilter.Filter, t schema.Table) bool {
-	if t.Schema != "" {
-		return f.Keep(t.Schema+"."+t.Name, t.Name)
+// keptTables are the tables --include-table and --exclude-table keep.
+func keptTables(f *tablefilter.Filter, tables []schema.Table) []schema.Table {
+	var kept []schema.Table
+	for _, t := range tables {
+		names := []string{t.Name}
+		if t.Schema != "" {
+			names = []string{t.Schema + "." + t.Name, t.Name}
+		}
+		if f.Keep(names...) {
+			kept = append(kept, t)
+		}
 	}
-	return f.Keep(t.Name)
+	return kept
+}
+
+// sameName finds a table of a and another of b that differ in the schema
+// alone. One whose schema is not known may be the same table.
+func sameName(a, b []schema.Table) (x, y string, ok bool) {
+	for _, t := range a {
+		for _, u := range b {
+			if t.Name == u.Name && t.Schema != u.Schema && t.Schema != "" && u.Schema != "" {
+				return tableLabel(t), tableLabel(u), true
+			}
+		}
+	}
+	return "", "", false
+}
+
+// tableLabel names a table in a message.
+func tableLabel(t schema.Table) string {
+	if t.Schema == "" {
+		return t.Name
+	}
+	return t.Schema + "." + t.Name
+}
+
+// resolverFor says which table a section is of. A file from before
+// formatver.QualifiedNames has the table's name alone; its schema is that
+// of the table with this name in the dump, or else in --schema. Two such
+// tables of the dump are refused before, unless neither is to be loaded.
+func resolverFor(known []schema.Table, db *schema.Database) portable.Resolver {
+	lists := [][]schema.Table{known}
+	if db != nil {
+		lists = append(lists, db.Tables)
+	}
+	return func(version int, section string) (string, string, error) {
+		s, name, err := portable.ParseSectionName(version, section)
+		if err != nil || version >= formatver.QualifiedNames {
+			return s, name, err
+		}
+		for i, list := range lists {
+			var is []schema.Table
+			for _, t := range list {
+				if t.Name == name && t.Schema != "" {
+					is = append(is, t)
+				}
+			}
+			if i > 0 && len(is) > 1 {
+				return "", "", fmt.Errorf("the data has a table %s without its schema, and it can be %s or %s", name, tableLabel(is[0]), tableLabel(is[1]))
+			}
+			if len(is) > 0 {
+				return is[0].Schema, name, nil
+			}
+		}
+		return "", name, nil
+	}
+}
+
+// checkNamesFor refuses a restore into an engine without schemas if two
+// of the tables would get the same name there. db is nil without --schema.
+func (df *dumpFiles) checkNamesFor(engine config.DatabaseType, dataPath string, db *schema.Database, f *tablefilter.Filter) error {
+	if engine != config.ClickHouse {
+		return nil
+	}
+	f.Reset()
+	defer f.Reset()
+	tables := slices.Clone(df.known)
+	if db != nil {
+		tables = append(tables, db.Tables...)
+	}
+	if df.known == nil && df.version >= formatver.QualifiedNames {
+		in, err := df.portableTables(df.rows, dataPath)
+		if err != nil {
+			return err
+		}
+		tables = append(tables, in...)
+	}
+	tables = keptTables(f, tables)
+	a, b, ok := sameName(tables, tables)
+	if !ok {
+		return nil
+	}
+	s, _, _ := strings.Cut(a, ".")
+	return exitcode.Wrap(exitcode.Refused, fmt.Errorf("a ClickHouse database has no schemas, so %s and %s would be one table. Nothing was changed. Restore each schema into a database of its own, for example with --include-table='%s.*' --database=<name>", a, b, s))
 }
 
 // checkAgainstSchema is the check without a manifest: every table must
 // have a file of its own or a section in the grouped file. The dump
-// writes a section for an empty table too.
-func (df *dumpFiles) checkAgainstSchema(dataPath string, found []string, tables []schema.Table) error {
+// writes a section for an empty table too. What a file holds is read from
+// the file: d_x.y.dbdata is the table x.y in one format version, and the
+// table "x.y" of any schema in another. It returns the files that hold
+// one of the tables, and the grouped file.
+func (df *dumpFiles) checkAgainstSchema(dataPath string, found []string, db *schema.Database, tables []schema.Table) ([]string, error) {
 	group := dataPath
-	grouped := map[string]bool{}
-	if slices.Contains(found, group) {
-		names, err := df.portableTables([]string{group}, group)
+	holds := map[string][]string{} // table -> files
+	for _, path := range found {
+		ts, err := df.portableTables([]string{path}, group)
 		if err != nil {
-			return err
+			return nil, err
 		}
-		for _, n := range names {
-			grouped[n] = true
+		for _, t := range ts {
+			if l := tableLabel(t); !slices.Contains(holds[l], path) {
+				holds[l] = append(holds[l], path)
+			}
 		}
 	}
+	files := map[string]bool{group: true}
 	var missing []string
 	for _, t := range tables {
-		own := tableFile(dataPath, t.Name)
-		inGroup := grouped[t.Name] || t.Schema != "" && grouped[t.Schema+"."+t.Name]
-		switch inOwn := slices.Contains(found, own); {
-		case inOwn && inGroup:
-			return fmt.Errorf("table %s is in %s and also in %s, and there is no manifest to say which of them belongs to this dump. Nothing was changed. Move the one that does not away", t.Name, group, own)
-		case !inOwn && !inGroup:
-			missing = append(missing, fmt.Sprintf("%s (no %s)", t.Name, filepath.Base(own)))
+		in := holds[tableLabel(t)]
+		for _, path := range in {
+			files[path] = true
+		}
+		switch len(in) {
+		case 0:
+			own := compress.InsertSuffix(plainName(lastElement(dataPath)), portable.SectionName(db.FormatVersion, t))
+			missing = append(missing, fmt.Sprintf("%s (no %s)", tableLabel(t), own+strings.TrimPrefix(dataPath, plainName(dataPath))))
+		case 1:
+		default:
+			return nil, fmt.Errorf("table %s is in %s and also in %s, and there is no manifest to say which of them belongs to this dump. Nothing was changed. Move the one that does not away", tableLabel(t), in[0], in[1])
 		}
 	}
 	if len(missing) == 0 {
-		return nil
+		return slices.DeleteFunc(found, func(p string) bool { return !files[p] }), nil
 	}
 	where := "and " + group + " does not hold them"
 	if !slices.Contains(found, group) {
 		where = "and " + group + " is missing"
 	}
-	return fmt.Errorf("the schema has %d table(s) with no data: %s; %s. Nothing was changed. Copy the missing files from where the dump was made. If the data was left out of the dump on purpose, restore with --schema alone, and then with --data alone", len(missing), some(missing), where)
+	return nil, fmt.Errorf("the schema has %d table(s) with no data: %s; %s. Nothing was changed. Copy the missing files from where the dump was made. If the data was left out of the dump on purpose, restore with --schema alone, and then with --data alone", len(missing), some(missing), where)
 }
 
-// tableFile is the name of the file a table of its own has beside
-// dataPath, encrypted if dataPath is.
-func tableFile(dataPath, table string) string {
+// tableFiles are the names a file with only the rows of t can have beside
+// dataPath, encrypted if dataPath is: that of the first format version,
+// and that with the schema.
+func tableFiles(dataPath string, t schema.Table) []string {
 	plain := plainName(dataPath)
-	return compress.InsertSuffix(plain, table) + strings.TrimPrefix(dataPath, plain)
+	enc := strings.TrimPrefix(dataPath, plain)
+	var files []string
+	for _, v := range []int{formatver.Current, formatver.QualifiedNames} {
+		if p := compress.InsertSuffix(plain, portable.SectionName(v, t)) + enc; !slices.Contains(files, p) {
+			files = append(files, p)
+		}
+	}
+	return files
 }
 
 // some joins names, and leaves out the end of a long list.
@@ -201,17 +334,45 @@ func lastElement(path string) string {
 	return path[strings.LastIndexAny(path, "/"+string(filepath.Separator))+1:]
 }
 
-// ownFile is the listed file that holds only this table of database i, or
-// "". A PostgreSQL table is "schema.table" in the manifest, and its file
-// is named after the table.
-func (m *portableManifest) ownFile(i int, table string, listed map[string]bool) string {
-	for name, more := table, true; more; _, name, more = strings.Cut(name, ".") {
-		f := compress.InsertSuffix(m.group[i], name)
+// tables are those of database i. The manifest has a PostgreSQL table as
+// "schema.table"; db, if given, says where to cut a name with more dots.
+func (m *portableManifest) tables(i int, db *schema.Database) []schema.Table {
+	var out []schema.Table
+	for _, t := range m.run.Databases[i].Tables {
+		ref := schema.Table{Name: t.Name}
+		if m.run.Engine == string(config.Postgres) {
+			if at := strings.Index(t.Name[min(1, len(t.Name)):], "."); at >= 0 {
+				ref = schema.Table{Schema: t.Name[:at+1], Name: t.Name[at+2:]}
+			}
+			if db != nil {
+				for _, have := range db.Tables {
+					if tableLabel(have) == t.Name {
+						ref = schema.Table{Schema: have.Schema, Name: have.Name}
+					}
+				}
+			}
+		}
+		out = append(out, ref)
+	}
+	return out
+}
+
+// ownFile is the listed file that holds only the table name of database
+// i, or "".
+func (m *portableManifest) ownFile(i, version int, name string, listed map[string]bool) string {
+	refs := []schema.Table{{Name: name}}
+	if m.run.Engine == string(config.Postgres) {
+		refs = nil
+		for at, c := range name {
+			if c == '.' {
+				refs = append(refs, schema.Table{Schema: name[:at], Name: name[at+1:]})
+			}
+		}
+	}
+	for _, t := range refs {
+		f := compress.InsertSuffix(m.group[i], portable.SectionName(version, t))
 		if listed[f] && !slices.Contains(m.group, f) {
 			return f
-		}
-		if m.run.Engine != string(config.Postgres) {
-			break
 		}
 	}
 	return ""
@@ -242,14 +403,16 @@ func (m *portableManifest) check(dataPath string, found []string, db *schema.Dat
 	needed := map[string][]string{} // file -> the tables it holds that are to be loaded
 	var order []string
 	for i, d := range m.run.Databases {
+		// As the dump chose it, for each database.
+		version := min(m.run.FormatVersion, portable.VersionFor(m.tables(i, db)))
 		for _, t := range d.Tables {
-			file := m.ownFile(i, t.Name, listed)
+			file := m.ownFile(i, version, t.Name, listed)
 			if file == "" {
 				file = m.group[i]
 			}
 			owner[file] = i
 			names := tableNames("", t.Name, config.DatabaseType(m.run.Engine))
-			if i != m.db || !inSchema(db, names) || !f.Keep(names...) {
+			if i != m.db || !inSchema(db, t.Name, names) || !f.Keep(names...) {
 				continue
 			}
 			if needed[file] == nil {
@@ -298,13 +461,11 @@ func (m *portableManifest) check(dataPath string, found []string, db *schema.Dat
 	return files, nil
 }
 
-// inSchema reports whether the schema has the table, known by names. With
-// no schema every table counts.
-func inSchema(db *schema.Database, names []string) bool {
-	if db == nil {
-		return true
-	}
-	return slices.ContainsFunc(db.Tables, func(t schema.Table) bool {
-		return slices.Contains(names, t.Name) || t.Schema != "" && slices.Contains(names, t.Schema+"."+t.Name)
+// inSchema reports whether the schema has the manifest's table name; bare
+// are the names it may have in a schema file without schemas. With no
+// schema file every table counts.
+func inSchema(db *schema.Database, name string, bare []string) bool {
+	return db == nil || slices.ContainsFunc(db.Tables, func(t schema.Table) bool {
+		return tableLabel(t) == name || t.Schema == "" && slices.Contains(bare, t.Name)
 	})
 }

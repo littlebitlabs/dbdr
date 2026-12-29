@@ -25,6 +25,7 @@
 #        pg-generated                                  (bug 0017)
 #        pg-fk-cycle                                   (bug 0018)
 #        portable-missing-file                         (bug 0020)
+#        portable-schemas                              (bug 0021)
 #   and one per feature:
 #        pg-password-file                              (issue #26)
 #        pg-left-out                                   (issue #39)
@@ -91,7 +92,7 @@ CASES=()
 for arg in "$@"; do
   case "$arg" in
     --keep) KEEP=1 ;;
-    -h|--help) sed -n '2,65p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,66p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) CASES+=("$arg") ;;
   esac
 done
@@ -101,7 +102,7 @@ ALL_CASES=(ch-sql ch-native ch-portable-ch ch-portable-pg pg-native pg-portable-
   pg-generated pg-fk-cycle pg-password-file pg-left-out ch-writes-during-dump table-filter pg-snapshot manifest-verify exit-codes dry-run
   pg-objects pg-load-order pg-row-security load-limits pg-vector ch-encrypt pg-encrypt
   s3-formats s3-failures resume-dump resume-restore ch-incremental pg-incremental
-  portable-missing-file)
+  portable-missing-file portable-schemas)
 [ ${#CASES[@]} -eq 0 ] && CASES=("${ALL_CASES[@]}")
 for c in "${CASES[@]}"; do
   [[ " ${ALL_CASES[*]} " == *" $c "* ]] || { echo "unknown case: $c" >&2; exit 2; }
@@ -3067,6 +3068,106 @@ SQL
   pmf_engine ch restore_pg_dst restore_ch_dst dbdr_ch_src
   pmf_engine pg restore_ch_dst restore_pg_dst dbdr_pg_src
   ch_q $IT_NAME-ch-src "DROP DATABASE it_pmf SYNC"; pmf_drop ch; pmf_drop pg
+}
+
+# Bug 0021: a portable dump names each table with its schema, if one is
+# outside public.
+SCH_TABLES='audit.t public.t audit.log public."x.y" x.y public."p/q"'
+sch_totals() { # sch_totals <container> <database>
+  local t
+  for t in $SCH_TABLES; do
+    echo "$t $(pg_q "$1" "$2" "SELECT count(*), sum(hashtext(t::text)::bigint) FROM $t t")"
+  done
+}
+sch_there() { # is the ClickHouse destination there: 0 or 1
+  ch_q $IT_NAME-ch-dst "SELECT count() FROM system.databases WHERE name = 'it_sch'"
+}
+sch_drop() {
+  pg_q $IT_NAME-pg-dst postgres "DROP DATABASE IF EXISTS it_sch WITH (FORCE)" >/dev/null
+  local db; for db in it_sch it_sch_audit it_sch_public; do ch_q $IT_NAME-ch-dst "DROP DATABASE IF EXISTS $db SYNC"; done
+}
+case_portable-schemas() {
+  local w="$WORK/sch" k="$WORK/sch-keys" t ext size want l files
+  enc_keys "$k"; pg_fresh it_sch; sch_drop
+  { echo 'CREATE SCHEMA audit; CREATE SCHEMA x;'
+    for t in $SCH_TABLES; do
+      echo "CREATE TABLE $t (id int PRIMARY KEY, v text);"
+      echo "INSERT INTO $t SELECT g, (SELECT string_agg(md5('$t' || g::text || i::text), '') FROM generate_series(1, 30) i) FROM generate_series(1, 3000 + length('$t')) g;"
+    done; echo 'ANALYZE;'; } | pg_load $IT_NAME-pg-src it_sch
+  want="$(sch_totals $IT_NAME-pg-src it_sch)"
+
+  for ext in "" .enc; do
+    local key=() to=()
+    [ -z "$ext" ] || { key=(--decrypt-key="$k/backup.key"); to=(--encrypt-to="$k/pub/backup.pub"); }
+    for size in 100000 1000; do # all in one file, and each in its own
+      l="portable-schemas ($size${ext:+, encrypted})"
+      rm -rf "$w"; mkdir -p "$w"; sch_drop
+      dbdr_pg_src -db=it_sch --only=data -fmt=portable --fetch-batch-size=$size --schema-output="$w/d.dbschema" -o="$w/d.dbdata" ${to[@]+"${to[@]}"}
+      files="$(cd "$w" && ls | grep dbdata | grep -v manifest | tr '\n' ' ')"
+      if [ $size = 1000 ]; then
+        expect_eq "$l (files)" "d_audit.log.dbdata$ext d_audit.t.dbdata$ext d_public.p%2Fq.dbdata$ext d_public.t.dbdata$ext d_public.x%2Ey.dbdata$ext d_x.y.dbdata$ext " "$files"
+      else expect_eq "$l (files)" "d.dbdata$ext " "$files"; fi
+      expect_eq "$l (format version)" 3 "$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["format_version"])' "$w/d.dbdata.manifest.json")"
+      restore_pg_dst -s="$w/d.dbschema$ext" -d="$w/d.dbdata$ext" ${key[@]+"${key[@]}"}
+      compare "$l" "$want" "$(sch_totals $IT_NAME-pg-dst it_sch)"
+      rc_is "$l, verify" 0 "" verify_ "$w/d.dbdata.manifest.json" ${key[@]+"${key[@]}"} -un=postgres -pn="$PG_DST" --tls=disable
+
+      # Without the manifest the schema file says it, and without both the names do.
+      mv "$w/d.dbdata.manifest.json" "$w/m"
+      sch_drop; restore_pg_dst -s="$w/d.dbschema$ext" -d="$w/d.dbdata$ext" ${key[@]+"${key[@]}"}
+      compare "$l, no manifest" "$want" "$(sch_totals $IT_NAME-pg-dst it_sch)"
+      sch_drop; restore_pg_dst -s="$w/d.dbschema$ext" ${key[@]+"${key[@]}"}
+      restore_pg_dst -db=it_sch -d="$w/d.dbdata$ext" ${key[@]+"${key[@]}"}
+      # A file of its own is only found by its name if something lists it.
+      [ $size = 1000 ] || compare "$l, neither" "$want" "$(sch_totals $IT_NAME-pg-dst it_sch)"
+      mv "$w/m" "$w/d.dbdata.manifest.json"
+
+      # Into ClickHouse: two tables t.
+      sch_drop
+      local ch=(restore_ch_dst -s="$w/d.dbschema$ext" -d="$w/d.dbdata$ext" ${key[@]+"${key[@]}"})
+      rc_is "$l, to ClickHouse" 4 "audit.t and public.t would be one table" "${ch[@]}"
+      rc_is "$l, to ClickHouse, dry run" 4 "audit.t and public.t would be one table" "${ch[@]}" --dry-run
+      expect_eq "$l (the refused restores created nothing)" 0 "$(sch_there)"
+      "${ch[@]}" -db=it_sch_audit --include-table='audit.*'
+      "${ch[@]}" -db=it_sch_public --include-table='public.*'
+      expect_eq "$l, to ClickHouse, audit" "3007 3009" "$(ch_q $IT_NAME-ch-dst "SELECT count() FROM it_sch_audit.t") $(ch_q $IT_NAME-ch-dst "SELECT count() FROM it_sch_audit.log")"
+      expect_eq "$l, to ClickHouse, public" "3008 3012 3012" "$(ch_q $IT_NAME-ch-dst "SELECT count() FROM it_sch_public.t") $(ch_q $IT_NAME-ch-dst "SELECT count() FROM it_sch_public.\`x.y\`") $(ch_q $IT_NAME-ch-dst "SELECT count() FROM it_sch_public.\`p/q\`")"
+      expect_eq "$l, to ClickHouse, tables" 5 "$(ch_q $IT_NAME-ch-dst "SELECT count() FROM system.tables WHERE database LIKE 'it_sch%'")"
+    done
+  done
+
+  # Some of the tables.
+  sch_drop
+  restore_pg_dst -s="$w/d.dbschema.enc" -d="$w/d.dbdata.enc" "${key[@]}" --include-table='audit.*'
+  expect_eq "portable-schemas (included)" "3007|3009|" "$(pg_q $IT_NAME-pg-dst it_sch "SELECT (SELECT count(*) FROM audit.t), (SELECT count(*) FROM audit.log), to_regclass('public.t')")"
+  sch_drop
+  restore_pg_dst -s="$w/d.dbschema.enc" -d="$w/d.dbdata.enc" "${key[@]}" --exclude-table='audit.*'
+  expect_eq "portable-schemas (excluded)" "|3008" "$(pg_q $IT_NAME-pg-dst it_sch "SELECT to_regclass('audit.t'), (SELECT count(*) FROM public.t)")"
+
+  # A dump and a restore, each killed between the two tables t.
+  local st="$WORK/sch.state" one="len({'it_sch/audit.t', 'it_sch/public.t'} & set(s['finished_tables'])) == 1" cmd
+  rm -rf "$w" "$st"*; mkdir -p "$w"; sch_drop
+  cmd=("$WORK/dbdr" -e=postgres -un=postgres -pn="$PG_SRC" --tls=disable -db=it_sch --only=data -fmt=portable --fetch-batch-size=1000 --schema-output="$w/d.dbschema" -o="$w/d.dbdata" --resume="$st")
+  res_kill "portable-schemas (dump resumed)" KILL "$st" "$one" "${cmd[@]}" --max-rate=2MB
+  "${cmd[@]}"
+  cmd=("$WORK/dbdr" restore -e=postgres -un=postgres -pn="$PG_DST" --tls=disable -s="$w/d.dbschema" -d="$w/d.dbdata" --resume="$st")
+  res_kill "portable-schemas (restore resumed)" KILL "$st" "$one" "${cmd[@]}" --max-rate=2MB
+  "${cmd[@]}"
+  compare "portable-schemas (dump and restore resumed)" "$want" "$(sch_totals $IT_NAME-pg-dst it_sch)"
+
+  # public alone is dumped as before.
+  dbdr_pg_src -db=it_sch --only=data -fmt=portable --include-table=public.t --schema-output="$w/p.dbschema" -o="$w/p.dbdata" --fetch-batch-size=1000
+  expect_eq "portable-schemas (public only: version, file)" "1 yes" "$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["format_version"])' "$w/p.dbdata.manifest.json") $([ -f "$w/p_t.dbdata" ] && echo yes)"
+
+  # Dumps by v0.20.2, which left the schema out: each table with a name
+  # of its own finds its schema, and two with one name are refused.
+  local old="$ROOT/cmd/dbdr/testdata/v0.20.2"
+  sch_drop; restore_pg_dst -db=it_sch -s="$old/shop.dbschema" -d="$old/shop.dbdata"
+  expect_eq "portable-schemas (dump by v0.20.2)" "5|30|7" "$(pg_q $IT_NAME-pg-dst it_sch 'SELECT (SELECT count(*) FROM audit.log), (SELECT count(*) FROM audit.big), (SELECT count(*) FROM "x.y")')"
+  sch_drop
+  rc_is "portable-schemas (dump by v0.20.2, one name twice)" 6 "audit.t and public.t" restore_pg_dst -db=it_sch -s="$old/twice.dbschema" -d="$old/twice.dbdata"
+  expect_eq "portable-schemas (the refused restore created nothing)" 0 "$(pg_q $IT_NAME-pg-dst postgres "SELECT count(*) FROM pg_database WHERE datname = 'it_sch'")"
+  sch_drop; pg_done it_sch
 }
 
 # ---------------------------------------------------------------- main

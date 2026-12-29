@@ -1,0 +1,57 @@
+{
+  "manifest_version": 1,
+  "dbdr_version": "v0.20.2",
+  "dump_id": "7320ecac7890250a3f037a4f064fc96f",
+  "engine": "postgres",
+  "server_version": "17.10",
+  "format": "portable",
+  "format_version": 1,
+  "only": "data",
+  "started": "2026-12-29T13:48:38.179616Z",
+  "finished": "2026-12-29T13:48:38.240839Z",
+  "databases": [
+    {
+      "name": "shop",
+      "tables": [
+        {
+          "name": "audit.big",
+          "rows": 30,
+          "rows_exact": true,
+          "bytes": 577,
+          "duration_ms": 0
+        },
+        {
+          "name": "audit.log",
+          "rows": 5,
+          "rows_exact": true,
+          "bytes": 131,
+          "duration_ms": 1
+        },
+        {
+          "name": "public.x.y",
+          "rows": 7,
+          "rows_exact": true,
+          "bytes": 152,
+          "duration_ms": 0
+        }
+      ]
+    }
+  ],
+  "files": [
+    {
+      "path": "shop.dbschema",
+      "bytes": 1343,
+      "sha256": "372bd555b19190b07023747c5832e2342c0405f33a0f06456947b932e2e6f3cd"
+    },
+    {
+      "path": "shop.dbdata",
+      "bytes": 284,
+      "sha256": "8819fd2221c9693a966123aea467117a30a0ecf46e2a9219f8d628ec6acd0215"
+    },
+    {
+      "path": "shop_big.dbdata",
+      "bytes": 578,
+      "sha256": "293081847eeb49022613b69cb1e913823bc8b94d3ba79f3900dc5deef3877ffa"
+    }
+  ]
+}

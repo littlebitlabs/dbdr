@@ -7,7 +7,7 @@ their schemas. This chapter is that plan.
 
 ## Before you start
 
-Read the source schema and answer four questions:
+Read the source schema and answer five questions:
 
 1. **Which objects won't come across?** Views, materialized views,
    sequences, constraints other than the sort key, and most defaults
@@ -42,6 +42,11 @@ Read the source schema and answer four questions:
    Postgres, the primary key becomes ClickHouse's `ORDER BY`. A
    Postgres table with no primary key gets `ORDER BY` its first column,
    which is rarely what you want. Decide beforehand.
+5. **Are there tables with the same name in two Postgres schemas?**
+   ClickHouse has no schemas, and a table keeps only its own name there,
+   so `dbdr` refuses such a restore with exit status 4. Give each schema a
+   database of its own, from the one dump:
+   `dbdr restore ... --include-table='audit.*' -db=shop_audit`.
 
 ## The move
 

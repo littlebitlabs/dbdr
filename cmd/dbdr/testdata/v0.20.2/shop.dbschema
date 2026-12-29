@@ -1,0 +1,79 @@
+{
+  "format_version": 1,
+  "dbdr_version": "v0.20.2",
+  "Name": "shop",
+  "Tables": [
+    {
+      "Schema": "audit",
+      "Name": "big",
+      "Columns": [
+        {
+          "Name": "id",
+          "Type": {
+            "Kind": "int",
+            "Width": 32
+          },
+          "Nullable": false
+        },
+        {
+          "Name": "v",
+          "Type": {
+            "Kind": "string"
+          },
+          "Nullable": true
+        }
+      ],
+      "OrderKey": [
+        "id"
+      ]
+    },
+    {
+      "Schema": "audit",
+      "Name": "log",
+      "Columns": [
+        {
+          "Name": "id",
+          "Type": {
+            "Kind": "int",
+            "Width": 32
+          },
+          "Nullable": false
+        },
+        {
+          "Name": "v",
+          "Type": {
+            "Kind": "string"
+          },
+          "Nullable": true
+        }
+      ],
+      "OrderKey": [
+        "id"
+      ]
+    },
+    {
+      "Schema": "public",
+      "Name": "x.y",
+      "Columns": [
+        {
+          "Name": "id",
+          "Type": {
+            "Kind": "int",
+            "Width": 32
+          },
+          "Nullable": false
+        },
+        {
+          "Name": "v",
+          "Type": {
+            "Kind": "string"
+          },
+          "Nullable": true
+        }
+      ],
+      "OrderKey": [
+        "id"
+      ]
+    }
+  ]
+}

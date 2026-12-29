@@ -1,0 +1,55 @@
+{
+  "format_version": 1,
+  "dbdr_version": "v0.20.2",
+  "Name": "twice",
+  "Tables": [
+    {
+      "Schema": "audit",
+      "Name": "t",
+      "Columns": [
+        {
+          "Name": "id",
+          "Type": {
+            "Kind": "int",
+            "Width": 32
+          },
+          "Nullable": false
+        },
+        {
+          "Name": "v",
+          "Type": {
+            "Kind": "string"
+          },
+          "Nullable": true
+        }
+      ],
+      "OrderKey": [
+        "id"
+      ]
+    },
+    {
+      "Schema": "public",
+      "Name": "t",
+      "Columns": [
+        {
+          "Name": "id",
+          "Type": {
+            "Kind": "int",
+            "Width": 32
+          },
+          "Nullable": false
+        },
+        {
+          "Name": "v",
+          "Type": {
+            "Kind": "string"
+          },
+          "Nullable": true
+        }
+      ],
+      "OrderKey": [
+        "id"
+      ]
+    }
+  ]
+}

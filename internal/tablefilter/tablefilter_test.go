@@ -43,9 +43,14 @@ func TestKeep(t *testing.T) {
 	if only.Keep("scratch") || only.Keep("tmp_1") || !only.Keep("tmp_10") || !only.Keep("orders") {
 		t.Error("exclude-only filter: wrong tables kept")
 	}
-	// A * does not stop at a dot: path.Match stops only at a slash.
+	// A * stops at nothing, neither a dot nor a slash (bug 0021).
 	if !mustNew(t, []string{"*"}, nil).Keep("public.orders") {
 		t.Error("* must match a schema-qualified name")
+	}
+	for _, p := range []string{"public.*", "public.p?q", "public.p/q", "p[/]q", "*/*"} {
+		if !mustNew(t, []string{p}, nil).Keep("public.p/q", "p/q") {
+			t.Errorf("%s must match a name with a slash", p)
+		}
 	}
 }
 

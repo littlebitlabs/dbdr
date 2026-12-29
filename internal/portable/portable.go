@@ -42,6 +42,7 @@ var magic = [4]byte{'D', 'B', 'D', 'R'}
 type Writer struct {
 	w          io.Writer
 	headerDone bool
+	version    int
 	count      *countingWriter
 }
 
@@ -68,7 +69,7 @@ func (w *Writer) header() error {
 	if _, err := w.w.Write(magic[:]); err != nil {
 		return err
 	}
-	if err := writeVarint(w.w, formatver.Current); err != nil {
+	if err := writeVarint(w.w, uint64(w.version)); err != nil {
 		return err
 	}
 	return writeString(w.w, formatver.Writer)
@@ -76,8 +77,12 @@ func (w *Writer) header() error {
 
 func NewWriter(w io.Writer) *Writer {
 	c := &countingWriter{w: w}
-	return &Writer{w: c, count: c}
+	return &Writer{w: c, count: c, version: formatver.Current}
 }
+
+// SetVersion sets the format version the header says, before anything is
+// written: that of the names WriteTable is given.
+func (w *Writer) SetVersion(v int) { w.version = v }
 
 // ContinueWriter returns a Writer for a stream that already holds its
 // header and whole tables.
@@ -87,7 +92,8 @@ func ContinueWriter(w io.Writer) *Writer {
 	return pw
 }
 
-// WriteTable starts a new table section: name, then its column types.
+// WriteTable starts a new table section: name (a SectionName), then its
+// column types.
 // Call WriteRow for each row, then EndTable when done with this table's
 // rows. Call Close after the last table.
 func (w *Writer) WriteTable(name string, columns []schema.Column) error {

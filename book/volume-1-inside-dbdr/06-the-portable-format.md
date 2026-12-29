@@ -248,9 +248,26 @@ the portable format is nearly as fast as the native one.
    backend's `xportable_test.go`.
 
 Never change an existing kind's payload. Every `.dbdata` file already
-written depends on it. If you must, raise `formatver.Current`: the
+written depends on it. If you must, add a new version to `formatver`: the
 stream's header carries that number, and a `dbdr` that knows only the
 old one refuses the file before it changes anything (Appendix A.10).
+
+## Naming a table
+
+A section, and the file of a large table, is named after the table. For a
+dump whose tables are all in `public`, or that comes from ClickHouse, that
+is the table's own name. As soon as one table is elsewhere, two tables can
+have the same name, so every name gets its schema: `audit.log`,
+`public.orders`. A dot inside a name would make that ambiguous, and a
+slash cannot be in a file's name, so `%`, `.`, `/` and `\` are escaped as
+in a URL. `SectionName` and `ParseSectionName` in `names.go` are the only
+code that makes and reads these names, and `VersionFor` decides which kind
+a dump gets. The second kind is format version 3: an older `dbdr` would
+look for a table called `audit.log` in `public`.
+
+A file of version 1 does not say the schema. `resolverFor`
+(`cmd/dbdr/portablefiles.go`) looks it up in the manifest or the
+`.dbschema`, and the restore refuses if two tables fit.
 
 ## Exercises
 

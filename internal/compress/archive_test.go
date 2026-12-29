@@ -9,10 +9,12 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/littlebitlabs/dbdr/internal/config"
+	"github.com/littlebitlabs/dbdr/internal/exitcode"
 	"github.com/littlebitlabs/dbdr/internal/portable"
 	"github.com/littlebitlabs/dbdr/internal/report"
 	"github.com/littlebitlabs/dbdr/internal/resume"
@@ -170,7 +172,7 @@ func TestRowFilesResumed(t *testing.T) {
 	run := func(limit int) (files []string, whole bool) {
 		cfg := &config.Config{Resume: openState(t, state)}
 		defer func() { resume.Forget(cfg.Resume); store.Suspend() }()
-		r := NewRowFiles(base, cfg)
+		r := NewRowFiles(base, cfg, nil)
 		n := 0
 		one := func(name string, pw *portable.Writer) bool {
 			if n == limit {
@@ -211,7 +213,7 @@ func TestRowFilesResumed(t *testing.T) {
 				r.Skip(f)
 				continue
 			}
-			pw, err := r.Large(name)
+			pw, err := r.Large(schema.Table{Name: name})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -268,5 +270,120 @@ func TestRowFilesResumed(t *testing.T) {
 	}
 	if fmt.Sprint(got) != "[a b c X Y]" {
 		t.Errorf("tables: %v", got)
+	}
+}
+
+// Bug 0021: a file this dump has written is not opened again.
+func TestRowFilesOverwrite(t *testing.T) {
+	for name, c := range map[string]struct {
+		tables  []schema.Table
+		resume  bool
+		clash   bool
+		aliases bool // only where the disk ignores case
+	}{
+		"two schemas":  {tables: []schema.Table{{Schema: "a", Name: "t"}, {Schema: "b", Name: "t"}, {Schema: "a_b", Name: "c"}, {Schema: "a", Name: "b_c"}}},
+		"twice":        {tables: []schema.Table{{Name: "t"}, {Name: "t"}}, clash: true},
+		"case":         {tables: []schema.Table{{Name: "T"}, {Name: "t"}}, clash: true, aliases: true},
+		"case resumed": {tables: []schema.Table{{Name: "T"}, {Name: "t"}}, clash: true, aliases: true, resume: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			if c.aliases {
+				_ = os.WriteFile(filepath.Join(dir, "X"), nil, 0o600)
+				if _, err := os.Stat(filepath.Join(dir, "x")); err != nil {
+					t.Skip("this disk tells T from t")
+				}
+				_ = os.Remove(filepath.Join(dir, "X"))
+			}
+			cfg := &config.Config{}
+			if c.resume {
+				cfg.Resume = openState(t, filepath.Join(dir, "state"))
+				defer func() { resume.Forget(cfg.Resume); store.Suspend() }()
+			}
+			r := NewRowFiles(filepath.Join(dir, "d.dbdata"), cfg, c.tables)
+			var err error
+			for _, tab := range c.tables {
+				var pw *portable.Writer
+				if pw, err = r.Large(tab); err != nil {
+					break
+				}
+				if err := pw.WriteTable(r.Section(tab), nil); err != nil {
+					t.Fatal(err)
+				}
+				if err := pw.EndTable(); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := r.TableDone(context.Background(), "db", tab.Schema+"."+tab.Name, resume.Finished{}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if !c.clash {
+				if err != nil || len(r.Files()) != len(c.tables) {
+					t.Fatalf("%v, %v", r.Files(), err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), "would overwrite") {
+				t.Fatalf("got %v", err)
+			}
+			r.Abort()
+			if left, _ := filepath.Glob(filepath.Join(dir, "d*")); len(left) != 0 && !c.resume {
+				t.Errorf("left behind: %v", left)
+			}
+		})
+	}
+}
+
+// The file of a large table is never named like the grouped file of
+// another database, even if that has none (bug 0021).
+func TestRowFilesGroupOfAnotherDatabase(t *testing.T) {
+	dir := t.TempDir()
+	eu := filepath.Join(dir, "d_shop_eu.dbdata")
+	cfg := &config.Config{PortableGroups: []string{filepath.Join(dir, "d_shop.dbdata"), eu}}
+	r := NewRowFiles(filepath.Join(dir, "d_shop"), cfg, nil)
+	if _, err := r.Large(schema.Table{Name: "eu"}); err == nil || !strings.Contains(err.Error(), "one database at a time") {
+		t.Errorf("got %v", err)
+	}
+	if _, err := os.Stat(eu); err == nil {
+		t.Error("the file was created")
+	}
+	if _, err := r.Large(schema.Table{Name: "eus"}); err != nil {
+		t.Error(err)
+	}
+	r.Abort()
+}
+
+// A dump that goes on must name its tables as it began (bug 0021).
+func TestRowFilesResumedWithOtherNames(t *testing.T) {
+	dir := t.TempDir()
+	state := filepath.Join(dir, "state")
+	public := []schema.Table{{Schema: "public", Name: "a"}}
+	both := append([]schema.Table{{Schema: "audit", Name: "log"}}, public...)
+	for i, c := range [][2][]schema.Table{{public, both}, {both, public}} {
+		state := fmt.Sprint(state, i)
+		cfg := &config.Config{Resume: openState(t, state)}
+		r := NewRowFiles(filepath.Join(dir, "d"+fmt.Sprint(i)), cfg, c[0])
+		pw, err := r.Small()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := errors.Join(pw.WriteTable(r.Section(public[0]), nil), pw.EndTable()); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := r.TableDone(context.Background(), "db", "public.a", resume.Finished{}); err != nil {
+			t.Fatal(err)
+		}
+		resume.Forget(cfg.Resume)
+		store.Suspend()
+
+		again := openState(t, state)
+		if err := again.CheckNames("db", portable.VersionFor(c[0])); err != nil {
+			t.Errorf("%d: %v", i, err)
+		}
+		if err := again.CheckNames("db", portable.VersionFor(c[1])); exitcode.Of(err) != exitcode.Refused {
+			t.Errorf("%d: got %v", i, err)
+		}
+		resume.Forget(again)
+		store.Suspend()
 	}
 }

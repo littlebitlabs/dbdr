@@ -53,6 +53,8 @@ type Finished struct {
 	Shape string `json:"shape"`
 	// File is the output the table is in.
 	File string `json:"file"`
+	// Names is the format version its name in a portable file is of.
+	Names int `json:"names,omitempty"`
 	// Columns is the table's column list, for a native archive.
 	Columns []Column `json:"columns,omitempty"`
 	// Layer is what an increment holds of the table.
@@ -158,6 +160,21 @@ func (d *Dump) CheckTables(database string, shapes map[string]string) error {
 			return refuse("--resume=%s cannot be continued: %s.%s is in the dump already and is no longer in the database. Delete the file to start from the beginning", d.f.path, database, name)
 		case shape != t.Shape:
 			return refuse("--resume=%s cannot be continued: %s.%s is in the dump already and its definition has changed since. Delete the file to start from the beginning", d.f.path, database, name)
+		}
+	}
+	return nil
+}
+
+// CheckNames refuses to go on with a portable dump of database whose
+// finished tables are named by the rules of another format version than
+// the rest would be: a table was added or removed that decides which.
+func (d *Dump) CheckNames(database string, version int) error {
+	if d == nil {
+		return nil
+	}
+	for k, t := range d.state.Tables {
+		if strings.HasPrefix(k, database+"/") && t.Names != version {
+			return refuse("--resume=%s cannot be continued: since it was interrupted, a table that decides how the dump names its tables was created or dropped in %s (one outside the schema public, or with a special character in its name). Delete the file to start from the beginning", d.f.path, database)
 		}
 	}
 	return nil

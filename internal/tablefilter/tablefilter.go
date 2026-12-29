@@ -7,6 +7,8 @@
 // offers "schema.table" and "table", so "orders" finds the table in any
 // schema and "audit.*" finds every table of one schema.
 //
+// A / in a name is a character like any other.
+//
 // A table is kept if it matches some include pattern (or there is none)
 // and matches no exclude pattern.
 package tablefilter
@@ -70,9 +72,13 @@ func (f *Filter) Active() bool {
 	return f != nil && (len(f.include) > 0 || len(f.exclude) > 0)
 }
 
+// slash stands for / in a match: path.Match lets no * or ? match a /.
+var slash = strings.NewReplacer("/", "\x00")
+
 func matchAny(pattern string, names []string) bool {
+	pattern = slash.Replace(pattern)
 	for _, n := range names {
-		if ok, _ := path.Match(pattern, n); ok {
+		if ok, _ := path.Match(pattern, slash.Replace(n)); ok {
 			return true
 		}
 	}

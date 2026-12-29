@@ -18,7 +18,6 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/littlebitlabs/dbdr/internal/compress"
 	"github.com/littlebitlabs/dbdr/internal/config"
 	"github.com/littlebitlabs/dbdr/internal/dumper"
 	"github.com/littlebitlabs/dbdr/internal/envelope"
@@ -190,9 +189,10 @@ func runRestore(args []string) (err error) {
 	// Every file is asked for its format version before the server is
 	// connected to: a file from a newer dbdr is refused while nothing
 	// has been changed yet (issue #33).
-	if err := files.checkFormatVersions(rargs.SchemaPath, rargs.DataPath, rargs.Tables); err != nil {
+	if err := files.checkFormatVersions(rargs.SchemaPath, rargs.DataPath, rargs.Tables, rargs.DatabaseType); err != nil {
 		return exitcode.Wrap(exitcode.Archive, err)
 	}
+	connCfg.PortableTable = files.resolve
 	// So is a chain of increments that is not whole (issue #35).
 	if rargs.DataPath != "" && !portableData {
 		if _, err := files.nativeData(rargs.DataPath, rargs.Increments); err != nil {
@@ -712,8 +712,9 @@ func filterPortableSchema(db *schema.Database, f *tablefilter.Filter, path strin
 // version this dbdr does not know. It reads only each file's stamp: the
 // .dbschema's two fields, the native archive's zip comment, and the
 // header of every .dbdata file the restore would load. Those files are
-// located here, once, for everything that follows.
-func (fs *dumpFiles) checkFormatVersions(schemaPath, dataPath string, f *tablefilter.Filter) error {
+// located here, once, for everything that follows, and the names of their
+// tables are checked against what the engine can hold.
+func (fs *dumpFiles) checkFormatVersions(schemaPath, dataPath string, f *tablefilter.Filter, engine config.DatabaseType) error {
 	var db *schema.Database
 	if isPortableSchema(schemaPath) {
 		var err error
@@ -723,18 +724,13 @@ func (fs *dumpFiles) checkFormatVersions(schemaPath, dataPath string, f *tablefi
 	}
 	switch {
 	case dataPath == "":
-		return nil
+		return fs.checkNamesFor(engine, "", db, f)
 	case isPortableData(dataPath):
 		var err error
 		if fs.rows, err = fs.locatePortableData(dataPath, db, f); err != nil {
 			return err
 		}
-		for _, path := range fs.rows {
-			if err := fs.checkPortableDataVersion(path); err != nil {
-				return err
-			}
-		}
-		return nil
+		return fs.checkNamesFor(engine, dataPath, db, f)
 	default:
 		zr, err := fs.openZip(dataPath)
 		if err != nil {
@@ -758,19 +754,19 @@ func (fs *dumpFiles) openZip(path string) (*zip.Reader, error) {
 	return zr, nil
 }
 
-func (fs *dumpFiles) checkPortableDataVersion(path string) error {
+func (fs *dumpFiles) checkPortableDataVersion(path string) (int, error) {
 	d, err := fs.get(path)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	version, writer, err := portable.NewReader(d.reader()).Header()
 	if errors.Is(err, io.EOF) {
-		return fmt.Errorf("%s is empty", path)
+		return 0, fmt.Errorf("%s is empty", path)
 	}
 	if err != nil {
-		return fmt.Errorf("read %s: %w", path, err)
+		return 0, fmt.Errorf("read %s: %w", path, err)
 	}
-	return formatver.Check(path, version, writer)
+	return version, formatver.Check(path, version, writer)
 }
 
 // loadPortableSchema reads a .dbschema file (the engine-neutral JSON IR
@@ -822,8 +818,8 @@ func loadOnePortableDataFile(ctx context.Context, d dumper.Dumper, cfg *config.C
 }
 
 // discoverPortableDataFiles finds, by name alone, every .dbdata file
-// DumpPortableData may have written for one database dump: the grouped file at dataPath
-// itself (small tables' rows all in one file, per DumpPortableData's
+// DumpPortableData may have written for one database dump: the grouped
+// file at dataPath itself (small tables' rows all in one file, per DumpPortableData's
 // doc) plus, for any table that was too large to fit in that group, its
 // own "<base>_<table>.dbdata" alongside it. When tables (the parsed
 // --schema's table list) is available, each expected per-table path is
@@ -858,8 +854,10 @@ func discoverPortableDataFiles(dataPath string, tables []schema.Table) ([]string
 	}
 	if len(tables) > 0 {
 		for _, t := range tables {
-			if p := compress.InsertSuffix(base, t.Name) + enc; there(p) {
-				files = append(files, p)
+			for _, p := range tableFiles(base+enc, t) {
+				if there(p) && !slices.Contains(files, p) {
+					files = append(files, p)
+				}
 			}
 		}
 		return files, nil

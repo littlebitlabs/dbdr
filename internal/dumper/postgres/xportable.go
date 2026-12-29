@@ -111,8 +111,11 @@ func (d *Dumper) DumpPortableSchema(ctx context.Context, w io.Writer, cfg *confi
 		return err
 	}
 
-	db := schema.Database{FormatVersion: formatver.Current, DbdrVersion: formatver.Writer,
-		Name: cfg.Database, Tables: toSchemaTables(tables)}
+	schemaTables := toSchemaTables(tables)
+	version := portable.VersionFor(schemaTables)
+	cfg.Report.NeedsVersion(version)
+	db := schema.Database{FormatVersion: version, DbdrVersion: formatver.Writer,
+		Name: cfg.Database, Tables: schemaTables}
 	enc := json.NewEncoder(w)
 	enc.SetIndent("", "  ")
 	return enc.Encode(db)
@@ -149,7 +152,10 @@ func (d *Dumper) DumpPortableData(ctx context.Context, outputBase string, cfg *c
 		chunkSize = defaultFetchBatchSize
 	}
 
-	files := compress.NewRowFiles(outputBase, cfg)
+	files := compress.NewRowFiles(outputBase, cfg, schemaTables)
+	if err := cfg.Resume.CheckNames(cfg.Database, portable.VersionFor(schemaTables)); err != nil {
+		return nil, err
+	}
 	defer func() {
 		if err != nil {
 			files.Abort()
@@ -159,7 +165,7 @@ func (d *Dumper) DumpPortableData(ctx context.Context, outputBase string, cfg *c
 
 	dumpTable := func(i int, pw *portable.Writer, rowCount int64) error {
 		e := tables[i]
-		n, err := dumpOneTablePortable(ctx, conn, pw, e, schemaTables[i].Columns, cfg, rowCount, chunkSize)
+		n, err := dumpOneTablePortable(ctx, conn, pw, files.Section(schemaTables[i]), e, schemaTables[i].Columns, cfg, rowCount, chunkSize)
 		if err != nil {
 			return fmt.Errorf("postgres: stream data for %s: %w", e.qualifiedName(), err)
 		}
@@ -211,7 +217,7 @@ func (d *Dumper) DumpPortableData(ctx context.Context, outputBase string, cfg *c
 		return nil, err
 	}
 	for _, l := range later {
-		pw, err := files.Large(tables[l.index].Name)
+		pw, err := files.Large(schemaTables[l.index])
 		if err != nil {
 			return nil, err
 		}
@@ -222,17 +228,18 @@ func (d *Dumper) DumpPortableData(ctx context.Context, outputBase string, cfg *c
 	return files.Files(), nil
 }
 
-// dumpOneTablePortable writes e's table header and rows to pw, using
+// dumpOneTablePortable writes e's table header, with section as its name
+// there, and its rows to pw, using
 // retried range-chunking when e has a usable primary key, or a single
 // unchunked query otherwise (a table with no primary key has no column
 // to split ranges on; it still lands in its own file if it's large,
 // just without mid-table retry).
-func dumpOneTablePortable(ctx context.Context, conn *pgx.Conn, pw *portable.Writer, e *entity, cols []schema.Column, cfg *config.Config, rowCount int64, chunkSize int) (int, error) {
+func dumpOneTablePortable(ctx context.Context, conn *pgx.Conn, pw *portable.Writer, section string, e *entity, cols []schema.Column, cfg *config.Config, rowCount int64, chunkSize int) (int, error) {
 	before := pw.Bytes()
 	cfg.Report.Begin(cfg.Database, e.key())
 	defer func() { cfg.Report.End(cfg.Database, e.key(), pw.Bytes()-before) }()
 
-	if err := pw.WriteTable(e.Name, cols); err != nil {
+	if err := pw.WriteTable(section, cols); err != nil {
 		return 0, fmt.Errorf("write table header: %w", err)
 	}
 	var n int
@@ -477,7 +484,7 @@ func (d *Dumper) LoadPortableData(ctx context.Context, cfg *config.Config, r io.
 
 	pr := portable.NewReader(r)
 	for {
-		name, cols, ok, err := pr.NextTable()
+		t, ok, err := pr.NextNamed(cfg.PortableTable)
 		if err != nil {
 			return fmt.Errorf("postgres: read table header: %w", err)
 		}
@@ -485,11 +492,21 @@ func (d *Dumper) LoadPortableData(ctx context.Context, cfg *config.Config, r io.
 			return nil
 		}
 
-		schemaName, tableName, ok := strings.Cut(name, ".")
-		if !ok {
-			schemaName, tableName = "public", name
+		schemaName, tableName, cols := t.Schema, t.Name, t.Columns
+		if schemaName == "" {
+			schemaName = "public"
 		}
-		if !cfg.Tables.Keep(name, tableName) {
+		name := tableName // in messages and in the result
+		if schemaName != "public" {
+			name = schemaName + "." + tableName
+		}
+		// As the checks before the load match it: by a schema only if one is
+		// known.
+		names := []string{tableName}
+		if t.Schema != "" {
+			names = append(names, t.Schema+"."+tableName)
+		}
+		if !cfg.Tables.Keep(names...) {
 			if err := pr.SkipTable(cols); err != nil {
 				return fmt.Errorf("postgres: skip table %q: %w", name, err)
 			}

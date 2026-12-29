@@ -5,10 +5,16 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"os"
+	"slices"
+	"strings"
 
 	"github.com/littlebitlabs/dbdr/internal/config"
+	"github.com/littlebitlabs/dbdr/internal/envelope"
 	"github.com/littlebitlabs/dbdr/internal/portable"
 	"github.com/littlebitlabs/dbdr/internal/resume"
+	"github.com/littlebitlabs/dbdr/internal/schema"
+	"github.com/littlebitlabs/dbdr/internal/store"
 )
 
 // RowFiles writes the .dbdata files of one database's portable dump: one
@@ -19,6 +25,7 @@ import (
 // table as finished without another file being half written.
 type RowFiles struct {
 	base    string
+	version int
 	cfg     *config.Config
 	files   []string
 	group   *rowFile
@@ -40,9 +47,47 @@ type rowFile struct {
 // 100,000 rows.
 const rowBuffer = 1 << 20
 
-// NewRowFiles writes to files named after base.
-func NewRowFiles(base string, cfg *config.Config) *RowFiles {
-	return &RowFiles{base: EnsureExt(base, ".dbdata"), cfg: cfg}
+// NewRowFiles writes the rows of tables to files named after base.
+func NewRowFiles(base string, cfg *config.Config, tables []schema.Table) *RowFiles {
+	return &RowFiles{base: EnsureExt(base, ".dbdata"), cfg: cfg, version: portable.VersionFor(tables)}
+}
+
+// Section is the name t has in these files.
+func (r *RowFiles) Section(t schema.Table) string { return portable.SectionName(r.version, t) }
+
+// alreadyWritten is the error for a path that is one of files, which this
+// dump has written before: opening it would empty it (bug 0021). Two
+// names that differ only in case are one file on some disks, and the
+// table "b_c" of database a is named like the table "c" of database a_b.
+func (r *RowFiles) alreadyWritten(path string, files []string) error {
+	switch r.cfg.Compression {
+	case config.CompressionGzip:
+		path += ".gz"
+	case config.CompressionZip:
+		path += ".zip"
+	}
+	if len(r.cfg.EncryptTo) > 0 {
+		path += envelope.Ext
+	}
+	for _, have := range files {
+		if have == path || strings.EqualFold(have, path) && sameFile(have, path) {
+			return fmt.Errorf("%s would overwrite %s, which this dump has just written: to this disk the two names are one. Raise --fetch-batch-size above the tables' row counts, so that they share a file, or dump them apart, with --include-table or one database at a time", path, have)
+		}
+	}
+	return nil
+}
+
+// sameFile reports whether two paths are one file on disk, finished or
+// not. Objects have no such aliases.
+func sameFile(a, b string) bool {
+	for _, end := range []string{"", store.Partial} {
+		x, err1 := os.Stat(a + end)
+		y, err2 := os.Stat(b + end)
+		if err1 == nil && err2 == nil && os.SameFile(x, y) {
+			return true
+		}
+	}
+	return false
 }
 
 func (r *RowFiles) open(path string) (*rowFile, error) {
@@ -61,6 +106,8 @@ func (r *RowFiles) open(path string) (*rowFile, error) {
 	r.created.Add(f.path)
 	f.buf = bufio.NewWriterSize(f.out, rowBuffer)
 	f.pw = portable.NewWriter(f.buf)
+	f.pw.SetVersion(r.version)
+	r.cfg.Report.NeedsVersion(r.version)
 	if f.kept != nil && f.kept.Size() > 0 {
 		f.pw = portable.ContinueWriter(f.buf)
 	}
@@ -99,6 +146,9 @@ func (r *RowFiles) add(path string) {
 // needs one of its own.
 func (r *RowFiles) Small() (*portable.Writer, error) {
 	if r.group == nil {
+		if err := r.alreadyWritten(r.base, r.cfg.Report.Paths()); err != nil {
+			return nil, err
+		}
 		var err error
 		if r.group, err = r.open(r.base); err != nil {
 			return nil, err
@@ -128,8 +178,17 @@ func (r *RowFiles) SmallDone() error {
 }
 
 // Large returns the writer for a table with a file of its own.
-func (r *RowFiles) Large(table string) (*portable.Writer, error) {
-	f, err := r.open(InsertSuffix(r.base, table))
+func (r *RowFiles) Large(t schema.Table) (*portable.Writer, error) {
+	path := InsertSuffix(r.base, r.Section(t))
+	if slices.Contains(r.cfg.PortableGroups, path) {
+		// Also if that database has no small table and so no such file: a
+		// restore would take this one for it.
+		return nil, fmt.Errorf("the file of table %s would be %s, which is the name for the small tables of another database of this dump. Dump one database at a time, or raise --fetch-batch-size above the table's row count", t.Name, path)
+	}
+	if err := r.alreadyWritten(path, append(r.cfg.Report.Paths(), r.files...)); err != nil {
+		return nil, err
+	}
+	f, err := r.open(path)
 	if err != nil {
 		return nil, err
 	}
@@ -142,6 +201,7 @@ func (r *RowFiles) Large(table string) (*portable.Writer, error) {
 // table has one of its own.
 func (r *RowFiles) TableDone(ctx context.Context, database, table string, t resume.Finished) (own string, err error) {
 	f := r.current
+	t.Names = r.version
 	if f != r.group {
 		if err := f.close(); err != nil {
 			return "", err

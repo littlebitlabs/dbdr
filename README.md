@@ -1243,6 +1243,17 @@ You don't need to name the files at restore time -- point `--data` at
 the grouped file (or the base path) and the per-table files beside it are
 found and loaded, whether or not `--schema` is also given.
 
+If a PostgreSQL dump has a table outside `public`, every file name has the
+schema too: `<base>_audit.log.dbdata`, `<base>_public.orders.dbdata`. A
+`%`, `.`, `/` or `\` that is part of a name is written `%25`, `%2E`, `%2F`
+or `%5C`. Such a dump has [format version](#format-versions) 3. (Up to
+v0.21 the schema was left out, and of two large tables with the same name
+in two schemas only one was kept. Take such dumps again.)
+
+Two tables whose names differ only in capital letters cannot each have a
+file on a disk that ignores case (macOS, Windows). The dump then fails and
+says so. Raise `--fetch-batch-size`, so that they share the grouped file.
+
 **A lost file ends the restore before it starts.** Before it connects,
 `dbdr restore` works out which files the dump should have, and exits with
 status 6 if one it needs is missing (`--dry-run` too). It goes by the
@@ -1302,9 +1313,12 @@ before.
   insert trigger writing into a separate table) and are skipped with a
   warning; their target table's data still transfers normally as a plain
   table.
-- Multiple Postgres schemas flatten into one flat ClickHouse database
-  namespace (with a warning if two same-named tables from different
-  schemas would collide); the reverse direction always uses `public`.
+- A ClickHouse database has no schemas, so a Postgres table keeps only its
+  own name there. If two tables from different schemas would get the same
+  name, the restore refuses before it changes anything (exit status 4).
+  Restore each schema into a database of its own, from the same dump:
+  `--include-table='audit.*' --database=shop_audit`. The reverse direction
+  always uses `public`.
 
 Verified live against a real multi-table, ~202M-row ClickHouse database,
 round-tripped ClickHouse → Postgres → ClickHouse: exact row counts and
@@ -1624,7 +1638,15 @@ which dbdr wrote it:
 | `.dbdata` | a header: the bytes `DBDR`, the version, the dbdr version |
 | encrypted file (`.enc`) | the 8th byte of the file is the container's own version, 1; the file inside has its version as above |
 
-The current format version is **1** for the first three. The promise:
+The format version of the first three is **1**, except for two kinds of
+dump that an older dbdr would restore wrongly:
+
+- **2**: the archive of an [incremental dump](#incremental-backups---base-and---increment) (v0.20.2).
+- **3**: a portable dump with a table outside the schema `public`, or with
+  a `%`, `.`, `/` or `\` in a table's name (in ClickHouse, a `/` or `\`).
+  Its files name each table with its schema.
+
+The promise:
 
 - A dbdr restores every format version up to its own, and files written
   before versioning (v0.12 and earlier), which carry no version.
@@ -1639,7 +1661,11 @@ The current format version is **1** for the first three. The promise:
 A native archive written by this version still restores with an older
 dbdr, which ignores the zip comment. `.dbdata` and `.dbschema` files
 written by this version need v0.13.1 or later to restore: an older dbdr
-does not know the `.dbdata` header. A same-engine schema file
+does not know the `.dbdata` header. Those of format version 3 need v0.22.1.
+A portable dump written before that, with a table outside `public`,
+restores into the right schema if `--schema` or the manifest is there and
+no other table has the same name. If one has, the restore refuses: the
+rows cannot be told apart. A same-engine schema file
 (`schema.sql`) is SQL text and carries no version.
 
 ## Tested versions
