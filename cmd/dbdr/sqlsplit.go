@@ -34,6 +34,8 @@ type schemaStmt struct {
 type sqlFile struct {
 	Stmts []schemaStmt
 	Roles map[string][]string
+	// Locale is the source database's, from "-- dbdr:locale".
+	Locale string
 }
 
 const (
@@ -219,6 +221,8 @@ func splitSQL(src string, d sqlDialect) *sqlFile {
 			line := strings.TrimSpace(src[i+2 : i+end])
 			if rest, ok := strings.CutPrefix(line, "dbdr:section "); ok {
 				section = strings.TrimSpace(rest)
+			} else if rest, ok := strings.CutPrefix(line, "dbdr:locale "); ok {
+				f.Locale = strings.TrimSpace(rest)
 			} else if rest, ok := strings.CutPrefix(line, "dbdr:role "); ok {
 				if sec, name, ok := strings.Cut(strings.TrimSpace(rest), " "); ok {
 					if f.Roles == nil {

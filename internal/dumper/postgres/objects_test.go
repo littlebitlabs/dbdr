@@ -210,7 +210,7 @@ func TestSequenceStatement(t *testing.T) {
 	if got := createSequenceStatement(owned); !strings.Contains(got, `setval('"public"."t_id_seq"', 7, true)`) || strings.Contains(got, "CACHE") {
 		t.Errorf("owned: %s", got)
 	}
-	fresh := &entity{Schema: "public", Name: "ticket", Kind: kindSequence, SeqDataType: "bigint", SeqStart: 100, SeqMin: 1, SeqMax: 9999, SeqIncrement: 5, SeqCache: 20, SeqCycle: true, SeqNeverCalled: true}
+	fresh := &entity{Schema: "public", Name: "ticket", Kind: kindSequence, SeqDataType: "bigint", SeqStart: 100, SeqMin: 1, SeqMax: 9999, SeqIncrement: 5, SeqCache: 20, SeqCycle: true, SeqNeverCalled: true, SeqLastValue: 100}
 	got := createSequenceStatement(fresh)
 	if want := `CREATE SEQUENCE "public"."ticket" AS bigint START WITH 100 INCREMENT BY 5 MINVALUE 1 MAXVALUE 9999 CACHE 20 CYCLE`; got != want {
 		t.Errorf("a sequence never called has no setval, so its first value is still its start:\n got %s\nwant %s", got, want)

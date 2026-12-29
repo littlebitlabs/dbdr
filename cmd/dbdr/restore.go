@@ -235,6 +235,19 @@ func runRestore(args []string) (err error) {
 		}
 	}
 
+	// The database is created with the server's own locale, or is there.
+	if lc, ok := d.(dumper.LocaleChecker); ok && sqlSchema != nil && sqlSchema.Locale != "" {
+		if name, ok := schemaDatabase(schemaStmts); ok {
+			note, err := lc.LocaleNote(ctx, name, sqlSchema.Locale)
+			if err != nil {
+				return err
+			}
+			if note != "" {
+				fmt.Fprintln(safe.Stderr, "note: "+note)
+			}
+		}
+	}
+
 	if rargs.DryRun {
 		return dryRunRestore(ctx, d, connCfg, rargs, files, schemaStmts, schemaRoles, ownerRoles, portableSchema, portableData)
 	}

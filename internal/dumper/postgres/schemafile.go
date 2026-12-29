@@ -63,8 +63,14 @@ type schemaContents struct {
 	policies   []policy
 	owners     []ownedObject
 	grants     []grant
-	identity   []identitySeq
+	identity   []*entity        // sequences of the identity columns
+	details    []tableStatement // pre-data, after the tables
+	indexed    []tableStatement // post-data, after the indexes
+	comments   []comment
 	missing    []leftOut
+	inFile     map[string]bool // keys of the tables, views and sequences
+	version    int             // server_version_num
+	locale     string          // see databaseLocale
 }
 
 // ordered returns the tables, views and sequences in creation order.
@@ -99,26 +105,94 @@ func readSchemaContents(ctx context.Context, conn *pgx.Conn, cfg *config.Config)
 	if c.entities, err = introspect(ctx, conn); err != nil {
 		return nil, err
 	}
-	seqs, err := introspectStandaloneSequences(ctx, conn)
+	if _, c.version, err = serverVersion(ctx, conn); err != nil {
+		return nil, err
+	}
+	seqs, err := introspectSequences(ctx, conn)
 	if err != nil {
 		return nil, err
 	}
-	c.entities = append(c.entities, seqs...)
+	known := make(map[string]bool, len(c.entities))
+	for _, e := range c.entities {
+		known[e.key()] = true
+	}
+	for _, s := range seqs {
+		if !s.standalone() && !known[tablekey.Postgres(s.SeqOwnerSchema, s.SeqOwnerTable)] {
+			// A foreign table's, which is not written. An identity column
+			// takes its sequence with it; a serial one's stands by itself.
+			if s.SeqIdentity {
+				continue
+			}
+			s.SeqOwnerSchema, s.SeqOwnerTable, s.SeqOwnerColumn = "", "", ""
+		}
+		if s.standalone() {
+			c.entities = append(c.entities, s)
+			known[s.key()] = true
+		}
+	}
 	if c.entities, err = applyTableFilter(c.entities, cfg, true); err != nil {
 		return nil, err
 	}
 	inFile := make(map[string]bool, len(c.entities))
+	c.inFile = inFile
+	var values []*entity
 	for _, e := range c.entities {
 		inFile[e.key()] = true
+		if e.Kind == kindSequence {
+			values = append(values, e)
+		}
+		if e.PartitionOf != nil {
+			continue // its identity columns are its parent's
+		}
+		// CREATE TABLE makes the sequence of an identity column, and COPY
+		// does not advance it, so its counter is restored with a setval().
+		for _, col := range e.Columns {
+			if col.Identity != "" && col.Sequence != nil {
+				c.identity = append(c.identity, col.Sequence)
+				known[col.Sequence.key()], inFile[col.Sequence.key()] = true, true
+			}
+		}
+	}
+	values = append(values, c.identity...)
+	if err := readSequenceValues(ctx, conn, values); err != nil {
+		return nil, err
 	}
 
-	if c.missing, err = introspectLeftOut(ctx, conn); err != nil {
+	if c.locale, err = databaseLocale(ctx, conn); err != nil {
 		return nil, err
+	}
+	if c.missing, err = introspectLeftOut(ctx, conn, func(key, plain, name string) bool {
+		if known[key] {
+			return inFile[key]
+		}
+		return cfg.Tables.Keep(plain, name) // a foreign table
+	}); err != nil {
+		return nil, err
+	}
+	c.missing = append(c.missing, unreadSequences(values)...)
+	if c.details, err = introspectColumnDetails(ctx, conn); err != nil {
+		return nil, err
+	}
+	if c.indexed, err = introspectIndexDetails(ctx, conn); err != nil {
+		return nil, err
+	}
+	comments, err := introspectComments(ctx, conn)
+	if err != nil {
+		return nil, err
+	}
+	for _, m := range comments {
+		if m.Table == "" || inFile[m.Table] {
+			c.comments = append(c.comments, m)
+		}
 	}
 	if c.schemas, err = introspectSchemas(ctx, conn); err != nil {
 		return nil, err
 	}
 	if c.extensions, err = introspectExtensions(ctx, conn); err != nil {
+		return nil, err
+	}
+	items, err := introspectCollations(ctx, conn)
+	if err != nil {
 		return nil, err
 	}
 	types, err := introspectTypes(ctx, conn)
@@ -134,7 +208,7 @@ func readSchemaContents(ctx context.Context, conn *pgx.Conn, cfg *config.Config)
 		return nil, err
 	}
 
-	items := append(types, routines...)
+	items = append(append(items, types...), routines...)
 	for _, e := range c.entities {
 		it := relationItem(e)
 		items = append(items, it)
@@ -199,20 +273,6 @@ func readSchemaContents(ctx context.Context, conn *pgx.Conn, cfg *config.Config)
 		}
 	}
 
-	// GENERATED ... AS IDENTITY columns get their backing sequence
-	// created by CREATE TABLE itself, and COPY does not advance it, so
-	// its counter is restored with a setval(). Only for the tables this
-	// file creates: a setval() for a table left out by a table filter
-	// would name a sequence the restore never made.
-	idSeqs, err := introspectIdentitySequences(ctx, conn)
-	if err != nil {
-		return nil, fmt.Errorf("introspect identity sequences: %w", err)
-	}
-	for _, s := range idSeqs {
-		if inFile[s.TableKey] {
-			c.identity = append(c.identity, s)
-		}
-	}
 	return c, nil
 }
 
@@ -297,16 +357,19 @@ func (d *Dumper) dumpSchema(ctx context.Context, w io.Writer, cfg *config.Config
 	fmt.Fprintf(w, "-- generated: %s\n", time.Now().Format(time.RFC3339))
 	fmt.Fprintf(w, "-- entities: %d\n", len(c.entities))
 	if len(c.missing) > 0 {
-		fmt.Fprintf(safe.Stderr, "note: database %q has objects this schema dump does not write (--strict-schema makes this an error):\n", cfg.Database)
+		reportLeftOut(cfg, "objects this schema dump does not write (--strict-schema makes this an error)", c.missing)
 		fmt.Fprintf(w, "--\n-- NOT IN THIS FILE: the source database has these objects, and dbdr does\n")
-		fmt.Fprintf(w, "-- not dump them. Recreate them yourself (pg_dump --schema-only writes them).\n")
+		fmt.Fprintf(w, "-- not dump them. Recreate them yourself (pg_dump --schema-only writes most of\n")
+		fmt.Fprintf(w, "-- them; the README says which not, under Known limitations).\n")
 		for _, line := range leftOutLines(c.missing) {
-			cfg.Report.AddLeftOut(cfg.Database, line)
-			fmt.Fprintf(safe.Stderr, "  %s\n", line)
 			fmt.Fprintf(w, "--   %s\n", safe.Line(line))
 		}
 		fmt.Fprintf(w, "--\n")
 	}
+
+	// How the database compares text, for `dbdr restore` to say if the
+	// destination does it another way.
+	fmt.Fprintf(w, "-- dbdr:locale %s\n", safe.Line(c.locale))
 
 	// The roles the file names. Roles belong to the server, not to a
 	// database, and no dump creates them; `dbdr restore` reads these
@@ -402,6 +465,19 @@ func (d *Dumper) dumpSchema(ctx context.Context, w io.Writer, cfg *config.Config
 	// restored database is partitioned as the source was (bug 0016).
 	block(w, "Attach partitions and inheritance children to their parents", attachStatements(ordered))
 
+	var typed []string
+	tables := map[string]*entity{}
+	for _, e := range ordered {
+		if e.Kind == kindTable {
+			tables[e.key()] = e
+			if e.OfType != "" {
+				typed = append(typed, fmt.Sprintf("ALTER TABLE ONLY %s OF %s", e.qualifiedName(), e.OfType))
+			}
+		}
+	}
+	block(w, "Link typed tables to their type", typed)
+	block(w, "Column storage, compression, statistics targets and view defaults", statementsFor(c.details, c.inFile))
+
 	// ALTER SEQUENCE ... OWNED BY needs the owning table to already exist
 	// (the opposite ordering requirement from the sequence's own CREATE,
 	// which must precede the table for its DEFAULT nextval() to resolve)
@@ -416,8 +492,11 @@ func (d *Dumper) dumpSchema(ctx context.Context, w io.Writer, cfg *config.Config
 
 	var setvals []string
 	for _, s := range c.identity {
-		setvals = append(setvals, fmt.Sprintf("SELECT pg_catalog.setval(%s, %d, true)", quoteLiteral(s.SeqName), s.LastValue))
+		if stmt := setvalStatement(s); stmt != "" {
+			setvals = append(setvals, stmt)
+		}
 	}
+	block(w, "Identity sequences that are not logged as their table is", identityPersistence(c.identity, tables, c.version))
 	block(w, "Restore identity column sequence counters (COPY doesn't advance them)", setvals)
 
 	// The rows are loaded by the same session, with the search_path the
@@ -431,6 +510,7 @@ func (d *Dumper) dumpSchema(ctx context.Context, w io.Writer, cfg *config.Config
 	fmt.Fprintf(w, "SELECT pg_catalog.set_config('search_path', '', false);\n\n")
 
 	block(w, "Indexes (built once, after the rows are loaded)", indexStatements(ordered))
+	block(w, "Clustering, replica identity and statistics targets of indexes", statementsFor(c.indexed, c.inFile))
 
 	var notValid []string
 	for _, it := range c.items {
@@ -460,6 +540,15 @@ func (d *Dumper) dumpSchema(ctx context.Context, w io.Writer, cfg *config.Config
 		rlsStmts = append(rlsStmts, rowSecurityStatements(r)...)
 	}
 	block(w, "Row-level security", rlsStmts)
+
+	// Before the owners are set: only an object's owner may comment on it.
+	var commentStmts []string
+	for _, m := range c.comments {
+		if s := commentStatement(m); s != "" {
+			commentStmts = append(commentStmts, s)
+		}
+	}
+	block(w, "Comments", commentStmts)
 	fmt.Fprintf(w, "RESET search_path;\n\n")
 
 	// ---- owners, then grants: last, so that the role that restores

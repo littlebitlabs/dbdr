@@ -101,7 +101,7 @@ func (d *Dumper) PreflightDump(ctx context.Context, cfg *config.Config) ([]dumpe
 		if !ok {
 			continue
 		}
-		if !allowed {
+		if !allowed && e.Kind != kindSequence { // for those see below
 			denied = append(denied, e.plainName())
 		}
 		if cfg.SchemaOnly || !e.hasData() {
@@ -152,7 +152,26 @@ func (d *Dumper) PreflightDump(ctx context.Context, cfg *config.Config) ([]dumpe
 		g.Status = dumper.CheckFail
 		g.Detail = strings.Join(problems, "; ")
 	}
-	return append(checks, g), est, nil
+	checks = append(checks, g)
+	if cfg.DataOnly && cfg.SchemaOutput == "" {
+		return checks, est, nil
+	}
+	seqs, err := introspectSequences(ctx, conn)
+	if err != nil {
+		return nil, est, err
+	}
+	var unread []string
+	for _, s := range seqs {
+		if s.SeqUnread && (s.standalone() || selected[tablekey.Postgres(s.SeqOwnerSchema, s.SeqOwnerTable)] != nil) {
+			unread = append(unread, s.plainName())
+		}
+	}
+	if len(unread) > 0 {
+		checks = append(checks, dumper.Check{Name: "sequences", Status: dumper.CheckNote,
+			Detail: fmt.Sprintf("the login may not read the value of %d sequence(s) of database %q: %s. The dump says so and writes them without it (--strict-schema makes that an error). GRANT SELECT on them to have it",
+				len(unread), cfg.Database, strings.Join(unread, ", "))})
+	}
+	return checks, est, nil
 }
 
 // PreflightRestore checks a restore into plan.Database without changing

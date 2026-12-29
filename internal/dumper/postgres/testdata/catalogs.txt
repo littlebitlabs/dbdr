@@ -1,0 +1,67 @@
+# Every catalog of PostgreSQL, and what a schema dump does with what is in it:
+# written, reported (named as left out), or no, with the reason.
+# See TestCatalogs and the case pg-schema-complete of scripts/integration.sh.
+pg_aggregate written
+pg_am reported
+pg_amop no part of an operator family, which is reported
+pg_amproc no part of an operator family, which is reported
+pg_attrdef written
+pg_attribute written
+pg_auth_members no roles belong to the server
+pg_authid no roles belong to the server
+pg_cast reported
+pg_class written
+pg_collation written
+pg_constraint written
+pg_conversion reported
+pg_database reported
+pg_db_role_setting reported
+pg_default_acl reported
+pg_depend no kept by the server
+pg_description written
+pg_enum written
+pg_event_trigger reported
+pg_extension written
+pg_foreign_data_wrapper reported
+pg_foreign_server reported
+pg_foreign_table no foreign tables are reported from pg_class
+pg_index written
+pg_inherits written
+pg_init_privs no what an extension granted
+pg_language reported
+pg_largeobject no counted in pg_largeobject_metadata
+pg_largeobject_metadata reported
+pg_namespace written
+pg_opclass reported
+pg_operator reported
+pg_opfamily reported
+pg_parameter_acl no privileges on settings belong to the server
+pg_partitioned_table no read with pg_get_partkeydef
+pg_policy written
+pg_proc written
+pg_publication reported
+pg_publication_namespace no part of a publication
+pg_publication_rel no part of a publication
+pg_range written
+pg_replication_origin no belongs to the server
+pg_rewrite written
+pg_seclabel reported
+pg_sequence written
+pg_shdepend no kept by the server
+pg_shdescription written
+pg_shseclabel reported
+pg_statistic no made by ANALYZE
+pg_statistic_ext reported
+pg_statistic_ext_data no made by ANALYZE
+pg_subscription reported
+pg_subscription_rel no part of a subscription
+pg_tablespace reported
+pg_transform reported
+pg_trigger written
+pg_ts_config reported
+pg_ts_config_map no part of a text search configuration
+pg_ts_dict reported
+pg_ts_parser reported
+pg_ts_template reported
+pg_type written
+pg_user_mapping reported

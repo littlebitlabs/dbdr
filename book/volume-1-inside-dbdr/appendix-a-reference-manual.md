@@ -292,9 +292,10 @@ file.
 | Constraints, indexes | in DDL | yes; those that are `NOT VALID` after the rows | n/a | `OrderKey` only, as a plain index |
 | `MATERIALIZED` columns (CH) | in DDL, with their values | n/a | their values | ordinary columns with their values |
 | `ALIAS`, `EPHEMERAL` columns (CH) | in DDL | n/a | no data | omitted, with a note |
-| Column comments | in DDL | not written | n/a | yes, plus origin marker |
-| Extensions, functions, triggers, enum/domain/range/composite types, row-level policies, grants, owners (PG) | n/a | yes; roles themselves are not | n/a | **omitted** |
-| Rules, casts, operators, collations, statistics, event triggers, publications, foreign tables, default privileges, indexes on materialized views (PG) | n/a | **not written**; listed by name at dump time and in the file's header; `--strict-schema` fails instead | n/a | **omitted** |
+| Comments | in DDL | yes, on every object that is written | n/a | of columns, plus origin marker |
+| Extensions, collations, functions, triggers, enum/domain/range/composite types, row-level policies, grants, owners (PG) | n/a | yes; roles themselves are not | n/a | **omitted** |
+| Rules, casts, operators and their classes, statistics, event triggers, publications, subscriptions, text search objects, foreign tables, default privileges, tablespaces, settings of the database, indexes on materialized views (PG) | n/a | **not written**; listed by name at dump time and in the file's header; `--strict-schema` fails instead | n/a | **omitted** |
+| Large objects (PG) | n/a | **not written**; their number is listed as above | **not written**; listed too | **not written**; listed too |
 | Restorable into | same engine | same engine | same engine | any engine |
 
 ## A.8 SQL dump layout (ClickHouse)
@@ -308,6 +309,10 @@ file.
 
 With `--add-drop-statement`, a full dump also begins with a block that
 drops the views first, and each `CREATE` is preceded by its `DROP`.
+
+A file with rows begins its data with `SET date_time_input_format =
+'best_effort'`. The values are the text the server itself writes for them,
+with times as `2026-01-02T03:04:05Z`, which does not depend on a time zone.
 
 ## A.9 The .dbschema format
 
@@ -376,6 +381,7 @@ archive carries the same two values as its zip comment, and the
 | 2 | a native archive that is an increment (A.3b) |
 | 3 | a portable dump with names as in the next table |
 | 4 | a native ClickHouse archive, also an increment, with the rows of a materialized view that has no `TO` table |
+| 5 | a native archive with a PostgreSQL schema that has a `.` or `%` in its name, or of a database whose name has a `/` or `%`. In the names of its entries, and in the tables of `columns.json` and `increment.json`, a schema's `%` and `.` are `%25` and `%2E`, and a database's `%` and `/` are `%25` and `%2F` |
 | 6 | a portable dump with a date or time outside 1677-09-22 to 2262-04-11, an array of arrays from PostgreSQL, a NULL inside an array, or a `numeric` without a precision |
 
 A file has the highest version it needs. The manifest has the highest of

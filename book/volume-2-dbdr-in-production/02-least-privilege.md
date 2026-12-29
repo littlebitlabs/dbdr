@@ -42,6 +42,11 @@ sequence values a schema dump records with `setval`, and the
 schema dump taken as `dumper` is identical, byte for byte apart from
 the timestamp, to one taken as `postgres`.
 
+If you grant tables one by one instead, grant the sequences too: `GRANT
+SELECT ON ALL SEQUENCES IN SCHEMA public TO dumper`. The dump doesn't fail
+without it. It names each sequence it could not read and writes it without
+its value, so after a restore it starts from the beginning.
+
 ## The trap: a user who can't see everything
 
 This is the most important thing in the chapter. **ClickHouse doesn't

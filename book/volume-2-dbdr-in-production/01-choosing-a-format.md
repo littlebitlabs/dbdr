@@ -50,11 +50,12 @@ after it.
 | Materialized views | yes | `WITH NO DATA`, refreshed after load | n/a | **left out** |
 | A materialized view's target table | schema and rows (rows rebuilt by trigger with `--rebuild-mv-data`) | n/a | rows (left out with `--rebuild-mv-data`) | schema and rows |
 | Sequences and their values | n/a | yes, with `setval` | n/a | **left out** |
-| Postgres extensions, functions, triggers, enum/domain/range/composite types, row-level policies, grants, owners | n/a | yes (create the roles they name at the destination first) | n/a | **left out** |
-| Postgres rules, casts, operators, collations, statistics, event triggers, publications, foreign tables, default privileges, indexes on materialized views | n/a | **left out**; the dump lists the ones the source has, by name, on the terminal and in the file's header, and `--strict-schema` fails instead | n/a | **left out** |
+| Postgres extensions, collations, functions, triggers, enum/domain/range/composite types, row-level policies, grants, owners | n/a | yes (create the roles they name at the destination first) | n/a | **left out** |
+| Postgres rules, casts, operators and their classes, statistics, event triggers, publications, subscriptions, text search objects, foreign tables, default privileges, tablespaces, settings of the database, indexes on materialized views | n/a | **left out**; the dump lists the ones the source has, by name, on the terminal and in the file's header, and `--strict-schema` fails instead | n/a | **left out** |
 | Constraints and indexes | as declared | as declared | n/a | sort key only, as a plain index |
 | Column defaults | as declared | as declared | n/a | only `now()`, `true`, `false`, `0`, `1`; the rest are dropped with a warning |
-| Column comments | as declared | not written | n/a | yes |
+| Postgres large objects | n/a | **left out**; the dump says how many there are | **left out**, and said | **left out**, and said |
+| Comments | as declared | as declared | n/a | of columns |
 
 The portable format moves *tables and their data*. If the destination
 needs views, sequences or constraints, you recreate them there, by hand

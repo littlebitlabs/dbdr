@@ -525,7 +525,7 @@ dbdr: dry run: 1 check(s) failed; no file was written
 |---|---|---|
 | `login` | the server accepts the login | the same |
 | `version` | the server's version, and whether dbdr is tested on it; PostgreSQL older than 10 fails | the destination's version against the source's, read from the manifest beside the dump: a destination older than the source fails (PostgreSQL by major, ClickHouse by year and month). Portable dumps pass on any pair. With no manifest the pair is not checked, and the line says so |
-| `grants` | Postgres: `SELECT` on every selected table and sequence, `USAGE` on its schema, and no row-level security policy that would filter the login's rows. ClickHouse: `SELECT` on every table the login can see | Postgres: may create the database if it is not there, `CREATE` on it if a schema is applied, `INSERT` on the tables to load, and ownership of those that have triggers to switch off. ClickHouse: `CREATE DATABASE`, `CREATE TABLE` and `INSERT` on the database, as the run needs |
+| `grants` | Postgres: `SELECT` on every selected table, `USAGE` on its schema, and no row-level security policy that would filter the login's rows. Sequences it may not read are a note of their own. ClickHouse: `SELECT` on every table the login can see | Postgres: may create the database if it is not there, `CREATE` on it if a schema is applied, `INSERT` on the tables to load, and ownership of those that have triggers to switch off. ClickHouse: `CREATE DATABASE`, `CREATE TABLE` and `INSERT` on the database, as the run needs |
 | `tables` | fails when `--require-table`, `--include-table` or `--exclude-table` would refuse the dump | |
 | `disk` | the selected tables' size on the server against the free space where the output would go, plus the largest spool file of a native dump | ClickHouse: the uncompressed size to load against the server's free disk. PostgreSQL does not tell a client its free disk, so the line is a note |
 | `roles` | | Postgres: the server has every role the schema file names, and the login may make its owner roles an owner |
@@ -921,7 +921,7 @@ end, not just a single combined `--schema --data` invocation.
 handled, but differently, because Postgres treats them differently:
 
 - A `SERIAL` column's sequence is dumped as its own entity (`CREATE
-  SEQUENCE`), restored to its dump-time counter value via `setval()`, and
+  SEQUENCE`), restored to where it stood via `setval()`, and
   linked back to its column via a deferred `ALTER SEQUENCE ... OWNED BY`
   (see [How dependency ordering works (Postgres)](#how-dependency-ordering-works-postgres)
   for why that's deferred).
@@ -939,6 +939,14 @@ handled, but differently, because Postgres treats them differently:
   after the schema loads (this only needs the sequence to exist, which
   the `CREATE TABLE` already took care of -- unlike `OWNED BY`, it
   doesn't need to wait for data).
+
+The next number is the one the source would have given, also for a sequence
+that was set with `ALTER SEQUENCE ... RESTART` and not used since. (Up to
+v0.24.0 such a sequence started from 1 again, and so did one the login may not
+read. After restoring an older dump, compare each sequence with the highest
+value in its column.) A sequence is not part of the dump's snapshot: numbers
+taken while the dump runs are counted, so it can be ahead of the rows, never
+behind.
 
 ## Splitting structure and data: `--only`
 
@@ -1862,33 +1870,63 @@ by hand is 24.8.
   it without `--only=schema`. Use `--format=native` (paired with
   `--only=schema`) in the meantime.
 - **Postgres: objects a schema dump leaves out.** A schema dump writes
-  schemas, extensions, enum, domain, composite and range types,
-  sequences, functions, procedures, aggregates, tables (with columns,
-  defaults, generated and identity columns, constraints, indexes,
-  partitioning and inheritance), views, materialized views, triggers,
+  schemas, extensions, collations, enum, domain, composite and range types,
+  sequences and where they stand, functions, procedures, aggregates, tables
+  (with columns and their collations, defaults, generated and identity
+  columns, constraints, indexes, partitioning and inheritance, `UNLOGGED`,
+  storage, compression, statistics targets, `CLUSTER ON` and replica
+  identity), views and their column defaults, materialized views, triggers,
   row-level security policies, the options of tables and views (a view's
-  `security_invoker`, a table's `fillfactor`), owners and grants. It does
-  **not** write:
+  `security_invoker`, a table's `fillfactor`), comments, owners and grants.
+  It does **not** write:
   - rules other than a view's own, event triggers, publications;
   - indexes on materialized views, statistics objects;
-  - operators, casts and collations;
+  - operators, operator classes and families, casts, conversions,
+    transforms, languages and access methods;
+  - text search configurations, dictionaries, parsers and templates;
   - aggregates that are ordered-set or moving, or that have a sort
     operator, and range types with a canonical function;
-  - foreign servers and foreign tables;
-  - default privileges (`ALTER DEFAULT PRIVILEGES`).
+  - foreign-data wrappers, foreign servers, user mappings and foreign
+    tables;
+  - default privileges (`ALTER DEFAULT PRIVILEGES`), and privileges you gave
+    on an extension's own objects;
+  - subscriptions and security labels;
+  - which tablespace a table or index is in: a tablespace is part of the
+    server, and one that is missing would stop the restore;
+  - the database's own privileges and connection limit, and settings made
+    with `ALTER DATABASE ... SET` or `ALTER ROLE ... IN DATABASE ... SET`;
+  - the value of a sequence that the login may not read (it needs `SELECT`
+    on it);
+  - **large objects**. No format of dbdr has them, so a dump of the data
+    alone says so too. `pg_dump` writes them.
 
-  Each of these that the source has is printed on the terminal and
-  written into the schema file's header, by name. `--strict-schema`
-  makes their presence an error, and nothing is written.
+  Each of these that the source has is printed on the terminal and written
+  into the schema file's header and the manifest, by name (large objects by
+  their number). A password, as in a subscription or a user mapping, and the
+  value of a setting are neither read nor written. `--strict-schema` makes
+  their presence an error, and nothing is written (exit 4). With
+  `--exclude-table`, what belongs to that table is not on the list.
 
-  Not written and **not** reported: comments (`COMMENT ON`),
-  tablespaces, that a table is `UNLOGGED`, column collations,
-  subscriptions and security labels, and the roles themselves. `pg_dump` and `pg_dumpall`
-  write these.
+  The owner of the database is on the list too, unless it is the server's
+  first superuser. Every database has one, so `--strict-schema` lets it pass.
+  The database restored belongs to the login that creates it.
+
+  Not written and **not** reported: the roles themselves (`pg_dumpall` writes
+  them; `dbdr restore` checks that those the file names are there), and that
+  the columns of a table made with `INHERITS` came from its parent: they are
+  its own after the restore, so a later `DROP COLUMN` on the parent leaves
+  them.
+- **Postgres: encoding and locale of the database.** The restore creates the
+  database with the server's default. The schema file has the source's, and
+  `dbdr restore` and its `--dry-run` say so if the two differ: text can then
+  sort in another order. To have the source's, create the database first.
+- **Postgres: restoring to an older version.** An unlogged sequence needs
+  PostgreSQL 15, `SET COMPRESSION` 14, and a `NOT NULL ... NO INHERIT` 18. The
+  schema file has them only if the source uses them, and an older server
+  refuses the statement.
 - **Names.** Table and column names may have any character, except that a
   portable dump with a ClickHouse name that is not UTF-8 is refused (exit 4)
-  before anything is written.
-  If a column has other characters than letters, digits and `_`, a
+  before anything is written. If a column has other characters than letters, digits and `_`, a
   portable restore into an existing ClickHouse table needs the same
   columns in the table and in the file.
 - **Postgres: row-level security.** dbdr reads with `row_security = off`,

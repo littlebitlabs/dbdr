@@ -70,6 +70,15 @@ type RoleChecker interface {
 	CheckRoles(ctx context.Context, roles, owners []string) (missing, notMember []string, err error)
 }
 
+// LocaleChecker is implemented by a backend whose databases can compare
+// text in different ways (PostgreSQL).
+type LocaleChecker interface {
+	// LocaleNote compares the source's locale, as the schema file has it,
+	// with that of the database restored into, or of the one that would
+	// be created. It is "" if they are the same.
+	LocaleNote(ctx context.Context, database, source string) (string, error)
+}
+
 // Resumer is implemented by a backend whose restores can be resumed
 // (issue #36).
 type Resumer interface {

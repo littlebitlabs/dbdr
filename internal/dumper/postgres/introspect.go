@@ -45,11 +45,11 @@ func introspect(ctx context.Context, conn *pgx.Conn) ([]*entity, error) {
 		return nil, err
 	}
 
-	seqEntities, err := introspectOwnedSequences(ctx, conn, entities)
+	seqs, err := introspectSequences(ctx, conn)
 	if err != nil {
 		return nil, err
 	}
-	entities = append(entities, seqEntities...)
+	entities = append(entities, ownedSequences(entities, seqs)...)
 
 	if err := introspectDependencies(ctx, conn, entities, oidByKey); err != nil {
 		return nil, err
@@ -67,6 +67,32 @@ func introspect(ctx context.Context, conn *pgx.Conn) ([]*entity, error) {
 	return entities, nil
 }
 
+// ownedSequences returns the sequences of serial columns, which are
+// created before their table, and gives each identity column its own.
+func ownedSequences(entities, seqs []*entity) []*entity {
+	byKey := make(map[string]*entity, len(entities))
+	for _, e := range entities {
+		byKey[e.key()] = e
+	}
+	var out []*entity
+	for _, s := range seqs {
+		owner := byKey[tablekey.Postgres(s.SeqOwnerSchema, s.SeqOwnerTable)]
+		switch {
+		case s.standalone() || owner == nil:
+		case s.SeqIdentity:
+			for i := range owner.Columns {
+				if owner.Columns[i].Name == s.SeqOwnerColumn {
+					owner.Columns[i].Sequence = s
+				}
+			}
+		default:
+			owner.addDependency(s.key())
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
 // introspectRelations lists every table/partitioned-table/view/matview in
 // a non-system schema, along with each one's OID (needed by the later
 // per-entity introspection passes; not kept on entity itself since it's
@@ -78,6 +104,11 @@ func introspectRelations(ctx context.Context, conn *pgx.Conn) ([]*entity, map[st
 		       c.relispartition,
 		       coalesce(pg_get_expr(c.relpartbound, c.oid), ''),
 		       coalesce(c.reloptions, '{}')
+		         || ARRAY(SELECT 'toast.' || o FROM pg_class tc, unnest(tc.reloptions) AS o WHERE tc.oid = c.reltoastrelid),
+		       c.relpersistence = 'u' AND c.relkind = 'r',
+		       coalesce((SELECT am.amname::text FROM pg_am am WHERE am.oid = c.relam AND c.relkind <> 'v'
+		                 AND EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_am'::regclass AND d.objid = am.oid AND d.deptype = 'e')), ''),
+		       CASE WHEN c.reloftype <> 0 THEN format_type(c.reloftype, NULL) ELSE '' END
 		FROM pg_class c
 		JOIN pg_namespace n ON n.oid = c.relnamespace
 		WHERE c.relkind IN ('r', 'p', 'v', 'm')
@@ -94,8 +125,8 @@ func introspectRelations(ctx context.Context, conn *pgx.Conn) ([]*entity, map[st
 		var schema, name, relkind, partKey, partBound string
 		var oid uint32
 		var isPartition bool
-		var options []string
-		if err := rows.Scan(&schema, &name, &relkind, &oid, &partKey, &isPartition, &partBound, &options); err != nil {
+		e := &entity{}
+		if err := rows.Scan(&schema, &name, &relkind, &oid, &partKey, &isPartition, &partBound, &e.Options, &e.Unlogged, &e.AccessMethod, &e.OfType); err != nil {
 			return nil, nil, fmt.Errorf("scan pg_class row: %w", err)
 		}
 		if systemSchemas[schema] || isTempSchema(schema) {
@@ -112,7 +143,7 @@ func introspectRelations(ctx context.Context, conn *pgx.Conn) ([]*entity, map[st
 			kind = kindMatview
 		}
 
-		e := &entity{Schema: schema, Name: name, Kind: kind, PartitionKey: partKey, Options: options}
+		e.Schema, e.Name, e.Kind, e.PartitionKey = schema, name, kind, partKey
 		if isPartition {
 			e.PartitionBound = partBound
 			partitions[e.key()] = true
@@ -194,10 +225,17 @@ func introspectColumns(ctx context.Context, conn *pgx.Conn, entities []*entity) 
 		       a.attidentity,
 		       -- attgenerated came with PostgreSQL 12; read this way the
 		       -- query also runs on a server that has no such column.
-		       COALESCE(to_jsonb(a)->>'attgenerated', '')
+		       COALESCE(to_jsonb(a)->>'attgenerated', ''),
+		       COALESCE(CASE WHEN a.attcollation <> 0 AND a.attcollation <> t.typcollation
+		                     THEN `+collationName("a.attcollation")+` END, ''),
+		       COALESCE((SELECT CASE WHEN con.conname <> c.relname || '_' || a.attname || '_not_null'
+		                             THEN 'CONSTRAINT ' || quote_ident(con.conname) || ' ' ELSE '' END || 'NOT NULL'
+		                        || CASE WHEN con.connoinherit THEN ' NO INHERIT' ELSE '' END
+		                 FROM pg_constraint con WHERE con.conrelid = c.oid AND con.contype = 'n' AND con.conkey = ARRAY[a.attnum]), '')
 		FROM pg_attribute a
 		JOIN pg_class c ON c.oid = a.attrelid
 		JOIN pg_namespace n ON n.oid = c.relnamespace
+		JOIN pg_type t ON t.oid = a.atttypid
 		LEFT JOIN pg_attrdef ad ON ad.adrelid = a.attrelid AND ad.adnum = a.attnum
 		WHERE c.relkind IN ('r', 'p')
 		  AND a.attnum > 0 AND NOT a.attisdropped
@@ -211,7 +249,7 @@ func introspectColumns(ctx context.Context, conn *pgx.Conn, entities []*entity) 
 		var schema, name string
 		var col column
 		var identity, generated string
-		if err := rows.Scan(&schema, &name, &col.Name, &col.Type, &col.NotNull, &col.Default, &col.Comment, &identity, &generated); err != nil {
+		if err := rows.Scan(&schema, &name, &col.Name, &col.Type, &col.NotNull, &col.Default, &col.Comment, &identity, &generated, &col.Collation, &col.NotNull18); err != nil {
 			return fmt.Errorf("scan pg_attribute row: %w", err)
 		}
 		e, ok := byKey[tablekey.Postgres(schema, name)]
@@ -230,7 +268,7 @@ func introspectColumns(ctx context.Context, conn *pgx.Conn, entities []*entity) 
 	return rows.Err()
 }
 
-// introspectConstraintsAndIndexes fills in Constraints (PK/UNIQUE/CHECK),
+// introspectConstraintsAndIndexes fills in Constraints (PK/UNIQUE/EXCLUDE/CHECK),
 // ForeignKeys and IndexDefs for every table entity. The dependency edges
 // that foreign keys add are read separately, by
 // introspectForeignKeyDependencies.
@@ -254,7 +292,7 @@ func introspectConstraintsAndIndexes(ctx context.Context, conn *pgx.Conn, entiti
 		FROM pg_constraint con
 		JOIN pg_class c ON c.oid = con.conrelid
 		JOIN pg_namespace n ON n.oid = c.relnamespace
-		WHERE (con.contype IN ('p', 'u', 'c', 'f')
+		WHERE (con.contype IN ('p', 'u', 'x', 'c', 'f')
 		       -- PostgreSQL 18 has a NOT NULL that is not valid. The others
 		       -- are written with their column.
 		       OR con.contype = 'n' AND NOT con.convalidated)
@@ -283,7 +321,7 @@ func introspectConstraintsAndIndexes(ctx context.Context, conn *pgx.Conn, entiti
 		}
 		for i := range e.Columns {
 			if e.Columns[i].Name == notNull {
-				e.Columns[i].NotNull = false
+				e.Columns[i].NotNull, e.Columns[i].NotNull18 = false, ""
 			}
 		}
 		switch {
@@ -308,7 +346,9 @@ func introspectConstraintsAndIndexes(ctx context.Context, conn *pgx.Conn, entiti
 	// Indexes not already backing a constraint above (pg_get_indexdef
 	// gives a full CREATE INDEX statement, ready to emit standalone).
 	// Matched by OID (via pg_index/pg_constraint.conindid), not by name,
-	// since names alone aren't reliably joinable across schemas.
+	// since names alone aren't reliably joinable across schemas. A foreign
+	// key has a conindid too, that of the unique index it refers to: only
+	// the constraints that make their index count (bug 0026).
 	idxRows, err := conn.Query(ctx, `
 		SELECT n.nspname, c.relname, pg_get_indexdef(i.oid)
 		FROM pg_index ix
@@ -316,7 +356,7 @@ func introspectConstraintsAndIndexes(ctx context.Context, conn *pgx.Conn, entiti
 		JOIN pg_class i ON i.oid = ix.indexrelid
 		JOIN pg_namespace n ON n.oid = c.relnamespace
 		WHERE c.relkind IN ('r', 'p')
-		  AND NOT EXISTS (SELECT 1 FROM pg_constraint con WHERE con.conindid = i.oid)
+		  AND NOT EXISTS (SELECT 1 FROM pg_constraint con WHERE con.conindid = i.oid AND con.contype IN ('p', 'u', 'x'))
 		ORDER BY n.nspname, c.relname, i.relname`)
 	if err != nil {
 		return fmt.Errorf("query pg_index: %w", err)
@@ -397,57 +437,6 @@ func introspectViewDefs(ctx context.Context, conn *pgx.Conn, entities []*entity)
 	return nil
 }
 
-// introspectOwnedSequences finds sequences owned by a plain (non-identity)
-// column default -- classic SERIAL -- and returns them as their own
-// entities. Identity-column sequences (attidentity != ”) are implicit in
-// the column's GENERATED ... AS IDENTITY clause and don't need one.
-func introspectOwnedSequences(ctx context.Context, conn *pgx.Conn, entities []*entity) ([]*entity, error) {
-	rows, err := conn.Query(ctx, `
-		SELECT sn.nspname, s.relname, tn.nspname, t.relname, a.attname,
-		       ps.data_type, ps.start_value, ps.min_value, ps.max_value,
-		       ps.increment_by, ps.cycle, ps.last_value
-		FROM pg_class s
-		JOIN pg_namespace sn ON sn.oid = s.relnamespace
-		JOIN pg_depend d ON d.objid = s.oid AND d.deptype = 'a'
-		JOIN pg_class t ON t.oid = d.refobjid
-		JOIN pg_namespace tn ON tn.oid = t.relnamespace
-		JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = d.refobjsubid
-		JOIN pg_sequences ps ON ps.schemaname = sn.nspname AND ps.sequencename = s.relname
-		WHERE s.relkind = 'S' AND a.attidentity = ''`)
-	if err != nil {
-		return nil, fmt.Errorf("query owned sequences: %w", err)
-	}
-	defer rows.Close()
-
-	byKey := make(map[string]*entity, len(entities))
-	for _, e := range entities {
-		byKey[e.key()] = e
-	}
-
-	var seqs []*entity
-	for rows.Next() {
-		se := &entity{Kind: kindSequence}
-		var lastValue *int64
-		if err := rows.Scan(&se.Schema, &se.Name, &se.SeqOwnerSchema, &se.SeqOwnerTable, &se.SeqOwnerColumn,
-			&se.SeqDataType, &se.SeqStart, &se.SeqMin, &se.SeqMax, &se.SeqIncrement, &se.SeqCycle, &lastValue); err != nil {
-			return nil, fmt.Errorf("scan owned sequence row: %w", err)
-		}
-		if lastValue != nil {
-			se.SeqLastValue = *lastValue
-		} else {
-			se.SeqLastValue = se.SeqStart
-		}
-		seqs = append(seqs, se)
-		if owner, ok := byKey[tablekey.Postgres(se.SeqOwnerSchema, se.SeqOwnerTable)]; ok {
-			owner.addDependency(se.key())
-		}
-	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("iterate owned sequences: %w", err)
-	}
-	return seqs, nil
-}
-
 // introspectDependencies fills in dependsOn edges for views/matviews (the
 // tables/views they select from) via pg_depend/pg_rewrite.
 func introspectDependencies(ctx context.Context, conn *pgx.Conn, entities []*entity, oidByKey map[string]uint32) error {
@@ -487,61 +476,6 @@ func introspectDependencies(ctx context.Context, conn *pgx.Conn, entities []*ent
 		dep.addDependency(ref.key())
 	}
 	return rows.Err()
-}
-
-// identitySeq is a GENERATED ... AS IDENTITY column's implicit sequence
-// and its current value at dump time.
-type identitySeq struct {
-	SeqName   string // schema-qualified, quoted -- e.g. `"shop"."products_id_seq"`
-	TableKey  string // the owning table, as entity.key() spells it
-	LastValue int64
-}
-
-// introspectIdentitySequences finds the implicit sequence backing every
-// identity column and its current value. Unlike a classic owned (SERIAL)
-// sequence, GENERATED ... AS IDENTITY creates its backing sequence purely
-// as a side effect of the column definition -- there's no separate CREATE
-// SEQUENCE to emit for it, but its counter still needs to be restored to
-// match the dumped data (COPY doesn't advance an identity sequence the
-// way a normal INSERT would), via a setval() deferred until after the
-// owning table exists, same pass as ownedByStatement.
-func introspectIdentitySequences(ctx context.Context, conn *pgx.Conn) ([]identitySeq, error) {
-	// Resolved by OID (via a regclass cast) rather than by parsing
-	// pg_get_serial_sequence()'s text output, so there's no need to
-	// hand-parse its schema-qualified, sometimes-quoted result.
-	rows, err := conn.Query(ctx, `
-		SELECT sn.nspname, sc.relname, ps.last_value, `+tablekey.PostgresSQL("n.nspname", "c.relname")+`
-		FROM pg_attribute a
-		JOIN pg_class c ON c.oid = a.attrelid
-		JOIN pg_namespace n ON n.oid = c.relnamespace
-		JOIN pg_class sc ON sc.oid = pg_get_serial_sequence(
-		       quote_ident(n.nspname) || '.' || quote_ident(c.relname), a.attname)::regclass
-		JOIN pg_namespace sn ON sn.oid = sc.relnamespace
-		JOIN pg_sequences ps ON ps.schemaname = sn.nspname AND ps.sequencename = sc.relname
-		WHERE a.attidentity != '' AND a.attnum > 0 AND NOT a.attisdropped
-		  AND c.relkind IN ('r', 'p')`)
-	if err != nil {
-		return nil, fmt.Errorf("query identity sequences: %w", err)
-	}
-	defer rows.Close()
-
-	var seqs []identitySeq
-	for rows.Next() {
-		var schema, name string
-		var lastValue *int64
-		var tableKey string
-		if err := rows.Scan(&schema, &name, &lastValue, &tableKey); err != nil {
-			return nil, fmt.Errorf("scan identity sequence row: %w", err)
-		}
-		s := identitySeq{SeqName: quoteIdent(schema) + "." + quoteIdent(name), TableKey: tableKey}
-		if lastValue != nil {
-			s.LastValue = *lastValue
-		} else {
-			s.LastValue = 1 // never called yet -- no rows inserted through identity generation
-		}
-		seqs = append(seqs, s)
-	}
-	return seqs, rows.Err()
 }
 
 // introspectForeignKeyDependencies adds a dependency edge from each table

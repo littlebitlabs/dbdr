@@ -41,7 +41,7 @@ type schemaItem struct {
 	// "fn:schema.name(args)" or "rel:schema.name", the names joined as
 	// package tablekey does.
 	ID string
-	// Rank orders items that do not depend on each other: types, then
+	// Rank orders items that do not depend on each other: collations, types, then
 	// sequences, then functions, then tables and views.
 	Rank int
 
@@ -56,7 +56,8 @@ type schemaItem struct {
 }
 
 const (
-	rankType = iota
+	rankCollation = iota
+	rankType
 	rankSequence
 	rankFunction
 	rankRelation
@@ -303,6 +304,7 @@ type domainDef struct {
 	Collation    string // "" unless it differs from the base type's
 	Default      string
 	NotNull      bool
+	NotNullName  string // PostgreSQL 18; "" unless it differs from the one a new domain has
 	Checks       []namedDef
 	NotValid     []namedDef // to be added after the rows
 }
@@ -317,6 +319,9 @@ func domainStatement(d domainDef) string {
 		b.WriteString(" DEFAULT " + d.Default)
 	}
 	if d.NotNull {
+		if d.NotNullName != "" {
+			b.WriteString(" CONSTRAINT " + quoteIdent(d.NotNullName))
+		}
 		b.WriteString(" NOT NULL")
 	}
 	for _, c := range d.Checks {
@@ -436,6 +441,7 @@ func introspectTypes(ctx context.Context, conn *pgx.Conn) ([]*schemaItem, error)
 
 	rows, err = conn.Query(ctx, `
 		SELECT n.nspname, t.typname, format_type(t.typbasetype, t.typtypmod), t.typnotnull,
+		       coalesce((SELECT con.conname::text FROM pg_constraint con WHERE con.contypid = t.oid AND con.contype = 'n' AND con.conname <> t.typname || '_not_null'), ''),
 		       coalesce(pg_get_expr(t.typdefaultbin, 0), t.typdefault, ''),
 		       coalesce(CASE WHEN t.typcollation <> 0 AND t.typcollation <> bt.typcollation
 		                     THEN `+collationName("t.typcollation")+` END, ''),
@@ -451,7 +457,7 @@ func introspectTypes(ctx context.Context, conn *pgx.Conn) ([]*schemaItem, error)
 		var d domainDef
 		var names, defs []string
 		var valid []bool
-		if err := rows.Scan(&d.Schema, &d.Name, &d.BaseType, &d.NotNull, &d.Default, &d.Collation, &names, &defs, &valid); err != nil {
+		if err := rows.Scan(&d.Schema, &d.Name, &d.BaseType, &d.NotNull, &d.NotNullName, &d.Default, &d.Collation, &names, &defs, &valid); err != nil {
 			rows.Close()
 			return nil, err
 		}
@@ -606,39 +612,6 @@ func introspectRoutines(ctx context.Context, conn *pgx.Conn) ([]*schemaItem, err
 	}
 	rows.Close()
 	return items, rows.Err()
-}
-
-// introspectStandaloneSequences returns the sequences no column owns:
-// neither a serial column's nor an identity column's (issue #23).
-func introspectStandaloneSequences(ctx context.Context, conn *pgx.Conn) ([]*entity, error) {
-	rows, err := conn.Query(ctx, `
-		SELECT n.nspname, c.relname, ps.data_type::text, ps.start_value, ps.min_value, ps.max_value,
-		       ps.increment_by, ps.cycle, ps.cache_size, ps.last_value
-		FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
-		JOIN pg_sequences ps ON ps.schemaname = n.nspname AND ps.sequencename = c.relname
-		WHERE c.relkind = 'S' AND `+userNamespace+`
-		  AND NOT EXISTS (SELECT 1 FROM pg_depend xd WHERE xd.classid = 'pg_class'::regclass AND xd.objid = c.oid AND xd.deptype IN ('a', 'i', 'e'))
-		ORDER BY n.nspname, c.relname`)
-	if err != nil {
-		return nil, fmt.Errorf("query standalone sequences: %w", err)
-	}
-	defer rows.Close()
-	var out []*entity
-	for rows.Next() {
-		e := &entity{Kind: kindSequence}
-		var last *int64
-		if err := rows.Scan(&e.Schema, &e.Name, &e.SeqDataType, &e.SeqStart, &e.SeqMin, &e.SeqMax,
-			&e.SeqIncrement, &e.SeqCycle, &e.SeqCache, &last); err != nil {
-			return nil, err
-		}
-		if last != nil {
-			e.SeqLastValue = *last
-		} else {
-			e.SeqNeverCalled = true
-		}
-		out = append(out, e)
-	}
-	return out, rows.Err()
 }
 
 // trigger is a user trigger on a table or view.
@@ -862,6 +835,10 @@ func introspectOwners(ctx context.Context, conn *pgx.Conn) ([]ownedObject, error
 			  AND ((t.typtype = 'r' AND EXISTS (SELECT 1 FROM pg_range r WHERE r.rngtypid = t.oid AND r.rngcanonical::oid = 0))
 			       OR t.typtype IN ('e', 'd')
 			       OR (t.typtype = 'c' AND EXISTS (SELECT 1 FROM pg_class tc WHERE tc.oid = t.typrelid AND tc.relkind = 'c')))
+			UNION ALL
+			SELECT 'COLLATION', n.nspname, co.collname, '', pg_get_userbyid(co.collowner), 0
+			FROM pg_collation co JOIN pg_namespace n ON n.oid = co.collnamespace
+			WHERE `+userNamespace+` AND `+notExtensionMember("pg_collation", "co.oid")+`
 			UNION ALL
 			SELECT 'ROUTINE', n.nspname, p.proname, pg_get_function_identity_arguments(p.oid), pg_get_userbyid(p.proowner), 1
 			FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace

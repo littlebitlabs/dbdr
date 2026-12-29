@@ -103,6 +103,10 @@ func (d *Dumper) DumpNative(ctx context.Context, zipPath string, cfg *config.Con
 		return nil, err
 	}
 
+	if err := reportLargeObjects(ctx, conn, cfg); err != nil {
+		return nil, err
+	}
+
 	if err := cfg.Resume.CheckTables(cfg.Database, shapes(ordered)); err != nil {
 		return nil, err
 	}

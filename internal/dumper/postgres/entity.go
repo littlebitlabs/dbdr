@@ -27,7 +27,13 @@ type column struct {
 	Type    string // format_type() result, e.g. "integer", "character varying(64)"
 	NotNull bool
 	Default string // pg_get_expr() result; "" if the column has no default
-	Comment string // col_description() result; "" if the column has no comment
+
+	// Not part of what a row is made of, so not of the shape an increment
+	// compares (see shape).
+	Collation string  `json:"-"` // in SQL; "" if it is the type's own
+	NotNull18 string  `json:"-"` // PostgreSQL 18: a NOT NULL constraint's clause, if it is not the one a new column has
+	Sequence  *entity `json:"-"` // an identity column's sequence
+	Comment   string  // col_description() result; "" if the column has no comment
 
 	// Identity is "ALWAYS", "BY DEFAULT", or "" (not an identity column;
 	// a plain nextval() default, if any, is in Default instead). Mirrors
@@ -54,9 +60,13 @@ type entity struct {
 	// and check_option.
 	Options []string
 
+	Unlogged     bool   // tables and sequences: not in the write-ahead log
+	AccessMethod string // of an extension; "" for heap
+	OfType       string // the composite type a typed table is made from, in SQL
+
 	ViewDef string // views/matviews only: pg_get_viewdef() body
 
-	// Constraints holds PRIMARY KEY/UNIQUE/CHECK constraints, name plus
+	// Constraints holds PRIMARY KEY/UNIQUE/EXCLUDE/CHECK constraints, name plus
 	// clause (from pg_get_constraintdef()), ready to append inside the
 	// CREATE TABLE's column list as "CONSTRAINT name clause".
 	Constraints []namedDef
@@ -90,12 +100,11 @@ type entity struct {
 	SeqOwnerTable  string
 	SeqOwnerColumn string
 
-	// A sequence no column owns (SeqOwnerTable == "") also carries
-	// these two. SeqCache is its CACHE size. SeqNeverCalled says
-	// nextval() has not been called on it yet, so the first call still
-	// has to return the start value.
 	SeqCache       int64
-	SeqNeverCalled bool
+	SeqIdentity    bool // the owner is an identity column
+	SeqNeverCalled bool // the next nextval() returns SeqLastValue itself
+	SeqUnread      bool // where it stands is not known (see introspectSequences)
+	seqReadable    bool
 
 	// PrimaryKey is the ordered PK column list, or the first usable unique
 	// index's columns if there's no PK. Used as the chunking key for

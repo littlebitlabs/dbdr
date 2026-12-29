@@ -30,7 +30,7 @@ func createStatement(e *entity) string {
 	case kindView:
 		return fmt.Sprintf("CREATE VIEW %s%s AS\n%s", e.qualifiedName(), withOptions(e.Options), viewBody(e.ViewDef))
 	case kindMatview:
-		return fmt.Sprintf("CREATE MATERIALIZED VIEW %s%s AS\n%s\nWITH NO DATA", e.qualifiedName(), withOptions(e.Options), viewBody(e.ViewDef))
+		return fmt.Sprintf("CREATE MATERIALIZED VIEW %s%s%s AS\n%s\nWITH NO DATA", e.qualifiedName(), using(e.AccessMethod), withOptions(e.Options), viewBody(e.ViewDef))
 	case kindSequence:
 		return createSequenceStatement(e)
 	default:
@@ -45,12 +45,27 @@ func withOptions(options []string) string {
 	if len(options) == 0 {
 		return ""
 	}
+	return " WITH (" + optionList(options) + ")"
+}
+
+func optionList(options []string) string {
 	parts := make([]string, len(options))
 	for i, o := range options {
 		name, value, _ := strings.Cut(o, "=")
-		parts[i] = quoteIdent(name) + "=" + quoteLiteral(value)
+		of := ""
+		if rest, ok := strings.CutPrefix(name, "toast."); ok {
+			of, name = "toast.", rest
+		}
+		parts[i] = of + quoteIdent(name) + "=" + quoteLiteral(value)
 	}
-	return " WITH (" + strings.Join(parts, ", ") + ")"
+	return strings.Join(parts, ", ")
+}
+
+func using(accessMethod string) string {
+	if accessMethod == "" {
+		return ""
+	}
+	return " USING " + quoteIdent(accessMethod)
 }
 
 func createTableStatement(e *entity) string {
@@ -70,13 +85,17 @@ func createTableStatement(e *entity) string {
 	}
 
 	var b strings.Builder
-	fmt.Fprintf(&b, "CREATE TABLE %s (\n", e.qualifiedName())
+	unlogged := ""
+	if e.Unlogged {
+		unlogged = "UNLOGGED "
+	}
+	fmt.Fprintf(&b, "CREATE %sTABLE %s (\n", unlogged, e.qualifiedName())
 	b.WriteString(strings.Join(lines, ",\n"))
 	b.WriteString("\n)")
 	if e.PartitionKey != "" {
 		b.WriteString(" PARTITION BY " + e.PartitionKey)
 	}
-	b.WriteString(withOptions(e.Options))
+	b.WriteString(using(e.AccessMethod) + withOptions(e.Options))
 
 	if !e.indexesAfterData() {
 		for _, idx := range e.IndexDefs {
@@ -102,6 +121,9 @@ func indexStatements(ordered []*entity) []string {
 
 func columnDDL(c column) string {
 	parts := []string{quoteIdent(c.Name), c.Type}
+	if c.Collation != "" {
+		parts = append(parts, "COLLATE", c.Collation)
+	}
 	switch {
 	case c.Generated != "":
 		// The value is computed from other columns. Written as a
@@ -110,18 +132,21 @@ func columnDDL(c column) string {
 		// (bug 0017).
 		parts = append(parts, "GENERATED ALWAYS AS", "("+c.Default+")", c.Generated)
 	case c.Identity != "":
-		parts = append(parts, "GENERATED", c.Identity, "AS IDENTITY")
+		parts = append(parts, "GENERATED", c.Identity, "AS IDENTITY"+identityOptions(c.Sequence))
 	case c.Default != "":
 		parts = append(parts, "DEFAULT", c.Default)
 	}
-	if c.NotNull {
+	switch {
+	case c.NotNull18 != "":
+		parts = append(parts, c.NotNull18)
+	case c.NotNull:
 		parts = append(parts, "NOT NULL")
 	}
 	return strings.Join(parts, " ")
 }
 
-// createSequenceStatement recreates a column-owned (classic SERIAL)
-// sequence and restores its current counter value via setval (so
+// createSequenceStatement recreates a sequence and restores its current
+// counter value via setval (so
 // subsequent application inserts don't collide with already-restored
 // rows). Re-linking it to its owning column (ALTER SEQUENCE ... OWNED
 // BY) is deliberately not done here -- that needs the owning *table* to
@@ -137,14 +162,15 @@ func createSequenceStatement(e *entity) string {
 		cycle = fmt.Sprintf(" CACHE %d", e.SeqCache) + cycle
 	}
 	var b strings.Builder
-	fmt.Fprintf(&b, "CREATE SEQUENCE %s AS %s START WITH %d INCREMENT BY %d MINVALUE %d MAXVALUE %d%s",
-		e.qualifiedName(), e.SeqDataType, e.SeqStart, e.SeqIncrement, e.SeqMin, e.SeqMax, cycle)
-	if e.SeqNeverCalled {
-		// Nothing to restore: the first nextval() returns the start
-		// value, as it would have at the source.
-		return b.String()
+	unlogged := ""
+	if e.Unlogged {
+		unlogged = "UNLOGGED "
 	}
-	fmt.Fprintf(&b, ";\nSELECT pg_catalog.setval(%s, %d, true)", quoteLiteral(e.qualifiedName()), e.SeqLastValue)
+	fmt.Fprintf(&b, "CREATE %sSEQUENCE %s AS %s START WITH %d INCREMENT BY %d MINVALUE %d MAXVALUE %d%s",
+		unlogged, e.qualifiedName(), e.SeqDataType, e.SeqStart, e.SeqIncrement, e.SeqMin, e.SeqMax, cycle)
+	if s := setvalStatement(e); s != "" {
+		b.WriteString(";\n" + s)
+	}
 	return b.String()
 }
 

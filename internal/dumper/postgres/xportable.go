@@ -149,6 +149,10 @@ func (d *Dumper) DumpPortableData(ctx context.Context, outputBase string, cfg *c
 		return nil, err
 	}
 
+	if err := reportLargeObjects(ctx, conn, cfg); err != nil {
+		return nil, err
+	}
+
 	if err := cfg.Resume.CheckTables(cfg.Database, shapes(tables)); err != nil {
 		return nil, err
 	}
@@ -578,6 +582,9 @@ func (d *Dumper) LoadPortableData(ctx context.Context, cfg *config.Config, r io.
 		fmt.Fprintf(safe.Stderr, "  %s: %d row(s)\n", name, rowCount)
 		for i := range columns {
 			columns[i].warn(name)
+		}
+		if schemaName != "public" {
+			name = tablekey.Postgres(schemaName, tableName)
 		}
 		cfg.Report.AddRows(cfg.Database, name, int64(rowCount), true)
 		if cfg.AfterTable != nil {
