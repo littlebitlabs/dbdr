@@ -1,7 +1,8 @@
 # 0032 — PostgreSQL: objects that belong to an extension (design)
 
 Research: [0032 research](0032-extension-objects-research.md).
-**Waits for approval.** No code is written. The decisions are at the end.
+**Waits for approval**, except the item on `--add-drop-statement` in part 5,
+which is done. The decisions are at the end.
 
 ## The rule
 
@@ -82,9 +83,10 @@ A portable dump does not carry extensions. See decision 3.
 
 ## Part 5. Two small items
 
-**`--add-drop-statement`.** `writeDropPreamble` writes `DROP MATERIALIZED VIEW`
-for a materialized view. One word by kind, one unit test. Tried: the file can
-be applied again and again. No `DROP EXTENSION` is added: with `CASCADE` it
+**`--add-drop-statement`: done (v0.24.1).** `writeDropPreamble` writes
+`DROP MATERIALIZED VIEW` for a materialized view. A unit test and the
+integration case `pg-schema-complete`, which applies such a file over itself,
+check it. No `DROP EXTENSION` is added: with `CASCADE` it
 would take columns of the user with it.
 
 **`INHERITS`.** Not fixable in a few lines. `CREATE TABLE .. INHERITS` needs, for
@@ -98,7 +100,7 @@ documented limit (decision 6).
 ## Tests
 
 Unit: the source of the rows with and without a condition; the statements for
-`setval`, privileges and triggers of members; the drop preamble; a list of
+`setval`, privileges and triggers of members; a list of
 what is left out without members.
 
 Integration, on PostgreSQL 17.10 and 18, a new case `pg-extension`:

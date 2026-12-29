@@ -114,4 +114,5 @@ checked by the integration cases `ch-sql-types`, `pg-dotted-names`,
 `pg-schema-complete` and `pg-reported`, on PostgreSQL 17.10 and 18.
 
 Bug 32 was found on 2026-12-29 while bug 26 was fixed, and reproduced that day
-on PostgreSQL 17.10. Its design waits for approval.
+on PostgreSQL 17.10. Its design waits for approval; one small part, `DROP
+MATERIALIZED VIEW` with `--add-drop-statement`, is fixed (v0.24.1).

@@ -210,6 +210,16 @@ func TestDropForeignKeyStatements(t *testing.T) {
 	}
 }
 
+// DROP VIEW is refused for a materialized view (bug 0032).
+func TestWriteDropPreamble_NamesTheKindOfView(t *testing.T) {
+	var b strings.Builder
+	writeDropPreamble(&b, []*entity{{Schema: "public", Name: "v", Kind: kindView}, {Schema: "public", Name: "m", Kind: kindMatview}})
+	want := "DROP MATERIALIZED VIEW IF EXISTS \"public\".\"m\" CASCADE;\nDROP VIEW IF EXISTS \"public\".\"v\" CASCADE;\n"
+	if got := b.String(); !strings.Contains(got, want) {
+		t.Errorf("got:\n%s\nwant:\n%s", got, want)
+	}
+}
+
 func TestWriteDropPreamble_DropsForeignKeysBeforeAnyTable(t *testing.T) {
 	var b strings.Builder
 	writeDropPreamble(&b, fkTables())

@@ -4451,11 +4451,10 @@ SQL
   "$WORK/dbdr" restore -e=postgres -un=it_full_app -pn="$PG_DST" --tls=disable -s="$WORK/full.sql" -d="$WORK/full.zip" --no-owner --no-privileges
   compare "pg-schema-complete (restored by a login that is not a superuser)" "$want" "$(full_dump $IT_NAME-pg-dst --no-owner)"
 
-  # With drops, over itself. A materialized view is not dropped by the file,
-  # so it has to go first.
+  # With drops, over itself, materialized view included (bug 0032).
   dbdr_pg_src -db=it_full --only=schema --add-drop-statement -o="$WORK/fulldrop.sql"
   want="$(full_dump $IT_NAME-pg-src)"
-  pg_q $IT_NAME-pg-dst it_full "DROP MATERIALIZED VIEW mv" >/dev/null
+  grep -q '^DROP MATERIALIZED VIEW IF EXISTS "public"."mv" CASCADE;' "$WORK/fulldrop.sql"
   restore_pg_dst -s="$WORK/fulldrop.sql"
   compare "pg-schema-complete (with drops, applied twice)" "$want" "$(full_dump $IT_NAME-pg-dst)"
 

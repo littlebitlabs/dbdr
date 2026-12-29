@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"io"
 	"sort"
+	"strings"
 )
 
 // writeDropPreamble drops every view and materialized view in entities up
@@ -30,7 +31,7 @@ func writeDropPreamble(w io.Writer, entities []*entity) {
 	var names []string
 	for _, e := range entities {
 		if e.Kind == kindView || e.Kind == kindMatview {
-			names = append(names, e.qualifiedName())
+			names = append(names, strings.ToUpper(entityLabel(e))+" IF EXISTS "+e.qualifiedName())
 		}
 	}
 	if len(names) == 0 {
@@ -43,7 +44,7 @@ func writeDropPreamble(w io.Writer, entities []*entity) {
 	fmt.Fprintf(w, "-- to conflict with the schema being (re)created below.\n")
 	fmt.Fprintf(w, "-- ----------------------------\n")
 	for _, name := range names {
-		fmt.Fprintf(w, "DROP VIEW IF EXISTS %s CASCADE;\n", name)
+		fmt.Fprintf(w, "DROP %s CASCADE;\n", name)
 	}
 	fmt.Fprintln(w)
 }
