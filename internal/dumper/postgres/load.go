@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 
@@ -11,6 +12,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/littlebitlabs/dbdr/internal/config"
+	"github.com/littlebitlabs/dbdr/internal/dumper"
 	"github.com/littlebitlabs/dbdr/internal/exitcode"
 	"github.com/littlebitlabs/dbdr/internal/safe"
 	"github.com/littlebitlabs/dbdr/internal/tablekey"
@@ -227,43 +229,55 @@ func switchTriggersOn(ctx context.Context, conn *pgx.Conn, trigs []loadTrigger) 
 	return nil
 }
 
-// CheckRoles reports which of the roles a schema file names cannot be
-// used by a restore: missing are the ones this server does not have,
-// and notMember the owner roles the login could not give an object to
-// (it is neither a superuser nor a member of them; from PostgreSQL 16 on a
-// member needs the SET option too, which a login that created the role does
-// not get by that). Roles belong to the server, not to a database, so no
-// dump creates them.
-func (d *Dumper) CheckRoles(ctx context.Context, roles, owners []string) (missing, notMember []string, err error) {
+// CheckRoles is part of dumper.RoleChecker. Roles belong to the server, not to
+// a database, so no dump creates them.
+//
+// A login that is neither a superuser nor a member of a role cannot give it
+// anything. From PostgreSQL 16 on a membership can lack the SET option, which
+// a login that created the role does not get by that. ALTER ... OWNER TO needs
+// it only if the owner changes, so for owners that is left to the server; to
+// create a large object as its owner always takes it.
+func (d *Dumper) CheckRoles(ctx context.Context, roles dumper.RolesNeeded) (lacking dumper.RolesLacking, err error) {
 	conn, err := d.ensureDB(ctx, maintenanceDatabase)
 	if err != nil {
-		return nil, nil, err
+		return lacking, err
 	}
-	if len(roles) > 0 {
-		rows, err := conn.Query(ctx, `SELECT r FROM unnest($1::text[]) AS r
-			WHERE NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = r) ORDER BY 1`, roles)
+	look := func(where string, names []string) ([]string, error) {
+		if len(names) == 0 {
+			return nil, nil
+		}
+		rows, err := conn.Query(ctx, "SELECT DISTINCT r FROM unnest($1::text[]) AS r WHERE "+where+" ORDER BY 1", names)
 		if err != nil {
-			return nil, nil, fmt.Errorf("look up roles: %w", err)
+			return nil, fmt.Errorf("look up roles: %w", err)
 		}
-		if missing, err = pgx.CollectRows(rows, pgx.RowTo[string]); err != nil {
-			return nil, nil, fmt.Errorf("look up roles: %w", err)
-		}
-	}
-	if len(owners) > 0 {
-		rows, err := conn.Query(ctx, `SELECT r FROM unnest($1::text[]) AS r
-			WHERE EXISTS (SELECT 1 FROM pg_roles WHERE rolname = r)
-			  AND NOT (SELECT rolsuper FROM pg_roles WHERE rolname = current_user)
-			  AND NOT pg_has_role(current_user, r,
-			        CASE WHEN current_setting('server_version_num')::int >= 160000 THEN 'SET' ELSE 'MEMBER' END)
-			ORDER BY 1`, owners)
+		found, err := pgx.CollectRows(rows, pgx.RowTo[string])
 		if err != nil {
-			return nil, nil, fmt.Errorf("look up role membership: %w", err)
+			return nil, fmt.Errorf("look up roles: %w", err)
 		}
-		if notMember, err = pgx.CollectRows(rows, pgx.RowTo[string]); err != nil {
-			return nil, nil, fmt.Errorf("look up role membership: %w", err)
-		}
+		return found, nil
 	}
-	return missing, notMember, nil
+	const (
+		exists = `EXISTS (SELECT 1 FROM pg_roles WHERE rolname = r)`
+		plain  = exists + ` AND NOT (SELECT rolsuper FROM pg_roles WHERE rolname = current_user)`
+	)
+	if lacking.Missing, err = look("NOT "+exists, roles.All); err != nil {
+		return lacking, err
+	}
+	if lacking.NotMember, err = look(plain+` AND NOT pg_has_role(current_user, r, 'MEMBER')`, slices.Concat(roles.Owners, roles.Creators)); err != nil {
+		return lacking, err
+	}
+	if lacking.NotSet, err = look(plain+` AND pg_has_role(current_user, r, 'MEMBER')
+		AND NOT pg_has_role(current_user, r, CASE WHEN current_setting('server_version_num')::int >= 160000 THEN 'SET' ELSE 'MEMBER' END)`, roles.Creators); err != nil || len(lacking.NotSet) == 0 {
+		return lacking, err
+	}
+	var login string
+	if err := conn.QueryRow(ctx, "SELECT current_user").Scan(&login); err != nil {
+		return lacking, err
+	}
+	for _, r := range lacking.NotSet {
+		lacking.Grants = append(lacking.Grants, fmt.Sprintf("GRANT %s TO %s WITH SET TRUE", quoteIdent(r), quoteIdent(login)))
+	}
+	return lacking, nil
 }
 
 // ---- row-level security (bug 0019) ----

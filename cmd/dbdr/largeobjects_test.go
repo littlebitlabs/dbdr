@@ -102,9 +102,9 @@ func (f largeFake) LoadLargeObjects(ctx context.Context, cfg *config.Config, dat
 func (f largeFake) ProfileLargeObjects(ctx context.Context, cfg *config.Config, database string, checksum bool) (dumper.LargeProfile, int64, error) {
 	return dumper.LargeProfile{}, 0, nil
 }
-func (f largeFake) CheckRoles(ctx context.Context, roles, owners []string) (missing, notMember []string, err error) {
-	f.events = append(f.events, "roles "+strings.Join(roles, ",")+" owners "+strings.Join(owners, ","))
-	return nil, fakeNotMember, nil
+func (f largeFake) CheckRoles(ctx context.Context, roles dumper.RolesNeeded) (dumper.RolesLacking, error) {
+	f.events = append(f.events, "roles "+strings.Join(roles.All, ",")+" owners "+strings.Join(roles.Owners, ",")+" creators "+strings.Join(roles.Creators, ","))
+	return dumper.RolesLacking{NotMember: fakeNotMember}, nil
 }
 
 func fakeLarge(t *testing.T) {
@@ -134,7 +134,7 @@ func TestRestoreLargeObjects(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Checks before anything is loaded, tables before objects.
-	want := []string{"roles app,r owners app", "look up a", "check a.t", "before", "load a.t", "after", "large a content"}
+	want := []string{"roles app,r owners  creators app", "look up a", "check a.t", "before", "load a.t", "after", "large a content"}
 	if !reflect.DeepEqual(lastFake.events, want) {
 		t.Errorf("%q\nwant %q", lastFake.events, want)
 	}

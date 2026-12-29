@@ -43,6 +43,18 @@ const (
 	// MaxLine is the longest line of a list. A comment is the only part of
 	// one that can be long.
 	MaxLine = 16 << 20
+	// MaxComment is the most bytes of a comment.
+	MaxComment = 1 << 20
+	// MaxName is the most bytes of a role's name. A server allows 63 unless
+	// it was built with a larger NAMEDATALEN.
+	MaxName = 1023
+	// MaxGrants is the most privileges of one object. A server has room for
+	// fewer: they must fit into one page.
+	MaxGrants = 10000
+	// maxNames is how much memory the different names of a list may take,
+	// each with nameCost more than its length: about 200,000 short ones.
+	maxNames = 16 << 20
+	nameCost = 64
 	// MaxSize is the size PostgreSQL limits a large object to.
 	MaxSize = 4 << 40
 )
@@ -70,8 +82,8 @@ type Object struct {
 	Owner string `json:"owner"`
 	// Privileges is nil for the default ones: the owner has them all. An
 	// empty list is none, not even the owner's.
-	Privileges []Grant `json:"privileges"`
-	Comment    string  `json:"comment,omitempty"`
+	Privileges Grants `json:"privileges"`
+	Comment    string `json:"comment,omitempty"`
 }
 
 // Grant is one privilege of a role, or of PUBLIC. A role can have the name
@@ -83,7 +95,74 @@ type Grant struct {
 	Grantable bool   `json:"grantable,omitempty"`
 }
 
-func checkText(what, s string) error {
+// Grants is a list of privileges. A line of a list has room for millions of
+// empty ones, so they are read one by one and counted.
+type Grants []Grant
+
+// UnmarshalJSON is part of json.Unmarshaler.
+func (g *Grants) UnmarshalJSON(b []byte) error {
+	*g = nil
+	if string(b) == "null" {
+		return nil
+	}
+	dec := json.NewDecoder(bytes.NewReader(b))
+	if t, err := dec.Token(); err != nil {
+		return err
+	} else if t != json.Delim('[') {
+		return errors.New("the privileges are not a list")
+	}
+	out := Grants{}
+	for dec.More() {
+		if len(out) == MaxGrants {
+			return fmt.Errorf("an object has more than %d privileges", MaxGrants)
+		}
+		var one Grant
+		if err := dec.Decode(&one); err != nil {
+			return err
+		}
+		out = append(out, one)
+	}
+	*g = out
+	return nil
+}
+
+// names are the different roles of a list.
+type names struct {
+	owners, granted map[string]bool
+	size            int
+}
+
+func (n *names) add(o *Object) error {
+	put := func(m *map[string]bool, name string) error {
+		if (*m)[name] {
+			return nil
+		}
+		if n.size += len(name) + nameCost; n.size > maxNames {
+			return fmt.Errorf("%s names too many different roles: %d by object %d", ListEntry, len(n.owners)+len(n.granted), o.OID)
+		}
+		if *m == nil {
+			*m = map[string]bool{}
+		}
+		(*m)[name] = true
+		return nil
+	}
+	if err := put(&n.owners, o.Owner); err != nil {
+		return err
+	}
+	for _, g := range o.Privileges {
+		if !g.Public {
+			if err := put(&n.granted, g.Role); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func checkText(what, s string, most int) error {
+	if len(s) > most {
+		return fmt.Errorf("%s has %d bytes, and an archive holds up to %d", what, len(s), most)
+	}
 	if !utf8.ValidString(s) {
 		return fmt.Errorf("%s is not valid UTF-8", what)
 	}
@@ -103,11 +182,14 @@ func (o *Object) check() error {
 	case o.Owner == "":
 		return bad(errors.New("it has no owner"))
 	}
-	if err := checkText("its owner's name", o.Owner); err != nil {
+	if err := checkText("its owner's name", o.Owner, MaxName); err != nil {
 		return bad(err)
 	}
-	if err := checkText("its comment", o.Comment); err != nil {
+	if err := checkText("its comment", o.Comment, MaxComment); err != nil {
 		return bad(err)
+	}
+	if len(o.Privileges) > MaxGrants {
+		return bad(fmt.Errorf("it has %d privileges, and an archive holds up to %d", len(o.Privileges), MaxGrants))
 	}
 	for _, g := range o.Privileges {
 		switch {
@@ -116,7 +198,7 @@ func (o *Object) check() error {
 		case g.Public == (g.Role != ""):
 			return bad(errors.New("a privilege is of a role or of PUBLIC, one of the two"))
 		}
-		if err := checkText("a role's name", g.Role); err != nil {
+		if err := checkText("a role's name", g.Role, MaxName); err != nil {
 			return bad(err)
 		}
 	}
@@ -142,6 +224,7 @@ type ListWriter struct {
 	seen Header
 	last uint32
 	meta hash.Hash
+	names
 }
 
 // NewListWriter begins a list. The header is written at once, so the counts
@@ -167,6 +250,9 @@ func (l *ListWriter) Add(o *Object) error {
 	}
 	if o.OID <= l.last {
 		return fmt.Errorf("large object %d comes after %d", o.OID, l.last)
+	}
+	if err := l.names.add(o); err != nil {
+		return err
 	}
 	line, err := json.Marshal(o)
 	if err != nil {
@@ -203,6 +289,7 @@ type List struct {
 	count int64
 	bytes int64
 	last  uint32
+	names
 }
 
 // OpenList reads the header of a list.
@@ -246,6 +333,9 @@ func (l *List) Next() (*Object, error) {
 	if o.OID <= l.last {
 		return nil, fmt.Errorf("%s: object %d comes after %d", ListEntry, o.OID, l.last)
 	}
+	if err := l.names.add(o); err != nil {
+		return nil, err
+	}
 	l.last = o.OID
 	l.count++
 	l.bytes += o.Size
@@ -258,23 +348,13 @@ func Roles(r io.Reader) (owners, granted []string, err error) {
 	if err != nil {
 		return nil, nil, err
 	}
-	own, grant := map[string]bool{}, map[string]bool{}
 	for {
-		o, err := l.Next()
-		if err == io.EOF {
-			break
-		}
-		if err != nil {
+		if _, err := l.Next(); err == io.EOF {
+			return sorted(l.owners), sorted(l.granted), nil
+		} else if err != nil {
 			return nil, nil, err
 		}
-		own[o.Owner] = true
-		for _, g := range o.Privileges {
-			if !g.Public {
-				grant[g.Role] = true
-			}
-		}
 	}
-	return sorted(own), sorted(grant), nil
 }
 
 func sorted(m map[string]bool) []string {
@@ -549,6 +629,18 @@ func (s *Sum) Piece(oid uint32, off int64, data []byte) error {
 	return nil
 }
 
+// Meta adds what the list says of an object. A Sum that is compared with that
+// of a manifest or of a server has it not.
+func (s *Sum) Meta(o *Object) error {
+	line, err := json.Marshal(o)
+	if err != nil {
+		return err
+	}
+	s.add('m', o.OID, o.Size, len(line))
+	_, _ = s.h.Write(line)
+	return nil
+}
+
 func (s *Sum) add(kind byte, oid uint32, n int64, size int) {
 	var b [17]byte
 	b[0] = kind
@@ -613,6 +705,9 @@ func Read(list, data io.Reader, h Handler) error {
 			return fmt.Errorf("%s has content of object %d, which is not in the list or comes too late", DataEntry, oid)
 		case off < end:
 			return fmt.Errorf("%s: object %d has a piece at %d after one that ends at %d", DataEntry, oid, off, end)
+		case len(b) == 0 || off%MaxPiece != 0 || len(b) < MaxPiece && off+int64(len(b)) < cur.Size:
+			// Small pieces would take far more memory than the archive.
+			return fmt.Errorf("%s: object %d has a piece of %d bytes at %d, which no dump writes", DataEntry, oid, len(b), off)
 		case off+int64(len(b)) > cur.Size:
 			return fmt.Errorf("%s: object %d has a piece that ends at %d, and the list says that it has %d bytes", DataEntry, oid, off+int64(len(b)), cur.Size)
 		}

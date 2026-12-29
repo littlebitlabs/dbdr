@@ -397,6 +397,33 @@ the rest is in the restore, `verify`, the manifest, increments and the dry run.
 
 ## As implemented
 
+Where this differs from what is above, this holds.
+
+- **What became of a transaction (change 4)** is not asked of `txid_status`: after a
+  crash the server can give an ID again. The transaction is committed if all its
+  objects are there with its ID as `xmin`. If none is there it is loaded again.
+  Anything else is a refusal.
+- **The state has a checksum of what was loaded**, content, owner, privileges and
+  comment. A run that goes on reads that part again, and compares before it loads
+  anything. Else a damaged archive that is replaced by a good one left the
+  damaged objects in place, with exit 0.
+- **The session of an attempt that was cut off is ended** with
+  `pg_terminate_backend`, before anything else. A server that does not notice the
+  cut keeps the transaction open, and the next attempt waited for it for ever.
+  The session has a random `application_name`, which is on record before it takes
+  a lock. That is safer than its process ID, which another session can get, also
+  behind a connection pooler. The table load has nothing like it.
+- **The check of the roles (change 1)** tests `SET` only for owners of large
+  objects. For the schema file it is `MEMBER`, as in v0.24.1: `ALTER ... OWNER TO`
+  the owner that an object already has needs no `SET`.
+- **What a small archive can make dbdr take** is bounded: comments and privileges
+  count towards a transaction and towards what is sent at once; names, comments,
+  privileges of an object and the different roles have limits, for the dump too;
+  a piece must be one that a dump writes, so there are none that are empty or cut
+  small. Archives of a few MB took up to 7.2 GB; those in the test now
+  take less than 70 MiB. The list of changes in an increment
+  (`increment.json`) is older than this change and has no limit yet.
+
 - **The checksum (change 14)** takes number and size of every object first, and then
   number, offset, length and bytes of every piece, because the list comes before
   the content. It needs no second read. It does not depend on how the login reads,

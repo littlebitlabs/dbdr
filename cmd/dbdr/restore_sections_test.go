@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/littlebitlabs/dbdr/internal/config"
+	"github.com/littlebitlabs/dbdr/internal/dumper"
 	"github.com/littlebitlabs/dbdr/internal/exitcode"
 	"github.com/littlebitlabs/dbdr/internal/formatver"
 	"github.com/littlebitlabs/dbdr/internal/tablekey"
@@ -74,10 +75,10 @@ func TestNativeColumnsFromZip(t *testing.T) {
 }
 
 func TestRolesError(t *testing.T) {
-	if err := rolesError("s.sql", nil, nil); err != nil {
+	if err := rolesError("s.sql", dumper.RolesLacking{}); err != nil {
 		t.Errorf("no problem, no error: %v", err)
 	}
-	err := rolesError("s.sql", []string{"app"}, []string{"ops"})
+	err := rolesError("s.sql", dumper.RolesLacking{Missing: []string{"app"}, NotMember: []string{"ops"}})
 	if exitcode.Of(err) != exitcode.Refused {
 		t.Errorf("class: %v", exitcode.Of(err))
 	}
@@ -85,6 +86,19 @@ func TestRolesError(t *testing.T) {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("the message lacks %q: %v", want, err)
 		}
+	}
+}
+
+// A member that lacks the SET option is told so, and what gives it that.
+func TestRolesErrorWithoutSet(t *testing.T) {
+	const grant = `GRANT "app" TO "me" WITH SET TRUE`
+	msg := rolesError("a large object in a.zip", dumper.RolesLacking{NotSet: []string{"app"}, Grants: []string{grant}}).Error()
+	if !strings.Contains(msg, "is a member of app") || !strings.Contains(msg, grant) || strings.Contains(msg, "nor a member") || strings.Contains(msg, "create them first") {
+		t.Error(msg)
+	}
+	msg = rolesError("s.sql", dumper.RolesLacking{Missing: strings.Fields(strings.Repeat("role ", 5000))}).Error()
+	if len(msg) > 2000 || !strings.Contains(msg, "and 4980 more") {
+		t.Errorf("%d bytes: %.300s", len(msg), msg)
 	}
 }
 

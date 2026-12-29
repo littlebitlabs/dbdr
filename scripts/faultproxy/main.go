@@ -16,6 +16,10 @@
 //	            COPY FROM STDIN.
 //	drop-commit The same for the first COMMIT that a client sends on its own,
 //	            after a statement that has created a large object.
+//	cut-client  The first connection that writes to a large object, once -after
+//	            bytes have been passed on since: the client's side is closed,
+//	            and the server's stays open, as when a line is cut. The
+//	            server's session goes on waiting for the rest.
 //	cut-mid     The first connection that carries an INSERT: both sides are
 //	            closed once -after request bytes have been passed on. The
 //	            server has stored part of the rows.
@@ -30,6 +34,7 @@ package main
 
 import (
 	"bytes"
+	"encoding/binary"
 	"flag"
 	"fmt"
 	"log"
@@ -42,19 +47,19 @@ import (
 func main() {
 	listen := flag.Int("listen", 0, "port to listen on (127.0.0.1)")
 	upstream := flag.Int("upstream", 0, "port to forward to (127.0.0.1)")
-	mode := flag.String("mode", "", "drop-reply | drop-copy | drop-commit | cut-mid | http10")
+	mode := flag.String("mode", "", "drop-reply | drop-copy | drop-commit | cut-client | cut-mid | http10")
 	after := flag.Int64("after", 0, "cut-mid: request bytes to pass on before cutting")
 	flag.Parse()
 
 	switch *mode {
 	case "drop-reply", "drop-copy", "drop-commit", "http10":
-	case "cut-mid":
+	case "cut-mid", "cut-client":
 		if *after <= 0 {
-			fmt.Fprintln(os.Stderr, "faultproxy: -mode=cut-mid needs -after")
+			fmt.Fprintf(os.Stderr, "faultproxy: -mode=%s needs -after\n", *mode)
 			os.Exit(2)
 		}
 	default:
-		fmt.Fprintln(os.Stderr, "faultproxy: -mode must be drop-reply, drop-copy, drop-commit, cut-mid or http10")
+		fmt.Fprintln(os.Stderr, "faultproxy: -mode must be drop-reply, drop-copy, drop-commit, cut-client, cut-mid or http10")
 		os.Exit(2)
 	}
 	if *listen == 0 || *upstream == 0 {
@@ -103,6 +108,8 @@ func (p *proxy) claim(chunk []byte) bool {
 			p.created.Store(true)
 		}
 		return p.created.Load() && bytes.Contains(chunk, []byte("COMMIT\x00")) && p.spend()
+	case "cut-client":
+		return bytes.Contains(chunk, []byte("lo_put")) && p.spend()
 	case "drop-reply", "cut-mid":
 	default:
 		return false
@@ -143,6 +150,9 @@ func (p *proxy) handle(client net.Conn) {
 		return
 	}
 	first := buf[:n]
+	if p.mode == "cut-client" && len(first) == 16 && binary.BigEndian.Uint32(first[4:]) == 80877102 {
+		return // a cancel request would not get through a line that was cut
+	}
 	if p.mode == "http10" {
 		first = bytes.Replace(first, []byte(" HTTP/1.1\r\n"), []byte(" HTTP/1.0\r\n"), 1)
 	}
@@ -164,8 +174,13 @@ func (p *proxy) handle(client net.Conn) {
 			if _, err := server.Write(chunk); err != nil {
 				return
 			}
-			if faulty.Load() && p.mode == "cut-mid" {
+			if faulty.Load() && (p.mode == "cut-mid" || p.mode == "cut-client") {
 				sent += int64(len(chunk))
+				if sent >= p.after && p.mode == "cut-client" {
+					log.Printf("faultproxy: cut the client off after %d request bytes", sent)
+					client.Close()
+					select {} // the server's side stays open
+				}
 				if sent >= p.after {
 					log.Printf("faultproxy: cut the connection after %d request bytes", sent)
 					client.Close()

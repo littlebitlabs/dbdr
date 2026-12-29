@@ -732,10 +732,13 @@ no sections and is applied whole before the rows, as it was.
 **Roles are not dumped.** They belong to the server, not to a database.
 The file lists the roles it names, and restore checks them before it
 changes anything: a role the destination lacks, or an owner the login
-is not a member of, is refused (exit 4). From PostgreSQL 16 on the
-membership needs the `SET` option, which a login that created the role
-does not have by that alone: `GRANT owner_role TO login WITH SET TRUE`. Create the roles first, or
-restore with `--no-owner` and `--no-privileges`. A grant is made by the
+is not a member of, is refused (exit 4). Create the roles first, or
+restore with `--no-owner` and `--no-privileges`. From PostgreSQL 16 on a
+membership can lack the `SET` option; a login that created the role does not
+have it by that alone. To give an object to another owner takes it, and the
+server says so. To create [large objects](#large-objects-postgres) takes it
+too, and that is refused before anything is changed, with the command:
+`GRANT "owner_role" TO "login" WITH SET TRUE`. A grant is made by the
 role that restores; who made it at the source is not carried.
 
 One ordering wrinkle Postgres has that ClickHouse doesn't: a `SERIAL`
@@ -1857,7 +1860,14 @@ also does if the database has no table.
   `--schema` for this.
 - **They are loaded after the tables**, in transactions of up to 1,000 objects or
   16 MiB. Each object comes whole or not at all. A lost connection is taken up
-  again, `--fetch-retries` times.
+  again, `--fetch-retries` times; dbdr first ends the session that was cut off
+  (it has the name `dbdr large objects ...` in `pg_stat_activity`), or that would
+  keep the new one waiting.
+- **`--resume` goes on only with the same large objects.** If the archive has
+  others than were loaded, because one of the two is damaged, the restore is refused.
+- **Limits**: 1 MiB for a comment, 1,023 bytes for a role's name, 10,000
+  privileges for one object, about 200,000 different roles. A dump that would
+  exceed one fails.
 - A `--format=portable` dump and a schema file have none, and say how many the
   database has.
 

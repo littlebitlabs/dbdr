@@ -8,6 +8,7 @@ import (
 	"io"
 	"math/rand"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -83,30 +84,35 @@ func TestListRefuses(t *testing.T) {
 		t.Fatal(err)
 	}
 	for name, in := range map[string]string{
-		"empty":              "",
-		"not JSON":           "x\n",
-		"newer":              `{"version":2,"held":"all","count":0,"bytes":0}` + "\n",
-		"held":               `{"version":1,"held":"some","count":0,"bytes":0}` + "\n",
-		"negative count":     `{"version":1,"held":"all","count":-1,"bytes":0}` + "\n",
-		"truncated":          `{"version":1,"held":"all","count":1,"bytes":1}` + "\n",
-		"half a line":        line(ok[:20]),
-		"more than counted":  line(ok + "\n" + strings.Replace(ok, "5", "6", 1)),
-		"other size in all":  line(strings.Replace(ok, `"size":1`, `"size":2`, 1)),
-		"unchanged, objects": strings.Replace(line(ok), `"all"`, `"none"`, 1),
-		"duplicate number":   two(ok, ok),
-		"descending":         two(ok, strings.Replace(ok, `"oid":5`, `"oid":4`, 1)),
-		"number 0":           line(strings.Replace(ok, `"oid":5`, `"oid":0`, 1)),
-		"number too large":   line(strings.Replace(ok, `"oid":5`, `"oid":4294967296`, 1)),
-		"negative size":      line(strings.Replace(ok, `"size":1`, `"size":-1`, 1)),
-		"over 4 TiB":         line(strings.Replace(ok, `"size":1`, `"size":4398046511105`, 1)),
-		"no owner":           line(strings.Replace(ok, `"o"`, `""`, 1)),
-		"NUL in the owner":   line(strings.Replace(ok, `"o"`, `"a\u0000b"`, 1)),
-		"NUL in the comment": line(strings.Replace(ok, `null`, `null,"comment":"a\u0000b"`, 1)),
-		"privilege":          line(strings.Replace(ok, `null`, `[{"role":"r","privilege":"SELECT ON LARGE OBJECT 1 TO x; DROP TABLE t; --"}]`, 1)),
-		"nobody":             line(strings.Replace(ok, `null`, `[{"privilege":"SELECT"}]`, 1)),
-		"role and public":    line(strings.Replace(ok, `null`, `[{"role":"r","public":true,"privilege":"SELECT"}]`, 1)),
-		"NUL in a role":      line(strings.Replace(ok, `null`, `[{"role":"r\u0000","privilege":"SELECT"}]`, 1)),
-		"line too long":      line(strings.Replace(ok, `null`, `null,"comment":"`+strings.Repeat("x", MaxLine)+`"`, 1)),
+		"empty":               "",
+		"not JSON":            "x\n",
+		"newer":               `{"version":2,"held":"all","count":0,"bytes":0}` + "\n",
+		"held":                `{"version":1,"held":"some","count":0,"bytes":0}` + "\n",
+		"negative count":      `{"version":1,"held":"all","count":-1,"bytes":0}` + "\n",
+		"truncated":           `{"version":1,"held":"all","count":1,"bytes":1}` + "\n",
+		"half a line":         line(ok[:20]),
+		"more than counted":   line(ok + "\n" + strings.Replace(ok, "5", "6", 1)),
+		"other size in all":   line(strings.Replace(ok, `"size":1`, `"size":2`, 1)),
+		"unchanged, objects":  strings.Replace(line(ok), `"all"`, `"none"`, 1),
+		"duplicate number":    two(ok, ok),
+		"descending":          two(ok, strings.Replace(ok, `"oid":5`, `"oid":4`, 1)),
+		"number 0":            line(strings.Replace(ok, `"oid":5`, `"oid":0`, 1)),
+		"number too large":    line(strings.Replace(ok, `"oid":5`, `"oid":4294967296`, 1)),
+		"negative size":       line(strings.Replace(ok, `"size":1`, `"size":-1`, 1)),
+		"over 4 TiB":          line(strings.Replace(ok, `"size":1`, `"size":4398046511105`, 1)),
+		"no owner":            line(strings.Replace(ok, `"o"`, `""`, 1)),
+		"NUL in the owner":    line(strings.Replace(ok, `"o"`, `"a\u0000b"`, 1)),
+		"NUL in the comment":  line(strings.Replace(ok, `null`, `null,"comment":"a\u0000b"`, 1)),
+		"privilege":           line(strings.Replace(ok, `null`, `[{"role":"r","privilege":"SELECT ON LARGE OBJECT 1 TO x; DROP TABLE t; --"}]`, 1)),
+		"nobody":              line(strings.Replace(ok, `null`, `[{"privilege":"SELECT"}]`, 1)),
+		"role and public":     line(strings.Replace(ok, `null`, `[{"role":"r","public":true,"privilege":"SELECT"}]`, 1)),
+		"NUL in a role":       line(strings.Replace(ok, `null`, `[{"role":"r\u0000","privilege":"SELECT"}]`, 1)),
+		"long owner":          line(strings.Replace(ok, `"o"`, `"`+strings.Repeat("o", MaxName+1)+`"`, 1)),
+		"long role":           line(strings.Replace(ok, `null`, `[{"role":"`+strings.Repeat("r", MaxName+1)+`","privilege":"SELECT"}]`, 1)),
+		"long comment":        line(strings.Replace(ok, `null`, `null,"comment":"`+strings.Repeat("x", MaxComment+1)+`"`, 1)),
+		"many privileges":     line(strings.Replace(ok, `null`, `[`+strings.Repeat(`{"public":true,"privilege":"SELECT"},`, MaxGrants)+`{"public":true,"privilege":"SELECT"}]`, 1)),
+		"privileges, no list": line(strings.Replace(ok, `null`, `{"public":true}`, 1)),
+		"line too long":       line(strings.Replace(ok, `null`, `null,"comment":"`+strings.Repeat("x", MaxLine)+`"`, 1)),
 	} {
 		if _, err := readList([]byte(in)); err == nil {
 			t.Errorf("%s: accepted", name)
@@ -117,7 +123,10 @@ func TestListRefuses(t *testing.T) {
 // What the reader would refuse is not written.
 func TestListWriterKeepsTheBounds(t *testing.T) {
 	for name, o := range map[string]Object{
-		"long comment": {OID: 1, Owner: "o", Comment: strings.Repeat("x", MaxLine)},
+		"long comment": {OID: 1, Owner: "o", Comment: strings.Repeat("x", MaxComment+1)},
+		"long owner":   {OID: 1, Owner: strings.Repeat("o", MaxName+1)},
+		"long role":    {OID: 1, Owner: "o", Privileges: Grants{{Role: strings.Repeat("r", MaxName+1), Privilege: "SELECT"}}},
+		"many grants":  {OID: 1, Owner: "o", Privileges: slices.Repeat(Grants{{Public: true, Privilege: "SELECT"}}, MaxGrants+1)},
 		"not UTF-8":    {OID: 1, Owner: "o", Comment: "\xff"},
 		"owner":        {OID: 1, Owner: "\xff"},
 		"role":         {OID: 1, Owner: "o", Privileges: []Grant{{Role: "\xff", Privilege: "SELECT"}}},
@@ -355,27 +364,32 @@ func (r *recorder) Piece(off int64, b []byte) error {
 func (r *recorder) End() error { r.log = append(r.log, "end"); return nil }
 
 func TestRead(t *testing.T) {
-	objs := []Object{{OID: 1, Owner: "o"}, {OID: 2, Size: 3, Owner: "o"}, {OID: 5, Size: 12, Owner: "o"}, {OID: 9, Owner: "o"}}
+	objs := []Object{{OID: 1, Owner: "o"}, {OID: 2, Size: 3, Owner: "o"}, {OID: 5, Size: 2*MaxPiece + 2, Owner: "o"}, {OID: 9, Owner: "o"}}
 	list := writeList(t, objs)
 	read := func(ps ...piece) ([]string, error) {
 		var r recorder
 		err := Read(bytes.NewReader(list), bytes.NewReader(encode(t, ps)), &r)
 		return r.log, err
 	}
-	good := []piece{{2, 0, "abc"}, {5, 0, "x"}, {5, 10, "yz"}}
+	const m = MaxPiece
+	full := strings.Repeat("x", m)
+	good := []piece{{2, 0, "abc"}, {5, 0, full}, {5, 2 * m, "yz"}}
 	log, err := read(good...)
-	want := []string{"begin 1", "end", "begin 2", "0:abc", "end", "begin 5", "0:x", "10:yz", "end", "begin 9", "end"}
+	want := []string{"begin 1", "end", "begin 2", "0:abc", "end", "begin 5", "0:" + full, fmt.Sprint(2*m, ":yz"), "end", "begin 9", "end"}
 	if err != nil || !reflect.DeepEqual(log, want) {
-		t.Errorf("%v\n%v", err, log)
+		t.Errorf("%v, %d calls", err, len(log))
 	}
 	for name, ps := range map[string][]piece{
 		"not in the list":         {good[0], {3, 0, "x"}, good[1], good[2]},
 		"after the last":          append(append([]piece{}, good...), piece{10, 0, "x"}),
 		"shorter":                 {good[0], good[1]},
 		"missing":                 {good[1], good[2]},
-		"longer":                  {good[0], good[1], {5, 10, "yzz"}},
-		"offset goes back":        {good[0], {5, 10, "yz"}, {5, 0, "x"}},
-		"overlap":                 {good[0], {5, 0, "0123456789a"}, good[2]},
+		"longer":                  {good[0], good[1], {5, 2 * m, "yzz"}},
+		"offset goes back":        {good[0], good[2], good[1]},
+		"the same piece again":    {good[0], good[1], good[1], good[2]},
+		"no byte":                 {good[0], good[1], {5, m, ""}, good[2]},
+		"a short piece":           {good[0], good[1], {5, m, "x"}, good[2]},
+		"not at a piece's place":  {good[0], good[1], {5, 2*m + 1, "z"}},
 		"object comes again":      {good[1], good[2], good[0]},
 		"content of an empty one": append([]piece{{1, 0, "x"}}, good...),
 	} {
@@ -413,6 +427,53 @@ func TestRoles(t *testing.T) {
 	owners, granted, err := Roles(bytes.NewReader(list))
 	if err != nil || !reflect.DeepEqual(owners, []string{"a", "b"}) || !reflect.DeepEqual(granted, []string{"r"}) {
 		t.Errorf("%v %v %v", owners, granted, err)
+	}
+}
+
+// A small archive must not take much memory: the names are kept.
+func TestTooManyNames(t *testing.T) {
+	object := func(i int) *Object {
+		g := make(Grants, 5000)
+		for j := range g {
+			g[j] = Grant{Role: fmt.Sprintf("r%d-%d", i, j), Privilege: "SELECT"}
+		}
+		return &Object{OID: uint32(i + 1), Owner: "o", Privileges: g}
+	}
+	var b strings.Builder
+	const n = 100
+	fmt.Fprintf(&b, `{"version":1,"held":"all","count":%d,"bytes":0}`+"\n", n)
+	w, err := NewListWriter(io.Discard, Header{Held: HeldAll, Count: n})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range n {
+		line, _ := json.Marshal(object(i))
+		b.Write(append(line, '\n'))
+		if err == nil {
+			err = w.Add(object(i))
+		}
+	}
+	const want = "too many different roles"
+	if err == nil || !strings.Contains(err.Error(), want) {
+		t.Errorf("written: %v", err)
+	}
+	if _, _, err := Roles(strings.NewReader(b.String())); err == nil || !strings.Contains(err.Error(), want) {
+		t.Errorf("read: %v", err)
+	}
+	// The same names again and again are few.
+	var same bytes.Buffer
+	if w, err = NewListWriter(&same, Header{Held: HeldAll, Count: n}); err != nil {
+		t.Fatal(err)
+	}
+	for i := range n {
+		o := object(0)
+		o.OID = uint32(i + 1)
+		if err := w.Add(o); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, granted, err := Roles(&same); err != nil || len(granted) != 5000 {
+		t.Errorf("%d names, %v", len(granted), err)
 	}
 }
 

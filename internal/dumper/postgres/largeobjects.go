@@ -2,7 +2,9 @@ package postgres
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -251,7 +253,7 @@ func planLarge(ctx context.Context, conn *pgx.Conn, cfg *config.Config) (*largeR
 	had := cfg.Base.LargeObjects(cfg.Database) != nil
 	if !cfg.WantsLargeObjects() {
 		if had {
-			return nil, exitcode.Wrap(exitcode.Refused, fmt.Errorf("--base=%s holds the large objects of database %q, and this run leaves them out (--include-table, or --large-objects=none). An increment has to say what became of them: add --large-objects=all, or take a full dump. Nothing was written", cfg.BaseFile, cfg.Database))
+			return nil, exitcode.Wrap(exitcode.Refused, fmt.Errorf("--base=%s holds the large objects of database %q, and this run leaves them out (--include-table, or --large-objects=none). An increment has to say what became of them: add --large-objects=all, or take a full dump. Nothing was written of database %[2]q", cfg.BaseFile, cfg.Database))
 		}
 		return nil, reportLarge(ctx, conn, cfg)
 	}
@@ -260,7 +262,7 @@ func planLarge(ctx context.Context, conn *pgx.Conn, cfg *config.Config) (*largeR
 		return nil, err
 	}
 	if r.unread > 0 {
-		return nil, exitcode.Wrap(exitcode.Refused, fmt.Errorf("postgres: database %q: %s. A dump without them would have rows that refer to nothing. %s. Nothing was written", cfg.Database, r.why(), largeReadAdvice))
+		return nil, exitcode.Wrap(exitcode.Refused, fmt.Errorf("postgres: database %q: %s. A dump without them would have rows that refer to nothing. %s. Nothing was written of database %[1]q", cfg.Database, r.why(), largeReadAdvice))
 	}
 	return r, nil
 }
@@ -556,7 +558,7 @@ func (d *Dumper) CheckLargeObjects(ctx context.Context, cfg *config.Config, data
 	var pe *pgconn.PgError
 	state := cfg.Loaded.LargeObjects(database)
 	if errors.As(err, &pe) && pe.Code == "3D000" { // no such database
-		if state != (resume.LargeLoad{}) {
+		if state.Last != 0 || state.TxID != 0 {
 			return largeGone(database)
 		}
 		return nil
@@ -564,7 +566,7 @@ func (d *Dumper) CheckLargeObjects(ctx context.Context, cfg *config.Config, data
 	if err != nil {
 		return err
 	}
-	if err := settleLarge(ctx, conn, &state); err != nil {
+	if err := settleLarge(ctx, conn, database, &state, list); err != nil {
 		return err
 	}
 	f, err := list()
@@ -631,7 +633,7 @@ func (d *Dumper) CheckLargeObjects(ctx context.Context, cfg *config.Config, data
 	if taken > int64(len(first)) {
 		more = ", ..."
 	}
-	return exitcode.Wrap(exitcode.Refused, fmt.Errorf("database %q has %d large object(s) with a number that the dump also has: %s%s. Rows refer to a large object by its number, so each must get its own back, and none that is there is changed. %s. To restore without large objects, add --large-objects=none. Nothing was loaded",
+	return exitcode.Wrap(exitcode.Refused, fmt.Errorf("database %q has %d large object(s) with a number that the dump also has: %s%s. Rows refer to a large object by its number, so each must get its own back, and none that is there is changed. %s. To restore without large objects, add --large-objects=none. This run loaded nothing",
 		database, taken, strings.Join(first, ", "), more, largeWaysOut))
 }
 
@@ -639,47 +641,137 @@ func largeGone(database string) error {
 	return exitcode.Wrap(exitcode.Refused, fmt.Errorf("large objects that this restore had loaded into %s are no longer there: something else removed them. Create the database anew, delete the --resume file and restore from the beginning", database))
 }
 
-// settleLarge finds out what became of a transaction whose COMMIT was sent, or
-// was about to be, when an earlier attempt ended.
-func settleLarge(ctx context.Context, conn *pgx.Conn, s *resume.LargeLoad) error {
-	if s.TxID == 0 {
+// endLargeSession ends the session of an earlier attempt, if the server still
+// has it. When a line is cut the server does not notice, and goes on waiting
+// with an open transaction; one that creates the same objects would wait for
+// that for as long. A login may end its own sessions.
+func endLargeSession(ctx context.Context, conn *pgx.Conn, name string) error {
+	if name == "" {
 		return nil
 	}
 	for wait := 0; ; wait++ {
-		var status *string
-		if err := conn.QueryRow(ctx, "SELECT pg_catalog.txid_status($1)", s.TxID).Scan(&status); err != nil {
-			return fmt.Errorf("ask what became of transaction %d: %w", s.TxID, err)
+		var left int
+		if err := conn.QueryRow(ctx, `SELECT count(pg_catalog.pg_terminate_backend(pid)) FROM pg_catalog.pg_stat_activity
+			WHERE application_name = $1 AND usename = session_user AND pid <> pg_catalog.pg_backend_pid()`, name).Scan(&left); err != nil {
+			return fmt.Errorf("end the session of an earlier attempt: %w", err)
 		}
-		switch {
-		case status == nil:
-			return exitcode.Wrap(exitcode.Refused, fmt.Errorf("the load of the large objects was interrupted in transaction %d, and the server no longer knows whether that was committed. Create the database anew, delete the --resume file and restore from the beginning", s.TxID))
-		case *status == "committed":
-			s.Last, s.TxID, s.TxLast = s.TxLast, 0, 0
+		if left == 0 {
 			return nil
-		case *status == "aborted":
-			s.TxID, s.TxLast = 0, 0
-			return nil
-		case wait == 60:
-			return fmt.Errorf("transaction %d of an earlier attempt to load large objects is still open on the server; end that session, or wait, and run this again", s.TxID)
+		}
+		if wait == 120 {
+			return fmt.Errorf("the session of an earlier attempt to load large objects, %q in pg_stat_activity, does not end; end it, or wait, and run this again", name)
 		}
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		case <-time.After(time.Second):
+		case <-time.After(500 * time.Millisecond):
 		}
 	}
 }
 
+// settleLarge finds out what became of an earlier attempt: it ends its session
+// and looks whether the transaction is committed whose COMMIT was sent, or
+// about to be. The server's record of transactions cannot tell. After a crash
+// it can give an ID again that it had not written down, to anybody. So the
+// objects must be there, and be that transaction's.
+func settleLarge(ctx context.Context, conn *pgx.Conn, database string, s *resume.LargeLoad, list dumper.Opener) error {
+	if err := endLargeSession(ctx, conn, s.Session); err != nil {
+		return err
+	}
+	s.Session = ""
+	if s.TxID == 0 {
+		return nil
+	}
+	f, err := list()
+	if err != nil {
+		return exitcode.Wrap(exitcode.Archive, err)
+	}
+	defer f.Close()
+	l, err := largeobject.OpenList(f)
+	if err != nil {
+		return exitcode.Wrap(exitcode.Archive, err)
+	}
+	var want, there, ours int64
+	var first, last uint32
+	var oids []uint32
+	look := func() error {
+		var n, own int64
+		if err := conn.QueryRow(ctx, "SELECT count(*), count(*) FILTER (WHERE xmin::text = $2) FROM pg_catalog.pg_largeobject_metadata WHERE oid = ANY($1::oid[])",
+			oids, strconv.FormatUint(uint64(uint32(s.TxID)), 10)).Scan(&n, &own); err != nil {
+			return fmt.Errorf("look up large objects: %w", err)
+		}
+		there, ours, oids = there+n, ours+own, oids[:0]
+		return nil
+	}
+	for last < s.TxLast {
+		o, err := l.Next()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return exitcode.Wrap(exitcode.Archive, err)
+		}
+		if o.OID <= s.Last || o.OID > s.TxLast {
+			last = max(last, o.OID)
+			continue
+		}
+		if want++; want == 1 {
+			first = o.OID
+		}
+		last = o.OID
+		if oids = append(oids, o.OID); len(oids) == largeLookup {
+			if err := look(); err != nil {
+				return err
+			}
+		}
+	}
+	if err := look(); err != nil {
+		return err
+	}
+	switch landed(want, there, ours) {
+	case largeCommitted:
+		s.Last, s.Digest = s.TxLast, s.TxDigest
+	case largeNotCommitted:
+	default:
+		return exitcode.Wrap(exitcode.Refused, fmt.Errorf("the load of the large objects of %s was interrupted at a COMMIT, and it cannot be told whether the server did it: of the %d object(s) from %d to %d, %d are there, and %d are as that transaction left them. Something else made or changed the others, or the archive is not the same. Create the database anew, delete the --resume file and restore from the beginning; or, if nobody needs the ones that are there, remove those that the archive has too with lo_unlink, and run this again. This run loaded nothing",
+			database, want, first, s.TxLast, there, ours))
+	}
+	s.TxID, s.TxLast, s.TxDigest = 0, 0, ""
+	return nil
+}
+
+// What became of a transaction.
+const (
+	largeUnknown = iota
+	largeCommitted
+	largeNotCommitted
+)
+
+// landed tells from the objects of a transaction what became of it: want is
+// how many it was to create, there how many exist, and ours how many of those
+// were last changed by a transaction of that ID.
+func landed(want, there, ours int64) int {
+	switch {
+	case want == 0:
+		return largeUnknown // it had one at least: the list is another
+	case there == 0:
+		return largeNotCommitted
+	case ours == want:
+		return largeCommitted
+	}
+	return largeUnknown
+}
+
 // LoadLargeObjects is part of dumper.LargeObjectStore. Each object comes whole
 // or not at all. After a lost connection the load goes on behind the last
-// transaction that the server has committed.
+// transaction that was committed.
 func (d *Dumper) LoadLargeObjects(ctx context.Context, cfg *config.Config, database string, list, data dumper.Opener) error {
 	state := cfg.Loaded.LargeObjects(database)
 	for attempt := 1; ; attempt++ {
 		before := state.Last
 		conn, err := d.ensureDB(ctx, database)
 		if err == nil {
-			if err = settleLarge(ctx, conn, &state); err == nil {
+			if err = settleLarge(ctx, conn, database, &state, list); err == nil {
 				err = loadLarge(ctx, conn, cfg, database, &state, list, data)
 			}
 			if err != nil && !conn.IsClosed() {
@@ -687,12 +779,12 @@ func (d *Dumper) LoadLargeObjects(ctx context.Context, cfg *config.Config, datab
 			}
 		}
 		if state.TxID == 0 {
-			// While the server still knows what became of the last one.
 			if serr := cfg.Loaded.SetLargeObjects(database, state); err == nil {
 				err = serr
 			}
 		}
 		if err == nil {
+			_, _ = conn.Exec(ctx, "RESET application_name")
 			return nil
 		}
 		if state.Last > before {
@@ -722,19 +814,35 @@ type largeLoader struct {
 	defaults map[string]*defaultPrivileges // by owner; "" is the login
 
 	send    *pgconn.Batch
-	queued  int // bytes of content in send
+	queued  int   // bytes in send
+	size    int64 // weight of cur
 	open    bool
 	batch   largeBatch
 	role    string
 	cur     *largeobject.Object
 	heavy   bool
 	skip    bool
+	passed  bool // sameArchive found no fault
 	created bool
-	last    uint32 // object that is whole in the transaction
+	last    uint32           // object that is whole in the transaction
+	sum     *largeobject.Sum // of all that was read
 }
 
 func loadLarge(ctx context.Context, conn *pgx.Conn, cfg *config.Config, database string, state *resume.LargeLoad, list, data dumper.Opener) error {
-	l := &largeLoader{ctx: ctx, conn: conn, cfg: cfg, database: database, state: state, send: &pgconn.Batch{}}
+	l := &largeLoader{ctx: ctx, conn: conn, cfg: cfg, database: database, state: state, send: &pgconn.Batch{}, sum: largeobject.NewSum()}
+	// So that this session can be found and ended if the line to it is cut.
+	// It is on record before the session takes any lock.
+	name := make([]byte, 8)
+	if _, err := rand.Read(name); err != nil {
+		return err
+	}
+	state.Session = "dbdr large objects " + hex.EncodeToString(name)
+	if err := cfg.Loaded.SetLargeObjects(database, *state); err != nil {
+		return err
+	}
+	if _, err := conn.Exec(ctx, "SELECT pg_catalog.set_config('application_name', $1, false)", state.Session); err != nil {
+		return err
+	}
 	var err error
 	if l.defaults, err = largeDefaults(ctx, conn); err != nil {
 		return err
@@ -757,7 +865,14 @@ func loadLarge(ctx context.Context, conn *pgx.Conn, cfg *config.Config, database
 		return err
 	}
 	// Both entries were read to their end, and are what the dump wrote.
-	return l.commit()
+	if err := l.sameArchive(); err != nil {
+		return err
+	}
+	if err := l.commit(); err != nil {
+		return err
+	}
+	state.Session = ""
+	return nil
 }
 
 // errServer marks what is not the archive's fault.
@@ -770,6 +885,20 @@ func (l *largeLoader) sent(err error) error {
 	if errors.As(err, &s) {
 		return s
 	}
+	return nil
+}
+
+// sameArchive refuses if the objects that were passed over are not the ones
+// that were loaded. It is asked when they have all been read, and before
+// anything else is loaded.
+func (l *largeLoader) sameArchive() error {
+	if l.passed {
+		return nil
+	}
+	if l.state.Last != 0 && l.sum.String() != l.state.Digest {
+		return exitcode.Wrap(exitcode.Refused, fmt.Errorf("the archive is not what was loaded into %s: its large objects up to number %d, which an earlier run loaded, are others now. That archive, or this one, is damaged or was replaced. Create the database anew, delete the --resume file and restore from the beginning. This run loaded no large object", l.database, l.state.Last))
+	}
+	l.passed = true
 	return nil
 }
 
@@ -808,18 +937,40 @@ func largeDefaults(ctx context.Context, conn *pgx.Conn) (map[string]*defaultPriv
 	return out, rows.Err()
 }
 
-func (l *largeLoader) sql(q string) { l.send.ExecParams(q, nil, nil, nil, nil) }
+func (l *largeLoader) sql(q string) {
+	l.send.ExecParams(q, nil, nil, nil, nil)
+	l.queued += len(q) + statementCost
+}
+
+// sendSome sends what is queued if it is much.
+func (l *largeLoader) sendSome() error {
+	if l.queued < largeSendBytes {
+		return nil
+	}
+	_, err := l.flush()
+	return err
+}
 
 func (l *largeLoader) Begin(o *largeobject.Object) error {
 	l.cur, l.created = o, false
-	if l.skip = o.OID <= l.state.Last; l.skip {
-		return nil
+	if l.skip = o.OID <= l.state.Last; !l.skip {
+		if err := l.sameArchive(); err != nil {
+			return err
+		}
+	}
+	l.size = l.weight(o)
+	if l.skip {
+		return l.sumUp(o)
 	}
 	l.heavy = o.Comment != "" || !l.cfg.NoPrivileges && (o.Privileges != nil || l.defaultsOf(o) != nil)
-	if l.batch.full(o.Size, l.heavy) {
+	if l.batch.full(l.size, l.heavy) {
 		if err := l.commit(); err != nil {
 			return err
 		}
+	}
+	// After the commit, whose digest ends with the object before this one.
+	if err := l.sumUp(o); err != nil {
+		return err
 	}
 	if !l.open {
 		l.sql("BEGIN")
@@ -835,6 +986,26 @@ func (l *largeLoader) Begin(o *largeobject.Object) error {
 	return nil
 }
 
+func (l *largeLoader) sumUp(o *largeobject.Object) error {
+	l.sum.Object(o.OID, o.Size)
+	return l.sum.Meta(o)
+}
+
+// weight is how much an object adds to its transaction, and to what is sent:
+// a comment and privileges take room as content does.
+func (l *largeLoader) weight(o *largeobject.Object) int64 {
+	n := o.Size + int64(len(o.Comment))
+	if !l.cfg.NoPrivileges {
+		for _, g := range o.Privileges {
+			n += int64(len(g.Role)) + statementCost
+		}
+	}
+	return n
+}
+
+// statementCost is about what a statement takes beside its content.
+const statementCost = 100
+
 func (l *largeLoader) defaultsOf(o *largeobject.Object) *defaultPrivileges {
 	if l.cfg.NoOwner {
 		return l.defaults[""]
@@ -846,8 +1017,8 @@ func (l *largeLoader) defaultsOf(o *largeobject.Object) *defaultPrivileges {
 var binaryFormat = []int16{pgtype.BinaryFormatCode, pgtype.BinaryFormatCode, pgtype.BinaryFormatCode}
 
 func (l *largeLoader) Piece(off int64, data []byte) error {
-	if l.skip {
-		return nil
+	if err := l.sum.Piece(l.cur.OID, off, data); err != nil || l.skip {
+		return err
 	}
 	oid := binary.BigEndian.AppendUint32(nil, l.cur.OID)
 	if !l.created && off == 0 && !l.ownerMayNot() {
@@ -858,16 +1029,14 @@ func (l *largeLoader) Piece(off int64, data []byte) error {
 		l.send.ExecParams("SELECT pg_catalog.lo_put($1, $2, $3)", [][]byte{oid, at, data}, []uint32{pgtype.OIDOID, pgtype.Int8OID, pgtype.ByteaOID}, binaryFormat, nil)
 	}
 	l.created = true
-	if l.queued += len(data); l.queued >= largeSendBytes {
-		_, err := l.flush()
-		return err
-	}
-	return nil
+	l.queued += len(data) + statementCost
+	return l.sendSome()
 }
 
 func (l *largeLoader) create() {
 	if !l.created {
 		l.send.ExecParams("SELECT pg_catalog.lo_create($1)", [][]byte{binary.BigEndian.AppendUint32(nil, l.cur.OID)}, []uint32{pgtype.OIDOID}, binaryFormat[:1], nil)
+		l.queued += statementCost
 		if l.ownerMayNot() {
 			l.sql(fmt.Sprintf("GRANT ALL ON LARGE OBJECT %d TO CURRENT_USER", l.cur.OID))
 		}
@@ -888,14 +1057,17 @@ func (l *largeLoader) End() error {
 	if !l.cfg.NoPrivileges {
 		for _, s := range largePrivileges(l.cur, l.cfg.NoOwner, l.defaultsOf(l.cur)) {
 			l.sql(s)
+			if err := l.sendSome(); err != nil {
+				return err
+			}
 		}
 	}
 	if l.cur.Comment != "" {
 		l.sql(fmt.Sprintf("COMMENT ON LARGE OBJECT %d IS %s", l.cur.OID, quoteLiteral(l.cur.Comment)))
 	}
-	l.batch.add(l.cur.Size, l.heavy)
+	l.batch.add(l.size, l.heavy)
 	l.last = l.cur.OID
-	return nil
+	return l.sendSome()
 }
 
 // flush sends what is queued and returns the last statement's result.
@@ -917,7 +1089,8 @@ func (l *largeLoader) flush() (*pgconn.Result, error) {
 }
 
 // commit ends the open transaction. Its ID is on record before the COMMIT is
-// sent, so that if the answer does not come the server can be asked.
+// sent, so that if the answer does not come the objects can be told from
+// somebody else's.
 func (l *largeLoader) commit() error {
 	if !l.open {
 		return nil
@@ -931,7 +1104,8 @@ func (l *largeLoader) commit() error {
 	if l.state.TxID, err = strconv.ParseInt(string(res.Rows[0][0]), 10, 64); err != nil {
 		return errServer{err}
 	}
-	l.state.TxLast = last
+	digest := l.sum.String()
+	l.state.TxLast, l.state.TxDigest = last, digest
 	if err := l.cfg.Loaded.SetLargeObjects(l.database, *l.state); err != nil {
 		return errServer{err}
 	}
@@ -942,7 +1116,7 @@ func (l *largeLoader) commit() error {
 	if tag := res.CommandTag.String(); tag != "COMMIT" {
 		return errServer{fmt.Errorf("the server answered %s to a COMMIT", tag)}
 	}
-	*l.state = resume.LargeLoad{Last: last}
+	*l.state = resume.LargeLoad{Last: last, Digest: digest, Session: l.state.Session}
 	l.open, l.batch = false, largeBatch{}
 	return nil
 }

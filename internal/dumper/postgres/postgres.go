@@ -18,6 +18,7 @@ import (
 	"io"
 	"net"
 	"net/url"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -377,7 +378,22 @@ func (d *Dumper) Dump(ctx context.Context, w io.Writer, cfg *config.Config) erro
 // matviews were created is needed here -- this is safe to call even when
 // nothing needs refreshing.
 func (d *Dumper) Finalize(ctx context.Context, cfg *config.Config) error {
-	for dbName, conn := range d.conns {
+	var names []string
+	for name := range d.conns {
+		names = append(names, name)
+	}
+	slices.Sort(names)
+	for _, dbName := range names {
+		// A connection may be lost by now: the server was restarted during
+		// the load, and only the load needed a new one. pgx finds that out
+		// when it uses it.
+		conn, err := d.ensureDB(ctx, dbName)
+		if err == nil && conn.Ping(ctx) != nil {
+			conn, err = d.ensureDB(ctx, dbName)
+		}
+		if err != nil {
+			return err
+		}
 		rows, err := conn.Query(ctx, `SELECT schemaname, matviewname FROM pg_matviews WHERE NOT ispopulated`)
 		if err != nil {
 			return fmt.Errorf("postgres: query pg_matviews in %q: %w", dbName, err)

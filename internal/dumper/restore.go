@@ -2,7 +2,9 @@ package dumper
 
 import (
 	"context"
+	"fmt"
 	"io"
+	"strings"
 
 	"github.com/littlebitlabs/dbdr/internal/config"
 )
@@ -73,10 +75,54 @@ type TableProfiler interface {
 // server-wide roles that no dump creates (PostgreSQL). A restore asks it
 // before it changes anything.
 type RoleChecker interface {
-	// CheckRoles returns the roles of roles the server does not have,
-	// and the roles of owners that exist but that the login could not
-	// make the owner of an object.
-	CheckRoles(ctx context.Context, roles, owners []string) (missing, notMember []string, err error)
+	// CheckRoles looks up the roles that roles names.
+	CheckRoles(ctx context.Context, roles RolesNeeded) (RolesLacking, error)
+}
+
+// RolesNeeded are the roles that a restore names.
+type RolesNeeded struct {
+	All    []string // each one
+	Owners []string // those of All that it would make the owner of something
+	// Creators are those of All as which it would create something: the
+	// owners of large objects.
+	Creators []string
+}
+
+// RolesLacking is what is in the way.
+type RolesLacking struct {
+	Missing   []string // the server does not have them
+	NotMember []string // owners and creators the login is not a member of
+	// NotSet are creators the login is a member of, and may not become;
+	// Grants are the statements that change that.
+	NotSet, Grants []string
+}
+
+// Why says what is lacking, and what helps. It is "" if nothing is.
+func (l *RolesLacking) Why() (why, help string) {
+	var whys, helps []string
+	if len(l.Missing) > 0 {
+		whys = append(whys, "the server has no role "+someNames(l.Missing, ", "))
+	}
+	if len(l.NotMember) > 0 {
+		whys = append(whys, "this login is neither a superuser nor a member of "+someNames(l.NotMember, ", ")+", so it cannot make them the owner of anything")
+	}
+	if len(whys) > 0 {
+		helps = append(helps, "Roles belong to the server and no dump creates them: create them first, and make the login a member of the owners")
+	}
+	if len(l.NotSet) > 0 {
+		whys = append(whys, "this login is a member of "+someNames(l.NotSet, ", ")+", but without the SET option, and a large object is created by its owner")
+		helps = append(helps, "A role that may can give the login that option: "+someNames(l.Grants, "; "))
+	}
+	return strings.Join(whys, "; "), strings.Join(helps, ". ")
+}
+
+// someNames joins names, and only counts what is after the first 20.
+func someNames(names []string, by string) string {
+	const most = 20
+	if len(names) <= most {
+		return strings.Join(names, by)
+	}
+	return fmt.Sprintf("%s%sand %d more", strings.Join(names[:most], by), by, len(names)-most)
 }
 
 // LocaleChecker is implemented by a backend whose databases can compare

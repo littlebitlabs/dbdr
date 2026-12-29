@@ -130,4 +130,5 @@ integration cases `ch-view-through`, `ch-view-refresh`, `ch-view-renamed`,
 Bug 33 was found on 2026-12-29 while bug 26 was researched, and reproduced that
 day on PostgreSQL 17.10 and 18. v0.24.1 names what is missing. Three independent
 reviews approved the design that day, with changes. The fix is checked by the
-integration case `pg-large-objects`, on PostgreSQL 17.10 and 18.
+integration cases `pg-large-objects` and, for what two more reviews found in it,
+`pg-large-objects-faults`, on PostgreSQL 17.10 and 18.

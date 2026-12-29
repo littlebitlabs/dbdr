@@ -279,8 +279,8 @@ func runRestore(args []string) (err error) {
 		return err
 	}
 	if rargs.DryRun {
-		schemaRoles, ownerRoles = union(schemaRoles, largeOwners, largeGranted), union(ownerRoles, largeOwners)
-		return dryRunRestore(ctx, d, connCfg, rargs, files, schemaStmts, schemaRoles, ownerRoles, portableSchema, portableData)
+		roles := dumper.RolesNeeded{All: union(schemaRoles, largeOwners, largeGranted), Owners: ownerRoles, Creators: largeOwners}
+		return dryRunRestore(ctx, d, connCfg, rargs, files, schemaStmts, roles, portableSchema, portableData)
 	}
 
 	// Roles belong to the server and no dump creates them. A schema
@@ -288,20 +288,20 @@ func runRestore(args []string) (err error) {
 	// way through, with the rows already loaded; found here, nothing
 	// has been changed yet.
 	if rc, ok := d.(dumper.RoleChecker); ok && len(schemaRoles) > 0 {
-		missing, notMember, err := rc.CheckRoles(ctx, schemaRoles, ownerRoles)
+		lacking, err := rc.CheckRoles(ctx, dumper.RolesNeeded{All: schemaRoles, Owners: ownerRoles})
 		if err != nil {
 			return err
 		}
-		if err := rolesError(rargs.SchemaPath, missing, notMember); err != nil {
+		if err := rolesError(rargs.SchemaPath, lacking); err != nil {
 			return err
 		}
 	}
 	if rc, ok := d.(dumper.RoleChecker); ok && len(largeOwners)+len(largeGranted) > 0 {
-		missing, notMember, err := rc.CheckRoles(ctx, union(largeOwners, largeGranted), largeOwners)
+		lacking, err := rc.CheckRoles(ctx, dumper.RolesNeeded{All: union(largeOwners, largeGranted), Creators: largeOwners})
 		if err != nil {
 			return err
 		}
-		if err := rolesError("a large object in "+rargs.DataPath, missing, notMember); err != nil {
+		if err := rolesError("a large object in "+rargs.DataPath, lacking); err != nil {
 			return err
 		}
 	}
@@ -528,21 +528,15 @@ func noteLeftOut(rargs *restoreArgs) {
 	}
 }
 
-// rolesError is the refusal of a restore whose schema file names roles
-// the destination cannot use.
-func rolesError(schemaPath string, missing, notMember []string) error {
-	if len(missing) == 0 && len(notMember) == 0 {
+// rolesError is the refusal of a restore whose files name roles the
+// destination cannot use.
+func rolesError(path string, lacking dumper.RolesLacking) error {
+	why, help := lacking.Why()
+	if why == "" {
 		return nil
 	}
-	var why []string
-	if len(missing) > 0 {
-		why = append(why, fmt.Sprintf("the server has no role %s", strings.Join(missing, ", ")))
-	}
-	if len(notMember) > 0 {
-		why = append(why, fmt.Sprintf("this login is neither a superuser nor a member of %s, so it cannot make them the owner of anything", strings.Join(notMember, ", ")))
-	}
-	return exitcode.Wrap(exitcode.Refused, fmt.Errorf("%s names roles this restore cannot use: %s. Roles belong to the server and no dump creates them: create them first, or restore with --no-owner and/or --no-privileges to leave those statements out. Nothing was changed",
-		schemaPath, strings.Join(why, "; ")))
+	return exitcode.Wrap(exitcode.Refused, fmt.Errorf("%s names roles this restore cannot use: %s. %s; or restore with --no-owner and/or --no-privileges to leave those statements out. Nothing was changed",
+		path, why, help))
 }
 
 // createDatabaseRE matches the CREATE DATABASE statement a dbdr schema

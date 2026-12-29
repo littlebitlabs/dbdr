@@ -63,9 +63,7 @@ type RestorePlan struct {
 
 	// Roles is the roles the schema file names in the statements this
 	// restore would run, and those of the large objects it would load;
-	// OwnerRoles are the ones among them it would make an owner.
-	Roles      []string
-	OwnerRoles []string
+	Roles RolesNeeded
 
 	// LargeObjects opens the list of the large objects that would be
 	// loaded; nil if there are none.

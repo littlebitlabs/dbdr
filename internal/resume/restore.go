@@ -45,10 +45,18 @@ type LargeLoad struct {
 	// committed. That one and those before it are there; any later one that
 	// is there is not this restore's.
 	Last uint32 `json:"last_oid"`
-	// TxID is the ID of a transaction whose COMMIT was about to be sent, and
-	// TxLast its last object. What became of it, the server says.
-	TxID   int64  `json:"txid,omitempty"`
-	TxLast uint32 `json:"txid_last_oid,omitempty"`
+	// Digest is a checksum of all that the archive has of the objects up to
+	// Last. An archive with another one is not the one they are from.
+	Digest string `json:"digest,omitempty"`
+	// TxID is the ID of a transaction whose COMMIT was about to be sent,
+	// TxLast its last object, and TxDigest the Digest up to that. What became
+	// of it, the objects say.
+	TxID     int64  `json:"txid,omitempty"`
+	TxLast   uint32 `json:"txid_last_oid,omitempty"`
+	TxDigest string `json:"txid_digest,omitempty"`
+	// Session is the name that the server has of the session that loads. It
+	// may still be there, and hold its locks, when its client is not.
+	Session string `json:"session,omitempty"`
 }
 
 // StoppedView is a ClickHouse view whose schedule is off.

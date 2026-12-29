@@ -211,23 +211,16 @@ func (d *Dumper) PreflightRestore(ctx context.Context, cfg *config.Config, plan 
 
 	// Roles the schema file names: checked first, and whether or not
 	// the database exists, because roles belong to the server.
-	if len(plan.Roles) > 0 {
+	if len(plan.Roles.All) > 0 {
 		r := dumper.Check{Name: "roles", Status: dumper.CheckOK,
-			Detail: fmt.Sprintf("the server has all %d role(s) that the restore needs", len(plan.Roles))}
-		missing, notMember, err := d.CheckRoles(ctx, plan.Roles, plan.OwnerRoles)
+			Detail: fmt.Sprintf("the server has all %d role(s) that the restore needs", len(plan.Roles.All))}
+		lacking, err := d.CheckRoles(ctx, plan.Roles)
 		if err != nil {
 			return nil, err
 		}
-		var why []string
-		if len(missing) > 0 {
-			why = append(why, "the server has no role "+strings.Join(missing, ", "))
-		}
-		if len(notMember) > 0 {
-			why = append(why, "the login is neither a superuser nor a member of "+strings.Join(notMember, ", ")+", so it cannot make them an owner")
-		}
-		if len(why) > 0 {
+		if why, help := lacking.Why(); why != "" {
 			r.Status = dumper.CheckFail
-			r.Detail = strings.Join(why, "; ") + ". Create the roles first, or restore with --no-owner and/or --no-privileges"
+			r.Detail = why + ". " + help + "; or restore with --no-owner and/or --no-privileges"
 		}
 		checks = append(checks, r)
 	}

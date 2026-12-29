@@ -54,7 +54,7 @@
 #        ch-sql-types pg-dotted-names pg-schema-complete
 #        pg-reported                                   (bug 0026)
 #        pg-extension                                  (bug 0032)
-#        pg-large-objects                              (bug 0033)
+#        pg-large-objects pg-large-objects-faults      (bug 0033)
 #        pg-not-owner                                  (bugs 0026, 0032)
 #        pg-vector   (needs pgvector in the Postgres image; issue #32)
 #
@@ -123,7 +123,7 @@ ALL_CASES=(ch-sql ch-native ch-portable-ch ch-portable-pg pg-native pg-portable-
   s3-formats s3-failures resume-dump resume-restore ch-incremental pg-incremental
   portable-missing-file portable-schemas ch-mv-inner ch-mv-target hostile-names
   portable-values pg-not-valid ch-materialized
-  ch-sql-types pg-dotted-names pg-schema-complete pg-reported pg-extension pg-not-owner pg-large-objects
+  ch-sql-types pg-dotted-names pg-schema-complete pg-reported pg-extension pg-not-owner pg-large-objects pg-large-objects-faults
   ch-view-through ch-view-refresh ch-view-renamed ch-detached ch-engines portable-views portable-again)
 [ ${#CASES[@]} -eq 0 ] && CASES=("${ALL_CASES[@]}")
 for c in "${CASES[@]}"; do
@@ -5737,6 +5737,162 @@ SQL
   expect_eq "pg-large-objects (many: owners, privileges, comments)" "$(lo_meta $IT_NAME-pg-src it_lo2 | md5sum)" "$(lo_meta $IT_NAME-pg-dst it_lo2 | md5sum)"
   echo "ok   pg-large-objects (20,000 with owner, privileges and comment, and one of 400 MiB, in $up and $down MiB of memory)"
   pg_done it_lo; pg_done it_lo2; pg_done it_lo3 $roles '"it lo ""x"'
+}
+
+# Bug 0033, what the reviews of its fix found. Each part is by itself.
+lof_src() { # objects in three transactions or more, the middle one slow
+  pg_fresh it_lo
+  pg_load $IT_NAME-pg-src it_lo <<'SQL'
+CREATE TABLE t (id int); INSERT INTO t VALUES (1);
+SELECT count(lo_from_bytea(20000 + g, sha256(g::text::bytea))) FROM generate_series(1, 100) g;
+SELECT lo_from_bytea(30000, (SELECT string_agg(sha512(g::text::bytea), '' ORDER BY g) FROM generate_series(1, 320000) g));
+SELECT count(lo_from_bytea(40000 + g, sha256(g::text::bytea))) FROM generate_series(1, 1500) g;
+SQL
+  dbdr_pg_src -db=it_lo --only=data -fmt=native --schema-output="$LOF/s.sql" -o="$LOF/a.zip"
+}
+lof_load() { "$WORK/dbdr" restore -e=postgres -un=postgres -pn="$PG_DST" --tls=disable -s="$LOF/s.sql" --resume="$LOF/state" "$@"; }
+# lof_state <transaction ID> -- as if 30000 were in that one, not known to be
+# committed, and what comes before it were
+lof_state() { python3 -c 'import json, sys
+s = json.load(open(sys.argv[1])); l = s["large_objects"]["it_lo"]; l.update(last_oid=20100, digest=l.get("txid_digest"), txid=int(sys.argv[2]), txid_last_oid=30000); json.dump(s, open(sys.argv[1], "w"))' "$LOF/state" "$1"; }
+# lof_kill -- a restore killed in the transaction of object 30000
+lof_kill() {
+  lo_drop_dst it_lo; rm -f "$LOF/state"*
+  res_kill "$1" KILL "$LOF/state" "s.get('large_objects', {}).get('it_lo', {}).get('txid_last_oid', 0) == 20100" "$WORK/dbdr" restore -e=postgres -un=postgres -pn="$PG_DST" --tls=disable -s="$LOF/s.sql" --resume="$LOF/state" -d="$LOF/a.zip" --max-rate=5MB
+}
+# lof_mem <label> <exit status> <most MiB> <archive>
+lof_mem() {
+  local out rc=0; pg_q $IT_NAME-pg-dst postgres "CREATE DATABASE it_lof" >/dev/null
+  out="$(python3 - "$WORK/dbdr" restore -e=postgres -un=postgres -pn="$PG_DST" --tls=disable -d="$4" 2>&1 <<'PY'
+import resource, subprocess, sys
+p = subprocess.run(sys.argv[1:], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+m = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
+print(p.returncode, m // (1 << 20 if sys.platform == "darwin" else 1 << 10), p.stdout.decode()[-300:])
+PY
+)" || rc=$?
+  lo_drop_dst it_lof
+  read -r rc mib _ <<<"$out"
+  [ "$rc" = "$2" ] && [ "$mib" -lt "$3" ] || { echo "FAIL $1: exit status $rc, want $2; $mib MiB, at most $3: $(tail -2 <<<"$out")" >&2; return 1; }
+  echo "ok   $1 (exit $rc, $mib MiB)"
+}
+
+lof_1() { # the archive was damaged when it was loaded, and is good now
+  lof_src
+  cp "$LOF/a.zip" "$LOF/b.zip"; lo_flip "$LOF/b.zip" it_lo/largeobjects.data 3000000
+  lo_drop_dst it_lo; rm -f "$LOF/state"*
+  rc_is "pg-large-objects-faults (1: a flipped byte in the middle)" 6 "checksum" lof_load -d="$LOF/b.zip"
+  cp "$LOF/a.zip" "$LOF/b.zip"
+  rc_is "pg-large-objects-faults (1: the good archive in its place)" 4 "is not what was loaded" lof_load -d="$LOF/b.zip"
+}
+lof_2() { # what became of the last transaction
+  lof_src; local want tx; want="$(lo_sum $IT_NAME-pg-src it_lo)"
+  lof_kill "pg-large-objects-faults (2)"
+  tx="$(pg_q $IT_NAME-pg-dst it_lo "SELECT txid_current()")"; lof_state $tx
+  lof_load -d="$LOF/a.zip"
+  compare "pg-large-objects-faults (2: the ID of somebody else's transaction)" "$want" "$(lo_sum $IT_NAME-pg-dst it_lo)"
+  lof_kill "pg-large-objects-faults (2)"
+  lof_state $((tx + 1000000))
+  lof_load -d="$LOF/a.zip"
+  compare "pg-large-objects-faults (2: an ID the server does not know yet)" "$want" "$(lo_sum $IT_NAME-pg-dst it_lo)"
+  lof_kill "pg-large-objects-faults (2)"
+  pg_q $IT_NAME-pg-dst it_lo "SELECT lo_from_bytea(30000, 'mine')" >/dev/null
+  tx="$(pg_q $IT_NAME-pg-dst it_lo "SELECT txid_current()")"; lof_state $tx
+  rc_is "pg-large-objects-faults (2: somebody else's object)" 4 "30000" lof_load -d="$LOF/a.zip"
+  expect_eq "pg-large-objects-faults (2: it is as it was)" mine "$(pg_q $IT_NAME-pg-dst it_lo "SELECT convert_from(lo_get(30000), 'UTF8')")"
+}
+lof_2b() { # the server crashes: every connection is gone, also those that wait
+  lof_src; local pid
+  lo_drop_dst it_lo; rm -f "$LOF/state"*
+  lof_load -d="$LOF/a.zip" --max-rate=5MB >"$WORK/res.log" 2>&1 & pid=$!
+  while [ "$(res_state "$LOF/state" "s.get('large_objects', {}).get('it_lo', {}).get('txid_last_oid', 0) == 20100")" != True ]; do kill -0 $pid; sleep 0.05; done
+  docker kill $IT_NAME-pg-dst >/dev/null; docker start $IT_NAME-pg-dst >/dev/null
+  wait $pid || { echo "FAIL pg-large-objects-faults (2b: a crash of the server)" >&2; tail -4 "$WORK/res.log" >&2; return 1; }
+  compare "pg-large-objects-faults (2b: a crash of the server)" "$(lo_sum $IT_NAME-pg-src it_lo)" "$(lo_sum $IT_NAME-pg-dst it_lo)"
+}
+lof_3() { # small archives that ask for much memory
+  python3 - "$LOF" <<'PY'
+import json, struct, sys, zipfile
+def write(name, objects, data):
+    z = zipfile.ZipFile(f"{sys.argv[1]}/{name}.zip", "w", zipfile.ZIP_DEFLATED)
+    with z.open("it_lof/largeobjects.list", "w") as f:
+        n = [0, 0]
+        def lines():
+            for o in objects(): n[0] += 1; n[1] += o["size"]; yield json.dumps(o)
+        for _ in lines(): pass
+        f.write(json.dumps({"version": 1, "held": "all", "count": n[0], "bytes": n[1]}).encode() + b"\n")
+        for l in lines(): f.write(l.encode() + b"\n")
+    with z.open("it_lof/largeobjects.data", "w") as f:
+        f.write(b"PGCOPY\n\xff\r\n\0" + b"\0" * 8)
+        for d in data(): f.write(d)
+        f.write(b"\xff\xff")
+    z.comment = json.dumps({"format": "dbdr-native", "format_version": 7, "dbdr_version": "v0", "dump_id": "x"}).encode(); z.close()
+def row(oid, off, b): return struct.pack(">HIIIQI", 3, 4, oid, 8, off, len(b)) + b
+none = lambda: ()
+obj = lambda i, **k: {"oid": i + 1, "size": 0, "owner": "postgres", "privileges": None, **k}
+write("comments", lambda: (obj(i, comment="x" * 1000000) for i in range(400)), none)
+write("names", lambda: (obj(i, owner="%d" % i + "x" * 15000000) for i in range(100)), none)
+write("roles", lambda: (obj(i, privileges=[{"role": "r%d-%d" % (i, j), "privilege": "SELECT"} for j in range(9000)]) for i in range(200)), none)
+write("grants", lambda: (obj(i, privileges=[{"public": True, "privilege": "SELECT"}] * 200000) for i in range(3)), none)
+write("empty", lambda: [obj(0)], lambda: (row(1, 0, b"") * 10000 for _ in range(300)))
+write("bytes", lambda: [obj(0, size=3000000)], lambda: (b"".join(row(1, i * 1000 + j, b"x") for j in range(1000)) for i in range(3000)))
+PY
+  ls -l "$LOF"/{comments,names,roles,grants,empty,bytes}.zip | awk '{print $5, $NF}'
+  local f=0
+  lof_mem "pg-large-objects-faults (3: long comments)" 0 200 "$LOF/comments.zip" || f=1
+  lof_mem "pg-large-objects-faults (4: long names)" 6 200 "$LOF/names.zip" || f=1
+  lof_mem "pg-large-objects-faults (4: many names)" 6 250 "$LOF/roles.zip" || f=1
+  lof_mem "pg-large-objects-faults (4: many privileges)" 6 250 "$LOF/grants.zip" || f=1
+  lof_mem "pg-large-objects-faults (4: many pieces without a byte)" 6 200 "$LOF/empty.zip" || f=1
+  lof_mem "pg-large-objects-faults (4: many pieces of one byte)" 6 200 "$LOF/bytes.zip" || f=1
+  return $f
+}
+lof_5() { # the client is cut off, and the server's session does not notice
+  lof_src; lo_drop_dst it_lo; pg_roles_fresh it_lof_plain
+  pg_q $IT_NAME-pg-dst postgres "ALTER ROLE it_lof_plain CREATEDB" >/dev/null # and it may end its own sessions
+  start_proxy "$PG_DST" cut-client 5000000
+  "$WORK/dbdr" restore -e=postgres -un=it_lof_plain -pn="$PROXY" --tls=disable --no-owner --no-privileges -s="$LOF/s.sql" -d="$LOF/a.zip" 2>"$LOF/err" & local pid=$! rc=0
+  for _ in $(seq 60); do kill -0 $pid 2>/dev/null || break; sleep 1; done
+  ! kill -KILL $pid 2>/dev/null || { echo "FAIL pg-large-objects-faults (5): the restore hangs" >&2; return 1; }
+  wait $pid || rc=$?; stop_proxy
+  [ $rc = 0 ] && grep -q "the connection was lost" "$LOF/err" || { echo "FAIL pg-large-objects-faults (5): exit status $rc" >&2; tail -3 "$LOF/err" "$WORK/faultproxy.log" >&2; return 1; }
+  compare "pg-large-objects-faults (5: a line that was cut)" "$(lo_sum $IT_NAME-pg-src it_lo)" "$(lo_sum $IT_NAME-pg-dst it_lo)"
+  pg_done it_lo it_lof_plain
+}
+lof_6() { # a login that made a role, and may not become it
+  local c m='it_lof_maker' a='it_lof "app"'
+  pg_done it_lof; pg_done it_lof2 '"it_lof ""app"""' $m; pg_roles_fresh $m; pg_fresh it_lof it_lof2
+  pg_q $IT_NAME-pg-src postgres 'CREATE ROLE "it_lof ""app"""' >/dev/null
+  pg_q $IT_NAME-pg-src it_lof "CREATE SCHEMA s AUTHORIZATION \"it_lof \"\"app\"\"\"; CREATE TABLE t (id int); ALTER TABLE t OWNER TO $m" >/dev/null
+  pg_q $IT_NAME-pg-src it_lof2 "SELECT lo_from_bytea(5, 'x'); ALTER LARGE OBJECT 5 OWNER TO \"it_lof \"\"app\"\"\"" >/dev/null
+  dbdr_pg_src -db=it_lof --only=schema -o="$LOF/6.sql"; dbdr_pg_src -db=it_lof2 --only=data -fmt=native -o="$LOF/6.zip"
+  pg_q $IT_NAME-pg-dst postgres "ALTER ROLE $m CREATEROLE CREATEDB" >/dev/null
+  mk() { docker exec $IT_NAME-pg-dst psql -X -v ON_ERROR_STOP=1 -U $m -d "$1" -Atc "$2" >/dev/null; }
+  mk postgres 'CREATE ROLE "it_lof ""app"""'; mk postgres "CREATE DATABASE it_lof"; mk postgres "CREATE DATABASE it_lof2"
+  pg_q $IT_NAME-pg-dst it_lof 'CREATE SCHEMA s AUTHORIZATION "it_lof ""app"""' >/dev/null
+  local f=0 cmd='GRANT "it_lof ""app""" TO "it_lof_maker" WITH SET TRUE'
+  rc_is "pg-large-objects-faults (6: a schema that already has the owner)" 0 "" lo_restore_as $m -s="$LOF/6.sql" || f=1
+  rc_is "pg-large-objects-faults (7: dry run)" 4 "$cmd" lo_restore_as $m -d="$LOF/6.zip" --dry-run || f=1
+  rc_is "pg-large-objects-faults (7: the refusal has the command)" 4 "$cmd" lo_restore_as $m -d="$LOF/6.zip" || return 1
+  mk postgres "$cmd"; rc_is "pg-large-objects-faults (7: and it helps)" 0 "" lo_restore_as $m -d="$LOF/6.zip" || f=1
+  pg_done it_lof; pg_done it_lof2 '"it_lof ""app"""' $m
+  return $f
+}
+lof_8() { # the first of two databases is written when the second is refused
+  pg_done it_lof; pg_done it_lof2 it_lof_reader; pg_roles_fresh it_lof_reader; pg_fresh it_lof it_lof2
+  pg_q $IT_NAME-pg-src it_lof "CREATE TABLE t (id int); GRANT SELECT ON t TO PUBLIC" >/dev/null; pg_q $IT_NAME-pg-src it_lof2 "SELECT lo_create(5)" >/dev/null
+  rc_is "pg-large-objects-faults (8)" 4 'Nothing was written of database "it_lof2"' lo_as it_lof_reader "$PG_SRC" -db=it_lof,it_lof2 --only=data -fmt=native -o="$LOF/8.zip"
+  ls -la "$LOF" | grep "8" || true
+  pg_done it_lof; pg_done it_lof2 it_lof_reader
+}
+case_pg-large-objects-faults() {
+  LOF="$WORK/lof"; mkdir -p "$LOF"
+  local f failed="" rc
+  for f in ${LOF_PARTS:-1 2 2b 3 5 6 8}; do
+    set +e; ( trap stop_proxy EXIT; set -e; "lof_$f" ); rc=$?; set -e
+    [ $rc = 0 ] || failed="$failed $f"
+  done
+  pg_done it_lo
+  [ -z "$failed" ] || { echo "FAIL pg-large-objects-faults: parts$failed" >&2; return 1; }
 }
 
 # ---------------------------------------------------------------- main

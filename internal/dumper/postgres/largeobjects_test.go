@@ -1,13 +1,16 @@
 package postgres
 
 import (
+	"errors"
 	"reflect"
 	"strings"
 	"testing"
 
 	"github.com/littlebitlabs/dbdr/internal/config"
+	"github.com/littlebitlabs/dbdr/internal/exitcode"
 	"github.com/littlebitlabs/dbdr/internal/formatver"
 	"github.com/littlebitlabs/dbdr/internal/largeobject"
+	"github.com/littlebitlabs/dbdr/internal/resume"
 	"github.com/littlebitlabs/dbdr/internal/tablefilter"
 )
 
@@ -64,6 +67,76 @@ func TestLargePrivileges(t *testing.T) {
 }
 
 // How many objects go into a transaction.
+// The objects say what became of a transaction, and not its ID alone, which
+// the server can give again after a crash.
+func TestLanded(t *testing.T) {
+	for name, c := range map[string]struct {
+		want, there, ours int64
+		is                int
+	}{
+		"all are there":             {5, 5, 5, largeCommitted},
+		"none is there":             {5, 0, 0, largeNotCommitted},
+		"some are":                  {5, 3, 3, largeUnknown},
+		"somebody else's":           {5, 5, 0, largeUnknown},
+		"one was changed since":     {5, 5, 4, largeUnknown},
+		"the list has none of them": {0, 0, 0, largeUnknown},
+	} {
+		if got := landed(c.want, c.there, c.ours); got != c.is {
+			t.Errorf("%s: %d, want %d", name, got, c.is)
+		}
+	}
+}
+
+// A run that goes on reads what it does not load again, and refuses if that
+// is not what was loaded, whatever about it is different.
+func TestSameArchive(t *testing.T) {
+	digest := func(change func(o *largeobject.Object, data []byte)) string {
+		l := &largeLoader{cfg: &config.Config{}, state: &resume.LargeLoad{Last: 7}, sum: largeobject.NewSum()}
+		o, data := &largeobject.Object{OID: 7, Size: 3, Owner: "o", Comment: "c"}, []byte("abc")
+		change(o, data)
+		if err := errors.Join(l.Begin(o), l.Piece(0, data), l.End()); err != nil {
+			t.Fatal(err)
+		}
+		return l.sum.String()
+	}
+	was := digest(func(*largeobject.Object, []byte) {})
+	for name, change := range map[string]func(o *largeobject.Object, data []byte){
+		"same":    func(*largeobject.Object, []byte) {},
+		"content": func(_ *largeobject.Object, data []byte) { data[1]++ },
+		"owner":   func(o *largeobject.Object, _ []byte) { o.Owner = "p" },
+		"comment": func(o *largeobject.Object, _ []byte) { o.Comment = "d" },
+		"number":  func(o *largeobject.Object, _ []byte) { o.OID = 6 },
+	} {
+		if now := digest(change); (now == was) != (name == "same") {
+			t.Errorf("%s: %s, and it was %s", name, now, was)
+		}
+	}
+	for _, c := range []struct {
+		last    uint32
+		digest  string
+		refused bool
+	}{{0, "", false}, {7, largeobject.NewSum().String(), false}, {7, "another", true}, {7, "", true}} {
+		l := &largeLoader{state: &resume.LargeLoad{Last: c.last, Digest: c.digest}, sum: largeobject.NewSum()}
+		if err := l.sameArchive(); (exitcode.Of(err) == exitcode.Refused) != c.refused {
+			t.Errorf("%+v: %v", c, err)
+		}
+	}
+}
+
+// A comment and privileges count as content does.
+func TestLargeWeight(t *testing.T) {
+	o := &largeobject.Object{Size: 10, Comment: strings.Repeat("x", 1000), Privileges: largeobject.Grants{{Role: strings.Repeat("r", 50), Privilege: "SELECT"}}}
+	for _, c := range []struct {
+		none bool
+		want int64
+	}{{false, 1160}, {true, 1010}} {
+		l := &largeLoader{cfg: &config.Config{NoPrivileges: c.none}}
+		if got := l.weight(o); got != c.want {
+			t.Errorf("--no-privileges=%v: %d, want %d", c.none, got, c.want)
+		}
+	}
+}
+
 func TestLargeBatches(t *testing.T) {
 	count := func(n int, size int64, heavy bool) (batches []int) {
 		b := &largeBatch{}
