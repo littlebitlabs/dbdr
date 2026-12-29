@@ -1542,6 +1542,30 @@ A table with no sorting key, or with one that `quantiles()` does not take
 > than `--fetch-batch-size` if several rows shared a sorting key
 > ([bug 30](docs/bugs/0030-sql-dump-skips-duplicate-keys-research.md)).
 
+### How values are written
+
+The server writes the rows of an SQL dump itself (`formatRowNoNewline`), so a
+value of any type is written the way ClickHouse reads it, bytes that are not
+UTF-8 included. A `DateTime` is written in UTC, `'2026-01-02T03:04:05Z'`, and
+means the same time on a server in another time zone. The file sets
+`date_time_input_format = 'best_effort'` for its own session, because older
+releases do not read that form by default. Over HTTP, where each statement can
+be a session of its own, set it for the user.
+
+Writing times this way needs the setting `date_time_output_format = 'iso'`,
+which a login with `readonly = 1` may not change. If the database has a time
+column, such a login is refused (exit 4) unless the setting is its own:
+
+```sql
+ALTER USER dumper SETTINGS readonly = 1, date_time_output_format = 'iso';
+```
+
+> Up to v0.24.0 an SQL dump changed some values without a word: strings that
+> are not UTF-8, `Time`, `Variant`, `Dynamic`, maps with a key twice, and times
+> read in another time zone. Named tuples, 128- and 256-bit integers and some
+> other types gave a file that could not be loaded. Dump such tables again
+> ([bug 26](docs/bugs/0026-silent-omissions-research.md)).
+
 ## Limiting the load: `--max-threads`, `--max-memory`, `--max-rate`
 
 By default a query may use whatever the login's settings allow. On a
@@ -1783,9 +1807,10 @@ by hand is 24.8.
 
 ## Known limitations
 
-- Named `Tuple` columns are formatted from a Go map, so element order in
-  the emitted literal is not guaranteed to match the tuple's declared field
-  order. Unnamed tuples and arrays are unaffected.
+- **ClickHouse, `--format=sql`:** a table with a `Variant`, `Dynamic`,
+  `JSON` or `Geometry` column is refused, by name and before anything is
+  written (exit 4): the text of such a value does not say which type it has.
+  Use `--format=native`.
 - **`MATERIALIZED` columns (ClickHouse).** A dump holds their values and a
   restore stores them (v0.24.1). An archive from before has none, and the
   server computes the column anew at the destination, which for `now()` or

@@ -74,9 +74,9 @@ func (c *tableConn) Query(_ context.Context, query string, _ ...any) (driver.Row
 		c.short--
 		keys = keys[:len(keys)/2]
 	}
-	rows := &fakeRows{name: "Int64"}
+	rows := &fakeRows{name: "String"}
 	for _, k := range keys {
-		rows.vals = append(rows.vals, k)
+		rows.vals = append(rows.vals, fmt.Sprintf("(%d)", k))
 	}
 	return rows, nil
 }
@@ -121,7 +121,7 @@ func dumpKeys(t *testing.T, c *tableConn, cfg *config.Config) (string, error) {
 	}
 	defer spool.Close()
 	var out bytes.Buffer
-	e := &entity{Database: "d", Name: "t", SortingKey: "k"}
+	e := &entity{Database: "d", Name: "t", SortingKey: "k", sqlRows: &sqlRows{columns: []string{"k"}}}
 	err = writeData(context.Background(), &Dumper{conn: c}, &out, e, cfg, spool)
 	return out.String(), err
 }

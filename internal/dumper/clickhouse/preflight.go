@@ -8,6 +8,7 @@ import (
 
 	"github.com/littlebitlabs/dbdr/internal/config"
 	"github.com/littlebitlabs/dbdr/internal/dumper"
+	"github.com/littlebitlabs/dbdr/internal/exitcode"
 )
 
 // testedRelease is the ClickHouse release the integration suite runs on.
@@ -121,7 +122,16 @@ func (d *Dumper) PreflightDump(ctx context.Context, cfg *config.Config) ([]dumpe
 		g.Status = dumper.CheckNote
 		g.Detail = "this server does not answer CHECK GRANT, so the login's grants were not checked"
 	}
-	return append(checks, g), est, nil
+	checks = append(checks, g)
+	if cfg.Format == config.FormatSQL && !cfg.SchemaOnly && g.Status != dumper.CheckFail {
+		if err := planSQLRows(ctx, d, withRows(entities, cfg, mvTargets)); err != nil {
+			if exitcode.Of(err) != exitcode.Refused {
+				return nil, est, err
+			}
+			checks = append(checks, dumper.Check{Name: "values", Status: dumper.CheckFail, Detail: err.Error()})
+		}
+	}
+	return checks, est, nil
 }
 
 // PreflightRestore checks a restore into plan.Database without changing

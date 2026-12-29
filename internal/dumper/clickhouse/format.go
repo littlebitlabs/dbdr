@@ -15,7 +15,8 @@ import (
 )
 
 // formatValue renders a scanned Go value as a ClickHouse SQL literal
-// suitable for use inside an INSERT ... VALUES clause.
+// for the boundary of a range. The rows of a dump are written by the
+// server (see sqlRows).
 func formatValue(v any) string {
 	if v == nil {
 		return "NULL"

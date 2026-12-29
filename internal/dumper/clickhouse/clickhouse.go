@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"strconv"
+	"strings"
 	"time"
 
 	ch "github.com/ClickHouse/clickhouse-go/v2"
@@ -178,6 +179,10 @@ func (d *Dumper) Exec(ctx context.Context, statement string) error {
 	if d.conn == nil {
 		return fmt.Errorf("clickhouse: not connected")
 	}
+	// The SET in a dump reaches one connection of the pool.
+	if len(statement) > 6 && strings.EqualFold(statement[:6], "INSERT") {
+		ctx = withSettings(ctx, []setting{timeInput})
+	}
 	return d.conn.Exec(ctx, statement)
 }
 
@@ -256,6 +261,12 @@ func (d *Dumper) Dump(ctx context.Context, w io.Writer, cfg *config.Config) (err
 	}
 
 	ordered, cyclic := topoSort(entities)
+	mvTargets := mvTargetSet(ordered)
+	if !cfg.SchemaOnly {
+		if err := planSQLRows(ctx, d, withRows(ordered, cfg, mvTargets)); err != nil {
+			return fmt.Errorf("clickhouse: %w", err)
+		}
+	}
 
 	fmt.Fprintf(w, "-- dbdr: ClickHouse dump of database %q\n", cfg.Database)
 	fmt.Fprintf(w, "-- generated: %s\n", time.Now().Format(time.RFC3339))
@@ -286,6 +297,7 @@ func (d *Dumper) Dump(ctx context.Context, w io.Writer, cfg *config.Config) (err
 	if !cfg.DataOnly {
 		fmt.Fprintf(w, "CREATE DATABASE IF NOT EXISTS %s;\n\n", quoteIdent(cfg.Database))
 	}
+	writeTimeInput(w, cfg)
 
 	// Whenever the dump carries schema with DROP statements, the views go
 	// first. writeSchema leaves a view's own DROP out and relies on this
@@ -315,7 +327,6 @@ func (d *Dumper) Dump(ctx context.Context, w io.Writer, cfg *config.Config) (err
 		}
 	}()
 
-	mvTargets := mvTargetSet(ordered)
 	warnRebuiltByViews(safe.Stderr, ordered, cfg.DumpMVData)
 	leaveElsewhere(safe.Stderr, ordered, cfg)
 
@@ -373,6 +384,17 @@ func (d *Dumper) Dump(ctx context.Context, w io.Writer, cfg *config.Config) (err
 	}
 
 	return nil
+}
+
+// withRows returns those of entities whose rows a dump holds.
+func withRows(entities []*entity, cfg *config.Config, mvTargets map[string]bool) []*entity {
+	var out []*entity
+	for _, e := range entities {
+		if shouldDumpData(e, cfg.DumpMVData, mvTargets) {
+			out = append(out, e)
+		}
+	}
+	return out
 }
 
 // dropsViewsFirst reports whether a dump starts by dropping the database's

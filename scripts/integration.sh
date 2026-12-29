@@ -49,6 +49,7 @@
 #        s3-formats s3-failures                        (issue #37)
 #        resume-dump resume-restore                    (issue #36)
 #        ch-incremental pg-incremental                 (issue #35)
+#        ch-sql-types                                  (bug 0026)
 #        pg-vector   (needs pgvector in the Postgres image; issue #32)
 #
 # Environment overrides:
@@ -112,7 +113,8 @@ ALL_CASES=(ch-sql ch-native ch-portable-ch ch-portable-pg pg-native pg-portable-
   pg-objects pg-load-order pg-row-security load-limits pg-vector ch-encrypt pg-encrypt
   s3-formats s3-failures resume-dump resume-restore ch-incremental pg-incremental
   portable-missing-file portable-schemas ch-mv-inner ch-mv-target hostile-names
-  portable-values pg-not-valid ch-materialized)
+  portable-values pg-not-valid ch-materialized
+  ch-sql-types)
 [ ${#CASES[@]} -eq 0 ] && CASES=("${ALL_CASES[@]}")
 for c in "${CASES[@]}"; do
   [[ " ${ALL_CASES[*]} " == *" $c "* ]] || { echo "unknown case: $c" >&2; exit 2; }
@@ -4153,6 +4155,103 @@ SQL
     expect_eq "ch-materialized (loaded by the older dbdr)" "3000 8997000 3000" "$(ch_q $IT_NAME-ch-dst "SELECT count(), sum(twice), uniqExact(r) FROM it_mat.t" | tr '\t' ' ')"
   else echo "skip ch-materialized (an older dbdr, IT_OLD_DBDR): not given"; fi
   ch_q $IT_NAME-ch-src "DROP DATABASE it_mat SYNC"; ch_q $IT_NAME-ch-dst "DROP DATABASE IF EXISTS it_mat SYNC"
+}
+
+# Bug 0026: the rows of an SQL dump are written by the server, so every
+# type comes back as it was. Loaded with dbdr restore and with
+# clickhouse-client, by a login in another time zone.
+ty_hash() { docker exec -i "$1" clickhouse-client --password "$PASSWORD" --query "SELECT * FROM it_ty.$2 ORDER BY id FORMAT RowBinary" </dev/null | shasum -a 256; }
+case_ch-sql-types() {
+  ch_fresh it_ty
+  # A column of each type; the first expression is row 1, the second row 2.
+  local cols="" one="1" two="2" n=0 t a b
+  while IFS='~' read -r t a b; do
+    [ -n "$t" ] || continue
+    n=$((n + 1)); cols+=", \`c$n\` $t"; one+=", $a"; two+=", $b"
+  done <<'TYPES'
+Tuple(b Int32, a Int32)~(10, 20)~(-1, 0)
+Tuple(`z z` String, `a'b` Int32, `10` Nullable(String))~('x', 1, NULL)~('it\'s', 2, 'y')
+Array(Tuple(b Int32, a String))~[(1, 'x'), (2, 'y')]~[]
+Map(String, Tuple(b Int32, a Int32))~map('k', (1, 2))~map()
+Tuple(b Tuple(d Int32, c Int32), a Int32)~((1, 2), 3)~((4, 5), 6)
+Tuple(Int32, String)~(1, 'x')~(2, '')
+Nested(b Int32, a String)~[1, 2], ['x', 'y']~[], []
+String~unhex('FF00FE41C3')~unhex('00090A0D275C2D2D3B08')
+Array(String)~[unhex('FF41'), 'a']~['b;', '-- c']
+FixedString(3)~unhex('FF00FE')~'abc'
+Map(String, Int32)~map('b', 1, 'a', 2)~map('a', 1, 'a', 2)
+Time~'12:34:56'~'-01:02:03'
+Time64(3)~'12:34:56.789'~'00:00:00.001'
+Date~'2149-06-06'~'1970-01-01'
+Date32~'1925-05-06'~'2299-12-31'
+DateTime~1767323045~0
+DateTime('Europe/Berlin')~1761442200~1761438600
+DateTime64(3)~'1925-05-06 01:02:03.004'~'2026-01-02 03:04:05.678'
+DateTime64(9, 'America/New_York')~'2026-01-02 03:04:05.123456789'~'1969-12-31 23:59:59.5'
+Array(Nullable(DateTime))~[1761442200, NULL]~[]
+Int128~'-170141183460469231731687303715884105728'~5
+UInt256~'115792089237316195423570985008687907853269984665640564039457584007913129639935'~0
+Array(Int128)~[1, -2]~[]
+Array(UInt8)~[0, 255]~[]
+Decimal(38, 10)~'1234567890123456789012345678.0123456789'~'-0.1'
+Decimal(76, 3)~'1.250'~'0'
+Float64~nan~0.1
+Float32~-inf~3.4028235e38
+Bool~true~false
+UUID~'12345678-1234-1234-1234-123456789abc'~generateUUIDv4()
+IPv4~'1.2.3.4'~'0.0.0.0'
+IPv6~'::ffff:1.2.3.4'~'2001:db8::1'
+Enum8('JSON' = 1, 'a\'b' = -2)~'JSON'~'a\'b'
+LowCardinality(Nullable(String))~NULL~'x'
+Nullable(String)~NULL~'NULL'
+IntervalDay~INTERVAL 5 DAY~INTERVAL -1 DAY
+Point~(1.5, 2.5)~(0, 0)
+Polygon~[[(0, 0), (1, 0), (1, 1)]]~[]
+SimpleAggregateFunction(max, Int32)~3~4
+TYPES
+  ch_multi $IT_NAME-ch-src <<SQL
+SET enable_time_time64_type = 1;
+CREATE TABLE it_ty.t (id Int32$cols, m Int32 MATERIALIZED id * 2, al Int32 ALIAS id * 3) ENGINE = MergeTree ORDER BY id;
+INSERT INTO it_ty.t SELECT $one;
+INSERT INTO it_ty.t SELECT $two;
+CREATE TABLE it_ty.agg (id Int32, s AggregateFunction(sum, Int64), u AggregateFunction(uniq, String)) ENGINE = AggregatingMergeTree ORDER BY id;
+INSERT INTO it_ty.agg SELECT number % 3 AS id, sumState(toInt64(number)), uniqState(toString(number)) FROM numbers(50) GROUP BY id;
+SQL
+  local t want_t want_a load
+  want_t="$(ty_hash $IT_NAME-ch-src t)"; want_a="$(ty_hash $IT_NAME-ch-src agg)"
+  ch_q $IT_NAME-ch-dst "CREATE USER OR REPLACE it_kolkata IDENTIFIED BY '$PASSWORD' SETTINGS session_timezone = 'Asia/Kolkata', date_time_input_format = 'basic', enable_time_time64_type = 1"
+  ch_q $IT_NAME-ch-dst "GRANT CURRENT GRANTS ON *.* TO it_kolkata"
+  for load in single split; do
+    rm -f "$WORK"/ty.sql*
+    dbdr_ch_src -db=it_ty -o="$WORK/ty.sql" $([ $load = single ] || echo --split-insert-size=100)
+    ch_q $IT_NAME-ch-dst "DROP DATABASE IF EXISTS it_ty SYNC"
+    restore_ch_dst -un=it_kolkata -s="$WORK/ty.sql"
+    compare "ch-sql-types ($load, dbdr restore)" "$want_t $want_a" "$(ty_hash $IT_NAME-ch-dst t) $(ty_hash $IT_NAME-ch-dst agg)"
+    ch_q $IT_NAME-ch-dst "DROP DATABASE it_ty SYNC"
+    docker exec -i $IT_NAME-ch-dst clickhouse-client --user it_kolkata --password "$PASSWORD" --multiquery < "$WORK/ty.sql"
+    compare "ch-sql-types ($load, clickhouse-client)" "$want_t $want_a" "$(ty_hash $IT_NAME-ch-dst t) $(ty_hash $IT_NAME-ch-dst agg)"
+  done
+
+  # A login whose settings write another text, and one that may not change them.
+  ch_q $IT_NAME-ch-src "CREATE USER OR REPLACE it_odd IDENTIFIED BY '$PASSWORD' SETTINGS output_format_values_escape_quote_with_quote = 1, output_format_float_precision = 2, interval_output_format = 'kusto'"
+  ch_q $IT_NAME-ch-src "CREATE USER OR REPLACE it_ro IDENTIFIED BY '$PASSWORD' SETTINGS readonly = 1"
+  ch_q $IT_NAME-ch-src "GRANT SELECT ON it_ty.* TO it_odd, it_ro"
+  ch_q $IT_NAME-ch-src "GRANT SELECT ON system.parts TO it_ro"
+  dbdr_ch_src -un=it_odd -db=it_ty -o="$WORK/ty-odd.sql" --split-insert-size=100
+  compare "ch-sql-types (settings of the login)" "$(grep -v '^-- generated' "$WORK/ty.sql" | shasum)" "$(grep -v '^-- generated' "$WORK/ty-odd.sql" | shasum)"
+  rc_is "ch-sql-types (readonly = 1)" 4 "date_time_output_format = 'iso'" dbdr_ch_src -un=it_ro -db=it_ty -o="$WORK/ty-ro.sql"
+  rc_is "ch-sql-types (readonly = 1, dry run)" 4 "date_time_output_format = 'iso'" dbdr_ch_src -un=it_ro -db=it_ty -o="$WORK/ty-ro.sql" --dry-run
+  dbdr_ch_src -un=it_ro -db=it_ty --include-table=agg -o="$WORK/ty-ro.sql"
+
+  # Types whose values do not say what they are.
+  ch_multi $IT_NAME-ch-src <<'SQL'
+CREATE TABLE it_ty.v (id Int32, v Variant(Int32, String), d Array(Dynamic), j JSON, `JSON` Int32) ENGINE = MergeTree ORDER BY id;
+INSERT INTO it_ty.v VALUES (1, 5, [5], '{"a": 1}', 1);
+SQL
+  rc_is "ch-sql-types (Variant, Dynamic, JSON)" 4 "v (Variant), d (Dynamic), j (JSON). Use --format=native" dbdr_ch_src -db=it_ty -o="$WORK/ty-v.sql"
+  [ ! -e "$WORK/ty-v.sql" ] || { echo "FAIL ch-sql-types: the refused dump left a file" >&2; return 1; }
+  dbdr_ch_src -db=it_ty --only=schema -o="$WORK/ty-s.sql"
+  ! grep -q date_time_input_format "$WORK/ty-s.sql"
 }
 
 # ---------------------------------------------------------------- main

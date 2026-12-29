@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io"
 	"net"
-	"reflect"
 	"strings"
 	"time"
 
@@ -97,10 +96,7 @@ func tableRanges(ctx context.Context, d *Dumper, e *entity, cfg *config.Config, 
 // w, in the order of the sorting key, and returns how many there were. A
 // transient failure is tried again.
 func writeRange(ctx context.Context, d *Dumper, w io.Writer, e *entity, cfg *config.Config, predicate string, keyExprs []string, spool *compress.Spool) (int, error) {
-	query := fmt.Sprintf("SELECT %s FROM %s.%s%s", e.selectList(), quoteIdent(e.Database), quoteIdent(e.Name), where(predicate))
-	if len(keyExprs) > 0 {
-		query += " ORDER BY " + strings.Join(keyExprs, ", ")
-	}
+	query := e.selectSQLRows(predicate, keyExprs)
 	defer func() { _ = spool.Reset() }()
 	spool.PassTo(w, 0)
 
@@ -249,27 +245,16 @@ func isRetryableErr(err error) bool {
 	return false
 }
 
-// writeRows runs query and writes its rows as INSERT statements for e. It
+// writeRows runs query, one of selectSQLRows, and writes its rows as INSERT statements for e. It
 // returns how many there were.
 func writeRows(ctx context.Context, conn driver.Conn, w io.Writer, e *entity, cfg *config.Config, query string) (int, error) {
-	rows, err := conn.Query(ctx, query)
+	rows, err := conn.Query(withSettings(ctx, e.sqlRows.settings), query)
 	if err != nil {
 		return 0, fmt.Errorf("select data: %w", err)
 	}
 	defer rows.Close()
 
-	columnTypes := rows.ColumnTypes()
-	columns := rows.Columns()
-	if len(columns) == 0 {
-		return 0, nil
-	}
-
-	scanTypes := make([]reflect.Type, len(columnTypes))
-	for i, ct := range columnTypes {
-		scanTypes[i] = ct.ScanType()
-	}
-
-	insertPrefix := fmt.Sprintf("INSERT INTO %s.%s (%s)", quoteIdent(e.Database), quoteIdent(e.Name), strings.Join(quoteIdents(columns), ", ")) + e.insertSettings()
+	insertPrefix := fmt.Sprintf("INSERT INTO %s.%s (%s)", quoteIdent(e.Database), quoteIdent(e.Name), strings.Join(quoteIdents(e.sqlRows.columns), ", ")) + e.insertSettings()
 
 	batchSize := 1
 	if cfg.SplitInsert {
@@ -288,19 +273,11 @@ func writeRows(ctx context.Context, conn driver.Conn, w io.Writer, e *entity, cf
 	}
 
 	for rows.Next() {
-		dest := make([]any, len(scanTypes))
-		for i, t := range scanTypes {
-			dest[i] = reflect.New(t).Interface()
-		}
-		if err := rows.Scan(dest...); err != nil {
+		var row string
+		if err := rows.Scan(&row); err != nil {
 			return rowCount, fmt.Errorf("scan row %d: %w", rowCount+1, err)
 		}
-
-		vals := make([]string, len(dest))
-		for i, d := range dest {
-			vals[i] = formatValue(reflect.ValueOf(d).Elem().Interface())
-		}
-		batch = append(batch, "("+strings.Join(vals, ",")+")")
+		batch = append(batch, row)
 		rowCount++
 
 		if len(batch) >= batchSize {

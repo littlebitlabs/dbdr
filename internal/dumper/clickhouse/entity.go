@@ -43,6 +43,9 @@ type entity struct {
 	// is MATERIALIZED (see readMaterialized).
 	Stored []config.Column
 
+	// sqlRows is set for a --format=sql dump (see planSQLRows).
+	sqlRows *sqlRows
+
 	// dependsOn holds the names (within the same database) of entities
 	// that must be created before this one.
 	dependsOn map[string]struct{}
