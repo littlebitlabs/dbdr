@@ -62,18 +62,37 @@ func DecodeComment(raw string) (userComment string, origin *Type, ok bool) {
 // times: a marker by an older dbdr does not say what the source held, and
 // the column may have been made wider since, or into text, to hold what
 // did not fit (bug 0027). exact says that the engine has a type for each
-// Width, so that native tells more than any marker.
-func Recover(native, origin Type, exact bool) Type {
+// Width, so that native tells more than any marker. standIn is the type
+// that dbdr gives a column for an origin there: a number whose column has
+// another one was changed since, and its values may not fit the origin.
+func Recover(native, origin Type, exact bool, standIn func(Type) (Type, bool)) Type {
 	switch {
 	case origin.Kind == KindArray && native.Kind == KindArray && origin.Elem != nil && native.Elem != nil:
-		elem := Recover(*native.Elem, *origin.Elem, exact)
+		elem := Recover(*native.Elem, *origin.Elem, exact, standIn)
 		elem.Nullable = native.Elem.Nullable
 		origin.Elem = &elem
 	case native.Unlimited():
 		return native // it is read as text, which only a decimal takes
+	case origin.Kind == KindInt, origin.Kind == KindUint, origin.Kind == KindFloat, origin.Kind == KindDecimal:
+		if is, ok := standIn(origin); ok && !is.sameNumber(native) {
+			return native
+		}
 	case origin.Kind != KindDate && origin.Kind != KindDateTime:
 	case native.Kind == origin.Kind && (exact || origin.Width == 0), native.Kind == KindString:
 		return native
 	}
 	return origin
 }
+
+func (t Type) sameNumber(u Type) bool {
+	return t.Kind == u.Kind && t.Width == u.Width && t.Precision == u.Precision && t.Scale == u.Scale
+}
+
+// StandInCH is the type that a column for t has in ClickHouse, as it is
+// read back from there, and StandInPG that in PostgreSQL.
+func StandInCH(t Type) (Type, bool) {
+	is, _, ok := ParseCHType(t.RenderCH())
+	return is, ok
+}
+
+func StandInPG(t Type) (Type, bool) { return ParsePGType(t.RenderPG()) }

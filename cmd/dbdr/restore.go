@@ -567,7 +567,7 @@ func checkLoad(ctx context.Context, d dumper.Dumper, cfg *config.Config, files *
 		if files.tables, err = portableRefs(cfg, files, rargs); err != nil {
 			return err
 		}
-		_, err = guard.CheckLoad(ctx, cfg, nil, files.tables, func(dumper.TableRef) bool { return false })
+		files.leaveOut, err = guard.CheckLoad(ctx, cfg, nil, files.tables, func(dumper.TableRef) bool { return false })
 		return err
 	}
 	data, err := files.nativeData(rargs.DataPath, rargs.Increments)
@@ -973,11 +973,24 @@ func restorePortableData(ctx context.Context, d dumper.Dumper, cfg *config.Confi
 		if err := guard.PutBack(ctx, cfg); err != nil {
 			return err
 		}
-		after, perr := prepareLoad(ctx, guard, cfg, fs.tables)
+		left := func(t dumper.TableRef) bool { return slices.Contains(fs.leaveOut, t) }
+		after, perr := prepareLoad(ctx, guard, cfg, slices.DeleteFunc(slices.Clone(fs.tables), left))
 		if perr != nil {
 			return perr
 		}
 		defer func() { err = after(err) }()
+		if before := cfg.BeforeTable; len(fs.leaveOut) > 0 {
+			defer func() { cfg.BeforeTable = before }()
+			cfg.BeforeTable = func(ctx context.Context, table string) (bool, error) {
+				if left(dumper.TableRef{Database: cfg.Database, Table: table}) {
+					return true, nil
+				}
+				if before == nil {
+					return false, nil
+				}
+				return before(ctx, table)
+			}
+		}
 	}
 	fmt.Fprintf(safe.Stderr, "loading portable data (%d file(s)) for database %q...\n", len(fs.rows), cfg.Database)
 	start := time.Now()

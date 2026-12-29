@@ -239,7 +239,13 @@ func errNewTable(e *entity) error {
 // countRows counts the rows of e that filter selects.
 func countRows(ctx context.Context, d *Dumper, e *entity, filter string) (uint64, error) {
 	var n uint64
-	if err := d.conn.QueryRow(ctx, "SELECT count() FROM "+quoteIdent(e.Database)+"."+quoteIdent(e.Name)+where(filter)).Scan(&n); err != nil {
+	count := "count()"
+	if filter != "" {
+		// 24.8 answers count() from the index alone, and counts the rows
+		// whose key is NaN too.
+		count = "countIf(NOT ignore(" + filter + "))"
+	}
+	if err := d.conn.QueryRow(ctx, "SELECT "+count+" FROM "+quoteIdent(e.Database)+"."+quoteIdent(e.Name)+where(filter)).Scan(&n); err != nil {
 		return 0, fmt.Errorf("count rows: %w", err)
 	}
 	return n, nil

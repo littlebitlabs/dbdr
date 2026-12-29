@@ -277,6 +277,10 @@ func writeRows(ctx context.Context, conn driver.Conn, w io.Writer, e *entity, cf
 		if err := rows.Scan(&row); err != nil {
 			return rowCount, fmt.Errorf("scan row %d: %w", rowCount+1, err)
 		}
+		row, err := completeRow(row)
+		if err != nil {
+			return rowCount, fmt.Errorf("row %d: %w", rowCount+1, err)
+		}
 		batch = append(batch, row)
 		rowCount++
 

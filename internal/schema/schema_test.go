@@ -108,6 +108,8 @@ func TestRecover(t *testing.T) {
 	moment := func(w, p int) Type { return Type{Kind: KindDateTime, Width: w, Precision: p} }
 	array := func(e Type) Type { return Type{Kind: KindArray, Elem: &e} }
 	str := Type{Kind: KindString}
+	number := func(k Kind, w int) Type { return Type{Kind: k, Width: w} }
+	decimal := func(p, s int) Type { return Type{Kind: KindDecimal, Precision: p, Scale: s} }
 	for _, c := range []struct {
 		name                 string
 		native, origin, want Type
@@ -120,9 +122,20 @@ func TestRecover(t *testing.T) {
 		{"the column was made text", str, moment(64, 6), str, true},
 		{"text that was a uuid", str, Type{Kind: KindUUID}, Type{Kind: KindUUID}, true},
 		{"the column was made a numeric without limit", Type{Kind: KindDecimal}, Type{Kind: KindUint, Width: 64}, Type{Kind: KindDecimal}, false},
+		{"the column was made a wider integer", number(KindInt, 64), number(KindInt, 32), number(KindInt, 64), true},
+		{"the same in PostgreSQL, bigint", number(KindInt, 64), number(KindInt, 32), number(KindInt, 64), false},
+		{"more digits after the point", decimal(20, 6), decimal(20, 2), decimal(20, 6), true},
+		{"a wider one in an array", array(number(KindUint, 32)), array(number(KindUint, 8)), array(number(KindUint, 32)), true},
+		{"numeric(20,0) for a UInt64", decimal(20, 0), number(KindUint, 64), number(KindUint, 64), false},
+		{"bigint for a UInt32", number(KindInt, 64), number(KindUint, 32), number(KindUint, 32), false},
+		{"smallint for a UInt8 in an array", array(number(KindInt, 16)), array(number(KindUint, 8)), array(number(KindUint, 8)), false},
 		{"in an array", array(date(32)), array(date(16)), array(date(32)), true},
 	} {
-		if got := Recover(c.native, c.origin, c.exact); !reflect.DeepEqual(got, c.want) {
+		standIn := StandInPG
+		if c.exact {
+			standIn = StandInCH
+		}
+		if got := Recover(c.native, c.origin, c.exact, standIn); !reflect.DeepEqual(got, c.want) {
 			t.Errorf("%s: %+v, want %+v", c.name, got, c.want)
 		}
 	}

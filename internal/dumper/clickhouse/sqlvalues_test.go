@@ -122,7 +122,7 @@ func TestPlanSQLRows(t *testing.T) {
 	if want := []string{"id", "it`s", "n.a"}; !reflect.DeepEqual(e.sqlRows.columns, want) {
 		t.Errorf("columns %q", e.sqlRows.columns)
 	}
-	want := "SELECT formatRowNoNewline('Values', " + strings.Join(quoteIdents([]string{"id", "it`s", "n.a"}), ", ") + ") FROM `d`.`t` WHERE k > 1 ORDER BY k, l"
+	want := "SELECT formatRow('Values', " + strings.Join(quoteIdents([]string{"id", "it`s", "n.a"}), ", ") + ") FROM `d`.`t` WHERE k > 1 ORDER BY k, l"
 	if got := e.selectSQLRows("k > 1", []string{"k", "l"}); got != want {
 		t.Errorf("got  %s\nwant %s", got, want)
 	}
@@ -150,6 +150,15 @@ func TestSetsTimeInput(t *testing.T) {
 		writeTimeInput(&b, &c.cfg)
 		if got := strings.Contains(b.String(), "SET date_time_input_format = 'best_effort';\n"); got != c.want {
 			t.Errorf("%+v: %q", c.cfg, b.String())
+		}
+	}
+}
+
+func TestCompleteRow(t *testing.T) {
+	for in, want := range map[string]string{"(1,'a')": "(1,'a')", "(1,')\\n')\n": "(1,')\\n')", "(1,'a'": "", "1\t'a'": "", "": ""} {
+		got, err := completeRow(in)
+		if got != want || (err == nil) != (want != "") {
+			t.Errorf("completeRow(%q) = %q, %v", in, got, err)
 		}
 	}
 }

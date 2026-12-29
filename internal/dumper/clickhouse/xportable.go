@@ -135,7 +135,7 @@ func toSchemaTables(tables []*entity, columnsByTable map[string][]chColumn) []sc
 				// UInt64 with no matching Postgres type) -- the marker
 				// left by a previous ApplyPortableSchema recovers the
 				// original exactly instead of re-inferring the lossy one.
-				t = schema.Recover(t, *origin, true)
+				t = schema.Recover(t, *origin, true, schema.StandInCH)
 			}
 			col := schema.Column{Name: c.Name, Type: t, Nullable: nullable, Comment: userComment}
 			if c.DefaultExpr != "" {
@@ -751,6 +751,10 @@ func (d *Dumper) LoadPortableData(ctx context.Context, cfg *config.Config, r io.
 		}
 
 		insertQuery, byList := portableInsert(cfg.Database, d.hidden.of(cfg.Database, name), cols)
+		ctx, err := d.storing(ctx, cfg.Database, d.hidden.of(cfg.Database, name))
+		if err != nil {
+			return fmt.Errorf("clickhouse: load %s: %w", name, err)
+		}
 		batch, err := d.conn.PrepareBatch(ctx, insertQuery)
 		if err != nil {
 			return fmt.Errorf("clickhouse: prepare batch for %s: %w", name, err)

@@ -160,3 +160,18 @@ func (l *nativeLoader) say(name string, notes []string) {
 		fmt.Fprintf(safe.Stderr, "\n  note: %s: %s", name, n)
 	}
 }
+
+// storing returns ctx for the INSERTs of a portable load into a table. If
+// that has a MATERIALIZED column, the server takes the file's values for it.
+func (d *Dumper) storing(ctx context.Context, database, table string) (context.Context, error) {
+	var n uint64
+	err := d.conn.QueryRow(ctx, "SELECT count() FROM system.columns WHERE database = ? AND table = ? AND default_kind = 'MATERIALIZED'", database, table).Scan(&n)
+	if err != nil {
+		return ctx, fmt.Errorf("query system.columns: %w", err)
+	}
+	if n == 0 {
+		return ctx, nil
+	}
+	name, value, _ := strings.Cut(storeMaterialized, " = ")
+	return withSettings(ctx, []setting{{name, value}}), nil
+}

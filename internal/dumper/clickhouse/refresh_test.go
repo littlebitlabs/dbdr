@@ -67,6 +67,8 @@ func TestInsertEmpty(t *testing.T) {
 	for s, want := range map[string]string{
 		"CREATE MATERIALIZED VIEW d.v REFRESH EVERY 1 DAY TO d.t (`AS` Int8) DEFINER = u SQL SECURITY DEFINER AS SELECT 1":     "(`AS` Int8) EMPTY DEFINER = u",
 		"CREATE MATERIALIZED VIEW d.v REFRESH EVERY 1 DAY (`a` Int8) ENGINE = MergeTree ORDER BY a SETTINGS s = 1 AS SELECT 1": "s = 1 EMPTY AS SELECT",
+		"CREATE MATERIALIZED VIEW d.v REFRESH EVERY 1 DAY APPEND TO y.DEFINER (`a` Int8) DEFINER = u AS SELECT 1":              "y.DEFINER (`a` Int8) EMPTY DEFINER = u",
+		"CREATE MATERIALIZED VIEW d.AS REFRESH EVERY 1 DAY TO y.EMPTY (`a` Int8) AS SELECT 1":                                  "d.AS REFRESH EVERY 1 DAY TO y.EMPTY (`a` Int8) EMPTY AS SELECT",
 	} {
 		if got := (&Dumper{}).BeforeRows(s); !strings.Contains(got, want) {
 			t.Errorf("%s, want %s", got, want)

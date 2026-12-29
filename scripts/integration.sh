@@ -119,7 +119,7 @@ ALL_CASES=(ch-sql ch-native ch-portable-ch ch-portable-pg pg-native pg-portable-
   portable-missing-file portable-schemas ch-mv-inner ch-mv-target hostile-names
   portable-values pg-not-valid ch-materialized
   ch-sql-types pg-dotted-names pg-schema-complete pg-reported pg-extension
-  ch-view-through ch-view-refresh ch-view-renamed ch-detached ch-engines portable-views)
+  ch-view-through ch-view-refresh ch-view-renamed ch-detached ch-engines portable-views portable-again)
 [ ${#CASES[@]} -eq 0 ] && CASES=("${ALL_CASES[@]}")
 for c in "${CASES[@]}"; do
   [[ " ${ALL_CASES[*]} " == *" $c "* ]] || { echo "unknown case: $c" >&2; exit 2; }
@@ -541,7 +541,7 @@ CREATE TABLE it_null.n (k Nullable(UInt32), v UInt32) ENGINE = MergeTree ORDER B
 CREATE TABLE it_null.f (k Float64, v UInt32) ENGINE = MergeTree ORDER BY k;
 CREATE TABLE it_null.two (a UInt32, b Nullable(UInt32), v UInt32) ENGINE = MergeTree ORDER BY (a, b) SETTINGS allow_nullable_key = 1;
 INSERT INTO it_null.n SELECT if(number % 10 = 0, NULL, number), number FROM numbers(300000);
-INSERT INTO it_null.f SELECT if(number % 10 = 0, nan, number), number FROM numbers(300000);
+INSERT INTO it_null.f SELECT if(number % 10 = 0, nan, toFloat64(number)), number FROM numbers(300000);
 INSERT INTO it_null.two SELECT number, if(number % 10 = 0, NULL, number), number FROM numbers(3000);
 SQL
   local q="SELECT * FROM (SELECT 'n', count(), countIf(k IS NULL), sum(v) FROM it_null.n UNION ALL SELECT 'f', count(), countIf(isNaN(k)), sum(v) FROM it_null.f UNION ALL SELECT 'two', count(), countIf(b IS NULL), sum(v) FROM it_null.two) ORDER BY 1"
@@ -599,7 +599,9 @@ SQL
 # 0030), in every format.
 case_ch-duplicate-keys() {
   ch_fresh it_dup
-  ch_multi $IT_NAME-ch-src <<'SQL'
+  local desc="" # not on 24.8
+  [ "$(ch_q $IT_NAME-ch-src "SELECT toUInt32(splitByChar('.', version())[1])")" -lt 25 ] || desc=" DESC SETTINGS allow_experimental_reverse_key = 1"
+  ch_multi $IT_NAME-ch-src <<SQL
 CREATE TABLE it_dup.one (k Date, v UInt32) ENGINE = MergeTree ORDER BY k;
 CREATE TABLE it_dup.days (k Date, v UInt32) ENGINE = MergeTree ORDER BY k;
 CREATE TABLE it_dup.ms (k DateTime64(3), v UInt32) ENGINE = MergeTree ORDER BY k;
@@ -614,7 +616,7 @@ CREATE TABLE it_dup.low (k LowCardinality(String), v UInt32) ENGINE = MergeTree 
 CREATE TABLE it_dup.expr (k DateTime, v UInt32) ENGINE = MergeTree ORDER BY toStartOfHour(k);
 CREATE TABLE it_dup.nul (k Nullable(Int32), v UInt32) ENGINE = MergeTree ORDER BY k SETTINGS allow_nullable_key = 1;
 CREATE TABLE it_dup.dec (k Decimal(9, 4), v UInt32) ENGINE = MergeTree ORDER BY k;
-CREATE TABLE it_dup.rev (k DateTime, v UInt32) ENGINE = MergeTree ORDER BY k DESC SETTINGS allow_experimental_reverse_key = 1;
+CREATE TABLE it_dup.rev (k DateTime, v UInt32) ENGINE = MergeTree ORDER BY k$desc;
 CREATE TABLE it_dup.none (k Date, v UInt32) ENGINE = MergeTree ORDER BY tuple();
 INSERT INTO it_dup.one SELECT '2026-01-01', number FROM numbers(3000);
 INSERT INTO it_dup.days SELECT toDate('2026-01-01') + intDiv(number, 270), number FROM numbers(3000);
@@ -624,7 +626,7 @@ INSERT INTO it_dup.dst64 SELECT toDateTime64(1792879200 + number * 3, 3, 'Europe
 INSERT INTO it_dup.oper SELECT number % 2, number FROM numbers(3000);
 INSERT INTO it_dup.big SELECT 9223372036854775807 - number, number FROM numbers(3000);
 INSERT INTO it_dup.ubig SELECT 18446744073709551615 - number * 100, number FROM numbers(3000);
-INSERT INTO it_dup.nan SELECT if(number % 2 = 0, nan, if(number % 5 = 0, inf, number)), number FROM numbers(3000);
+INSERT INTO it_dup.nan SELECT if(number % 2 = 0, nan, if(number % 5 = 0, inf, toFloat64(number))), number FROM numbers(3000);
 INSERT INTO it_dup.str SELECT toString(number % 7), number FROM numbers(3000);
 INSERT INTO it_dup.low SELECT toString(number % 7), number FROM numbers(3000);
 INSERT INTO it_dup.expr SELECT toDateTime('2026-01-01 00:00:00') + number * 5, number FROM numbers(3000);
@@ -4186,10 +4188,19 @@ SQL
 ty_hash() { docker exec -i "$1" clickhouse-client --password "$PASSWORD" --query "SELECT * FROM it_ty.$2 ORDER BY id FORMAT RowBinary" </dev/null | shasum -a 256; }
 case_ch-sql-types() {
   ch_fresh it_ty
+  # Time is a type of newer servers; 24.8 has Variant, Dynamic and JSON as
+  # an experiment.
+  local new=1 time=", enable_time_time64_type = 1" exp="SELECT 1"
+  [ "$(ch_q $IT_NAME-ch-src "SELECT toUInt32(splitByChar('.', version())[1])")" -ge 25 ] ||
+    { new=0; time=""; exp="SET allow_experimental_variant_type = 1, allow_experimental_dynamic_type = 1, allow_experimental_json_type = 1"; }
   # A column of each type; the first expression is row 1, the second row 2.
   local cols="" one="1" two="2" n=0 t a b
   while IFS='~' read -r t a b; do
     [ -n "$t" ] || continue
+    if [ $new = 0 ]; then
+      [[ "$t" != Time* ]] || continue
+      a="${a/01:02:03.004/01:02:03}"; b="${b/3.4028235e38/0.1}"; b="${b/23:59:59.5/23:59:59}"
+    fi
     n=$((n + 1)); cols+=", \`c$n\` $t"; one+=", $a"; two+=", $b"
   done <<'TYPES'
 Tuple(b Int32, a Int32)~(10, 20)~(-1, 0)
@@ -4233,7 +4244,7 @@ Polygon~[[(0, 0), (1, 0), (1, 1)]]~[]
 SimpleAggregateFunction(max, Int32)~3~4
 TYPES
   ch_multi $IT_NAME-ch-src <<SQL
-SET enable_time_time64_type = 1;
+SET max_threads = 4$time;
 CREATE TABLE it_ty.t (id Int32$cols, m Int32 MATERIALIZED id * 2, al Int32 ALIAS id * 3) ENGINE = MergeTree ORDER BY id;
 INSERT INTO it_ty.t SELECT $one;
 INSERT INTO it_ty.t SELECT $two;
@@ -4242,13 +4253,15 @@ INSERT INTO it_ty.agg SELECT number % 3 AS id, sumState(toInt64(number)), uniqSt
 SQL
   local t want_t want_a load
   want_t="$(ty_hash $IT_NAME-ch-src t)"; want_a="$(ty_hash $IT_NAME-ch-src agg)"
-  ch_q $IT_NAME-ch-dst "CREATE USER OR REPLACE it_kolkata IDENTIFIED BY '$PASSWORD' SETTINGS session_timezone = 'Asia/Kolkata', date_time_input_format = 'basic', enable_time_time64_type = 1"
+  ch_q $IT_NAME-ch-dst "CREATE USER OR REPLACE it_kolkata IDENTIFIED BY '$PASSWORD' SETTINGS session_timezone = 'Asia/Kolkata', date_time_input_format = 'basic'$time"
   ch_q $IT_NAME-ch-dst "GRANT CURRENT GRANTS ON *.* TO it_kolkata"
   for load in single split; do
     rm -f "$WORK"/ty.sql*
     dbdr_ch_src -db=it_ty -o="$WORK/ty.sql" $([ $load = single ] || echo --split-insert-size=100)
     ch_q $IT_NAME-ch-dst "DROP DATABASE IF EXISTS it_ty SYNC"
-    restore_ch_dst -un=it_kolkata -s="$WORK/ty.sql"
+    restore_ch_dst -un=it_kolkata -s="$WORK/ty.sql" 2> "$WORK/ty.log"
+    if [ $new = 0 ]; then grep -q "reads some values of an SQL dump as others" "$WORK/ty.log"
+    else ! grep warning: "$WORK/ty.log" | grep -v "tls=disable" || return 1; fi
     compare "ch-sql-types ($load, dbdr restore)" "$want_t $want_a" "$(ty_hash $IT_NAME-ch-dst t) $(ty_hash $IT_NAME-ch-dst agg)"
     ch_q $IT_NAME-ch-dst "DROP DATABASE it_ty SYNC"
     docker exec -i $IT_NAME-ch-dst clickhouse-client --user it_kolkata --password "$PASSWORD" --multiquery < "$WORK/ty.sql"
@@ -4256,7 +4269,8 @@ SQL
   done
 
   # A login whose settings write another text, and one that may not change them.
-  ch_q $IT_NAME-ch-src "CREATE USER OR REPLACE it_odd IDENTIFIED BY '$PASSWORD' SETTINGS output_format_values_escape_quote_with_quote = 1, output_format_float_precision = 2, interval_output_format = 'kusto'"
+  local digits=", output_format_float_precision = 2"; [ $new = 1 ] || digits=""
+  ch_q $IT_NAME-ch-src "CREATE USER OR REPLACE it_odd IDENTIFIED BY '$PASSWORD' SETTINGS output_format_values_escape_quote_with_quote = 1$digits, interval_output_format = 'kusto'"
   ch_q $IT_NAME-ch-src "CREATE USER OR REPLACE it_ro IDENTIFIED BY '$PASSWORD' SETTINGS readonly = 1"
   ch_q $IT_NAME-ch-src "GRANT SELECT ON it_ty.* TO it_odd, it_ro"
   ch_q $IT_NAME-ch-src "GRANT SELECT ON system.parts TO it_ro"
@@ -4267,8 +4281,9 @@ SQL
   dbdr_ch_src -un=it_ro -db=it_ty --include-table=agg -o="$WORK/ty-ro.sql"
 
   # Types whose values do not say what they are.
-  ch_multi $IT_NAME-ch-src <<'SQL'
-CREATE TABLE it_ty.v (id Int32, v Variant(Int32, String), d Array(Dynamic), j JSON, `JSON` Int32) ENGINE = MergeTree ORDER BY id;
+  ch_multi $IT_NAME-ch-src <<SQL
+$exp;
+CREATE TABLE it_ty.v (id Int32, v Variant(Int32, String), d Array(Dynamic), j JSON, \`JSON\` Int32) ENGINE = MergeTree ORDER BY id;
 INSERT INTO it_ty.v VALUES (1, 5, [5], '{"a": 1}', 1);
 SQL
   rc_is "ch-sql-types (Variant, Dynamic, JSON)" 4 "v (Variant), d (Dynamic), j (JSON). Use --format=native" dbdr_ch_src -db=it_ty -o="$WORK/ty-v.sql"
@@ -4563,6 +4578,56 @@ LIST
   done
   pg_done it_rep it_rep_role
   pg_q $IT_NAME-pg-src postgres "DROP TABLESPACE it_ts" >/dev/null
+}
+
+# A portable dump of what a portable restore made and someone changed, and
+# one loaded into its original schema.
+case_portable-again() {
+  ch_fresh it_pa it_pa2
+  local w="$WORK/pa" q="SELECT *, toTypeName(n), toTypeName(d) FROM it_pa.t ORDER BY id"
+  rm -rf "$w"; mkdir -p "$w"
+  ch_multi $IT_NAME-ch-src <<'SQL'
+CREATE TABLE it_pa.t (id Int32, n Int32, a Array(UInt8), d Decimal(9, 2), f Float32) ENGINE = MergeTree ORDER BY id;
+INSERT INTO it_pa.t VALUES (1, 7, [1, 2], 1.25, 0.5);
+SQL
+  dbdr_ch_src -db=it_pa -fmt=portable --only=schema -o="$w/one.dbschema"
+  dbdr_ch_src -db=it_pa -fmt=portable --only=data -o="$w/one.dbdata"
+  ch_q $IT_NAME-ch-src "DROP DATABASE it_pa SYNC"
+  "$WORK/dbdr" restore -un=default -pn="$CH_SRC_TCP" --http-port="$CH_SRC_HTTP" --tls=disable -s="$w/one.dbschema" -d="$w/one.dbdata"
+  ch_multi $IT_NAME-ch-src <<'SQL'
+ALTER TABLE it_pa.t MODIFY COLUMN n Int64, MODIFY COLUMN a Array(UInt32), MODIFY COLUMN d Decimal(18, 6), MODIFY COLUMN f Float64;
+INSERT INTO it_pa.t VALUES (2, 5000000000, [70000], 1.234567, 0.1);
+SQL
+  dbdr_ch_src -db=it_pa -fmt=portable --only=schema -o="$w/two.dbschema"
+  dbdr_ch_src -db=it_pa -fmt=portable --only=data -o="$w/two.dbdata"
+  restore_ch_dst -s="$w/two.dbschema" -d="$w/two.dbdata"
+  compare "portable-again (columns made wider)" "$(ch_q $IT_NAME-ch-src "$q")" "$(ch_q $IT_NAME-ch-dst "$q")"
+
+  q="SELECT *, r FROM it_pa2.t ORDER BY id"
+  ch_multi $IT_NAME-ch-src <<'SQL'
+CREATE TABLE it_pa2.t (id Int32, r UInt64 MATERIALIZED rand64()) ENGINE = MergeTree ORDER BY id;
+INSERT INTO it_pa2.t SELECT number FROM numbers(1000);
+SQL
+  dbdr_ch_src -db=it_pa2 --only=schema -o="$w/orig.sql"
+  dbdr_ch_src -db=it_pa2 -fmt=portable --only=data -o="$w/mat.dbdata"
+  restore_ch_dst -s="$w/orig.sql"
+  restore_ch_dst -db=it_pa2 -d="$w/mat.dbdata"
+  compare "portable-again (into the original schema)" "$(ch_q $IT_NAME-ch-src "$q")" "$(ch_q $IT_NAME-ch-dst "$q")"
+
+  # An older dbdr dumps the rows of an Alias too.
+  if [ -z "${IT_OLD_DBDR:-}" ]; then echo "skip portable-again (an older dbdr, IT_OLD_DBDR): not given"; return 0; fi
+  ch_fresh it_pa
+  ch_multi $IT_NAME-ch-src <<'SQL' || { echo "skip portable-again (Alias): not on this server"; return 0; }
+SET allow_experimental_alias_table_engine = 1;
+CREATE TABLE it_pa.t (id Int32) ENGINE = MergeTree ORDER BY id;
+CREATE TABLE it_pa.ali ENGINE = Alias('t');
+INSERT INTO it_pa.t SELECT number FROM numbers(10);
+SQL
+  "$IT_OLD_DBDR" -un=default -pn="$CH_SRC_TCP" --http-port="$CH_SRC_HTTP" --tls=disable -db=it_pa -fmt=portable --only=data -o="$w/ali.dbdata"
+  dbdr_ch_src -db=it_pa --only=schema -o="$w/ali.sql"
+  restore_ch_dst -s="$w/ali.sql"
+  restore_ch_dst -db=it_pa -d="$w/ali.dbdata"
+  compare "portable-again (an Alias, archive by v0.23.1)" 10 "$(ch_q $IT_NAME-ch-dst "SELECT count() FROM it_pa.t")"
 }
 
 # ---- views on restore (bug 0025). They also run on ClickHouse 24.8.

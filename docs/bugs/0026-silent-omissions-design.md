@@ -46,7 +46,7 @@ what it does not hold, or fails.
 
 The dump asks for each row as text instead of building it in Go:
 
-    SELECT formatRowNoNewline('Values', `id`, `t`), <key columns> FROM ..
+    SELECT formatRow('Values', `id`, `t`), <key columns> FROM ..
     SETTINGS date_time_output_format = 'iso'
 
 The answer is the row as ClickHouse itself writes it, `(1,(10,20))`, and goes
@@ -291,7 +291,11 @@ provider. The query runs against an empty catalog.
 Integration cases: `ch-sql-types`, `pg-dotted-names`, `pg-schema-complete` and
 `pg-reported`.
 
-Not tested: ClickHouse 24.8, of which no image was at hand; security labels; a
+ClickHouse 24.8 was tested after the merge: there `formatRowNoNewline` cuts off
+the last character of a row, so `formatRow` is used, and dbdr checks that each
+row is whole.
+
+Not tested: security labels; a
 standby.
 
 Found on the way, and not part of this fix. All three are in

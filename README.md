@@ -1253,6 +1253,12 @@ arguments for its full flag reference.
   When it says that a table of an extension already holds rows, `TRUNCATE`
   that table, since the old dump has all its rows, and repeat. Or take a new
   dump, if the source is still there.
+- **ClickHouse: an SQL dump on an older server.** ClickHouse 24.8 reads some
+  values in the text of an SQL dump as others: a time before 1970 with a
+  fraction of a second, and the last digit of some `Float32` and `Float64`.
+  A restore there prints a warning. Use `--format=native`, which is exact.
+  A `DateTime64` of the year 0000, which only a miscalculation makes, is read
+  as the current year by every release.
 - **Materialized views are off while their targets load** (see
   [Views during a restore](#views-during-a-restore)).
 
@@ -1640,7 +1646,7 @@ A table with no sorting key, or with one that `quantiles()` does not take
 
 ### How values are written
 
-The server writes the rows of an SQL dump itself (`formatRowNoNewline`), so a
+The server writes the rows of an SQL dump itself (`formatRow`), so a
 value of any type is written the way ClickHouse reads it, bytes that are not
 UTF-8 included. A `DateTime` is written in UTC, `'2026-01-02T03:04:05Z'`, and
 means the same time on a server in another time zone. The file sets

@@ -29,6 +29,9 @@ func insertEmpty(statement string) (string, bool) {
 		return statement, false
 	}
 	r := &clauseReader{rest: statement}
+	if _, ok := r.viewHead(); !ok {
+		return statement, false
+	}
 	for {
 		r.at(0)
 		at := len(statement) - len(r.rest)

@@ -50,6 +50,23 @@ func readView(statement string) (v viewStatement, ok bool) {
 }
 
 func (r *clauseReader) view() (v viewStatement, ok bool) {
+	if v, ok = r.viewHead(); !ok {
+		return v, false
+	}
+	if v.target.Table == "" {
+		return v, r.words("ENGINE") && r.sign('=')
+	}
+	for !r.words("AS") {
+		if r.words("ENGINE") && r.sign('=') || !r.skip() {
+			return v, false
+		}
+	}
+	return v, true
+}
+
+// viewHead takes everything up to the columns, and them. All names that
+// can be the same as a keyword of a later clause are in it.
+func (r *clauseReader) viewHead() (v viewStatement, ok bool) {
 	if !r.words("CREATE", "MATERIALIZED", "VIEW") {
 		return v, false
 	}
@@ -73,14 +90,6 @@ func (r *clauseReader) view() (v viewStatement, ok bool) {
 	}
 	for range 2 {
 		if r.at('(') && !r.brackets() {
-			return v, false
-		}
-	}
-	if v.target.Table == "" {
-		return v, r.words("ENGINE") && r.sign('=')
-	}
-	for !r.words("AS") {
-		if r.words("ENGINE") && r.sign('=') || !r.skip() {
 			return v, false
 		}
 	}

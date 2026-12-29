@@ -2,8 +2,10 @@ package clickhouse
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
+	"math"
 	"slices"
 	"strings"
 
@@ -11,6 +13,7 @@ import (
 
 	"github.com/littlebitlabs/dbdr/internal/config"
 	"github.com/littlebitlabs/dbdr/internal/exitcode"
+	"github.com/littlebitlabs/dbdr/internal/safe"
 )
 
 // The rows of a --format=sql dump are written by the server: it knows
@@ -208,14 +211,26 @@ func (d *Dumper) rowColumns(ctx context.Context, e *entity) (columns, types []st
 }
 
 // selectSQLRows is the query for the rows of e that predicate selects,
-// each as the text "(1,'a')".
+// each as the text "(1,'a')". Not with formatRowNoNewline, which on 24.8
+// cuts off the last character, whatever it is.
 func (e *entity) selectSQLRows(predicate string, keyExprs []string) string {
-	query := fmt.Sprintf("SELECT formatRowNoNewline('Values', %s) FROM %s.%s%s",
+	query := fmt.Sprintf("SELECT formatRow('Values', %s) FROM %s.%s%s",
 		strings.Join(quoteIdents(e.sqlRows.columns), ", "), quoteIdent(e.Database), quoteIdent(e.Name), where(predicate))
 	if len(keyExprs) > 0 {
 		query += " ORDER BY " + strings.Join(keyExprs, ", ")
 	}
 	return query
+}
+
+// completeRow returns the text of a row without a line break after it, and
+// an error if it is not a whole row: a dump would be written that no
+// server can read.
+func completeRow(row string) (string, error) {
+	row = strings.TrimRight(row, "\n")
+	if !strings.HasPrefix(row, "(") || !strings.HasSuffix(row, ")") {
+		return "", errors.New("this server did not write the row as (value, ...); use --format=native")
+	}
+	return row, nil
 }
 
 // withSettings returns ctx for a query with these settings.
@@ -238,5 +253,18 @@ var timeInput = setting{"date_time_input_format", "best_effort"}
 func writeTimeInput(w io.Writer, cfg *config.Config) {
 	if !cfg.SchemaOnly {
 		fmt.Fprintf(w, "SET %s = '%s';\n\n", timeInput.name, timeInput.value)
+	}
+}
+
+// sayReadsOtherwise warns if this server changes some of the values in the
+// text of an SQL dump. 24.8 does: it adds a fraction of a second before
+// 1970 where it has to take it away, and reads some floating-point numbers
+// as the one next to them.
+func (d *Dumper) sayReadsOtherwise(ctx context.Context) {
+	var ms int64
+	var f float64
+	err := d.conn.QueryRow(ctx, "SELECT toUnixTimestamp64Milli(parseDateTime64BestEffort('1969-12-31T23:59:58.750Z', 3, 'UTC')), toFloat64(toFloat32('3.4028235e38'))").Scan(&ms, &f)
+	if err == nil && (ms != -1250 || f != math.MaxFloat32) {
+		fmt.Fprintln(safe.Stderr, "warning: this server is of an older release that reads some values of an SQL dump as others: times before 1970 with a fraction of a second, and the last digit of some Float32 and Float64. A dump with --format=native keeps them")
 	}
 }

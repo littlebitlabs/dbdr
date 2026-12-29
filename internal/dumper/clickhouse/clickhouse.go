@@ -185,7 +185,13 @@ func (d *Dumper) Exec(ctx context.Context, statement string) error {
 	if len(statement) > 6 && strings.EqualFold(statement[:6], "INSERT") {
 		ctx = withSettings(ctx, []setting{timeInput})
 	}
-	return d.conn.Exec(ctx, statement)
+	if err := d.conn.Exec(ctx, statement); err != nil {
+		return err
+	}
+	if strings.HasPrefix(statement, "SET "+timeInput.name) {
+		d.sayReadsOtherwise(ctx)
+	}
+	return nil
 }
 
 // Finalize is a no-op for ClickHouse -- materialized views are already

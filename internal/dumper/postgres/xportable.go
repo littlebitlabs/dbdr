@@ -89,7 +89,7 @@ func toSchemaTables(tables []*entity) []schema.Table {
 				// covers) -- the marker left by a previous
 				// ApplyPortableSchema recovers the original exactly
 				// instead of re-inferring the lossy one.
-				t = schema.Recover(t, *origin, false)
+				t = schema.Recover(t, *origin, false, schema.StandInPG)
 			}
 			col := schema.Column{Name: c.Name, Type: t, Nullable: !c.NotNull, Comment: userComment}
 			switch {
