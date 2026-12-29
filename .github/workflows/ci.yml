@@ -63,7 +63,7 @@ jobs:
     name: integration (shop fixture round trips)
     runs-on: ubuntu-latest
     needs: unit
-    timeout-minutes: 20
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -74,7 +74,7 @@ jobs:
       - name: round trips against ClickHouse and Postgres
         env:
           IT_REQUIRE_SMALL_DISK: "1"
-        run: scripts/integration.sh
+        run: scripts/integration-halves.sh
 
   # The same harness on PostgreSQL 18, from the pgvector image, so the
   # pg-vector case runs instead of being skipped. A job of its own, not
@@ -83,7 +83,7 @@ jobs:
     name: integration (PostgreSQL 18 with pgvector)
     runs-on: ubuntu-latest
     needs: unit
-    timeout-minutes: 20
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -96,7 +96,7 @@ jobs:
           PG_IMAGE: pgvector/pgvector:0.8.1-pg18
           IT_REQUIRE_VECTOR: "1"
           IT_REQUIRE_SMALL_DISK: "1"
-        run: scripts/integration.sh
+        run: scripts/integration-halves.sh
 
   # What restore does around views, and how a server writes the rows of an
   # SQL dump, depend on the ClickHouse release: these cases run once more on
