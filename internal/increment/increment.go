@@ -10,6 +10,7 @@ import (
 	"slices"
 
 	"github.com/littlebitlabs/dbdr/internal/exitcode"
+	"github.com/littlebitlabs/dbdr/internal/formatver"
 	"github.com/littlebitlabs/dbdr/internal/report"
 )
 
@@ -102,6 +103,16 @@ func (b *Base) ID() string {
 // database is dumped as in a full dump.
 func (b *Base) Has(database string) bool {
 	return b != nil && len(b.tables(database)) > 0
+}
+
+// TakesEscapedNames refuses a base whose archive names a table "a.b.c",
+// if a schema of the database is "a.b" by now: its rows and those of
+// another table could be taken for one.
+func (b *Base) TakesEscapedNames(database string) error {
+	if !b.Has(database) || b.run.FormatVersion >= formatver.EscapedNames {
+		return nil
+	}
+	return exitcode.Wrap(exitcode.Refused, fmt.Errorf("database %q, or a schema of it, has a dot, a slash or a percent sign in its name, and the base was made by dbdr %s without the names being escaped. Take a full dump first; nothing was written", database, b.run.DbdrVersion))
 }
 
 // Records reports whether the base says of any table of database what its

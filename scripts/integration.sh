@@ -49,7 +49,7 @@
 #        s3-formats s3-failures                        (issue #37)
 #        resume-dump resume-restore                    (issue #36)
 #        ch-incremental pg-incremental                 (issue #35)
-#        ch-sql-types                                  (bug 0026)
+#        ch-sql-types pg-dotted-names                  (bug 0026)
 #        pg-vector   (needs pgvector in the Postgres image; issue #32)
 #
 # Environment overrides:
@@ -114,7 +114,7 @@ ALL_CASES=(ch-sql ch-native ch-portable-ch ch-portable-pg pg-native pg-portable-
   s3-formats s3-failures resume-dump resume-restore ch-incremental pg-incremental
   portable-missing-file portable-schemas ch-mv-inner ch-mv-target hostile-names
   portable-values pg-not-valid ch-materialized
-  ch-sql-types)
+  ch-sql-types pg-dotted-names)
 [ ${#CASES[@]} -eq 0 ] && CASES=("${ALL_CASES[@]}")
 for c in "${CASES[@]}"; do
   [[ " ${ALL_CASES[*]} " == *" $c "* ]] || { echo "unknown case: $c" >&2; exit 2; }
@@ -3868,12 +3868,13 @@ SQL
   }
   compare "hostile-names (Postgres, portable)" "$(hn_pg_counts $IT_NAME-pg-src)" "$(hn_pg_counts $IT_NAME-pg-dst)"
 
-  # Two tables that an archive could not tell apart.
-  pg_q $IT_NAME-pg-src it_hn 'CREATE SCHEMA x; CREATE TABLE x."y.dup" (n int); CREATE TABLE "x.y".dup (n int)' >/dev/null
-  rc_is "hostile-names (Postgres, two tables with one key)" 4 "cannot tell them apart" dbdr_pg_src -db=it_hn --only=schema -o="$w/no.sql"
   # A "/" in a database's name must not lead to another directory.
-  ch_q $IT_NAME-ch-src 'CREATE DATABASE IF NOT EXISTS `../b`'
-  rc_is "hostile-names (a database with a slash, native)" 4 'a "/" in its name' dbdr_ch_src -db='../b' --only=data -fmt=native -o="$w/no.zip"
+  ch_q $IT_NAME-ch-src 'CREATE DATABASE IF NOT EXISTS `../b`'; ch_q $IT_NAME-ch-src 'CREATE TABLE `../b`.t (n Int32, m UInt64 MATERIALIZED rand64()) ENGINE = MergeTree ORDER BY n AS SELECT 1 AS n'
+  dbdr_ch_src -db='../b' --only=data -fmt=native --schema-output="$w/slash.sql" -o="$w/slash.zip"
+  expect_eq "hostile-names (a database with a slash, native)" "..%2Fb/t.native ..%2Fb/columns.json" "$(unzip -Z1 "$w/slash.zip" | paste -sd' ' -)"
+  restore_ch_dst -s="$w/slash.sql" -d="$w/slash.zip"
+  expect_eq "hostile-names (a database with a slash, rows)" "$(ch_q $IT_NAME-ch-src 'SELECT n, m FROM `../b`.t')" "$(ch_q $IT_NAME-ch-dst 'SELECT n, m FROM `../b`.t')"
+  ch_q $IT_NAME-ch-dst 'DROP DATABASE `../b` SYNC'
 
   mkdir "$w/many"; dbdr_ch_src -db='it_hn,../b' --only=schema -o="$w/many/d.sql"
   expect_eq "hostile-names (a database with a slash, file names)" "d_..%2Fb.sql d_it_hn.sql" "$(cd "$w/many" && ls *.sql | paste -sd' ' -)"
@@ -4252,6 +4253,90 @@ SQL
   [ ! -e "$WORK/ty-v.sql" ] || { echo "FAIL ch-sql-types: the refused dump left a file" >&2; return 1; }
   dbdr_ch_src -db=it_ty --only=schema -o="$WORK/ty-s.sql"
   ! grep -q date_time_input_format "$WORK/ty-s.sql"
+}
+
+# Bug 0026: "a.b".c and a."b.c" are two tables, and so are "b/c".t of the
+# database it_dot and c.t of it_dot/b.
+dot_totals() { pg_q "$1" it_dot 'SELECT count(*), sum(id), min(m::text) FROM "a.b".c UNION ALL SELECT count(*), sum(ref), min(m::text) FROM a."b.c" UNION ALL SELECT count(*), sum(id), min(v) FROM "x%y".t'; }
+dot_drop() { local d; for d in it_dot it_dot/b; do pg_q $IT_NAME-pg-dst postgres "DROP DATABASE IF EXISTS \"$d\" WITH (FORCE)" >/dev/null; done; }
+case_pg-dotted-names() {
+  pg_fresh it_dot '"it_dot/b"'
+  pg_load $IT_NAME-pg-src it_dot <<'SQL'
+CREATE SCHEMA "a.b"; CREATE SCHEMA a; CREATE SCHEMA "x%y"; CREATE SCHEMA "b/c";
+CREATE TYPE "a.b".mood AS ENUM ('x'); CREATE TYPE a."b.mood" AS ENUM ('y');
+CREATE FUNCTION "a.b".f() RETURNS int LANGUAGE sql AS 'SELECT 1'; CREATE FUNCTION a."b.f"() RETURNS int LANGUAGE sql AS 'SELECT 2';
+CREATE TABLE "a.b".c (id int GENERATED ALWAYS AS IDENTITY PRIMARY KEY, m "a.b".mood, n int DEFAULT "a.b".f(), pad text DEFAULT repeat('x', 400));
+CREATE TABLE a."b.c" (id serial PRIMARY KEY, m a."b.mood", ref int REFERENCES "a.b".c, pad text DEFAULT repeat('y', 400));
+CREATE TABLE "x%y".t (id int PRIMARY KEY, v text);
+CREATE TABLE "b/c".t (id int PRIMARY KEY);
+CREATE VIEW "a.b".v AS SELECT * FROM a."b.c"; CREATE VIEW a."b.v" AS SELECT * FROM "a.b".c;
+INSERT INTO "a.b".c (m) SELECT 'x' FROM generate_series(1, 3000);
+INSERT INTO a."b.c" (m, ref) SELECT 'y', g FROM generate_series(1, 2500) g;
+INSERT INTO "x%y".t SELECT g, 'v' || g FROM generate_series(1, 20) g;
+INSERT INTO "b/c".t SELECT generate_series(1, 10);
+SQL
+  pg_load $IT_NAME-pg-src 'it_dot/b' <<'SQL'
+CREATE SCHEMA c; CREATE TABLE c.t (id int PRIMARY KEY); INSERT INTO c.t SELECT generate_series(1, 20);
+SQL
+  local w="$WORK/dot" want fmt res d s l b
+  want="$(dot_totals $IT_NAME-pg-src)"
+  for fmt in native portable; do
+    s=sql d=zip; [ $fmt = native ] || { s=dbschema; d=dbdata; }
+    for res in "" --resume; do
+      l="pg-dotted-names ($fmt$res)"
+      rm -rf "$w"; mkdir -p "$w"; dot_drop
+      dbdr_pg_src -db=it_dot,it_dot/b --only=schema -fmt=$([ $fmt = native ] && echo sql || echo portable) -o="$w/s.$s"
+      dbdr_pg_src -db=it_dot,it_dot/b --only=data -fmt=$fmt --fetch-batch-size=1000 --manifest-checksums -o="$w/d.$d" ${res:+$res="$w/st"}
+      for b in it_dot it_dot%2Fb; do restore_pg_dst -s="$w/s_$b.$s" -d="$w/d_$b.$d" ${res:+$res="$w/st2"}; done
+      compare "$l" "$want" "$(dot_totals $IT_NAME-pg-dst)"
+      expect_eq "$l (a slash in the database's name)" "10 20" "$(pg_q $IT_NAME-pg-dst it_dot 'SELECT count(*) FROM "b/c".t') $(pg_q $IT_NAME-pg-dst it_dot/b 'SELECT count(*) FROM c.t')"
+      rc_is "$l, verify" 0 "table it_dot.a%2Eb.c: 3000 rows, checksum as recorded" verify_ "$w/d.$d.manifest.json" -un=postgres -pn="$PG_DST" --tls=disable
+    done
+    [ $fmt = portable ] || expect_eq "pg-dotted-names (sequence)" 3001 "$(pg_q $IT_NAME-pg-dst it_dot "INSERT INTO \"a.b\".c (m) VALUES ('x') RETURNING id" | head -1)"
+  done
+
+  # Killed between the two tables, both ways.
+  local st="$WORK/dot.state" one="len({'it_dot/a%2Eb.c', 'it_dot/a.b.c'} & set(s['finished_tables'])) == 1" cmd
+  rm -rf "$w" "$st"*; mkdir -p "$w"; dot_drop
+  cmd=("$WORK/dbdr" -e=postgres -un=postgres -pn="$PG_SRC" --tls=disable -db=it_dot --only=data -fmt=native --fetch-batch-size=1000 --schema-output="$w/s.sql" -o="$w/d.zip" --resume="$st")
+  res_kill "pg-dotted-names (dump resumed)" KILL "$st" "$one" "${cmd[@]}" --max-rate=256KiB
+  "${cmd[@]}"
+  cmd=("$WORK/dbdr" restore -e=postgres -un=postgres -pn="$PG_DST" --tls=disable -s="$w/s.sql" -d="$w/d.zip" --resume="$st")
+  res_kill "pg-dotted-names (restore resumed)" KILL "$st" "$one" "${cmd[@]}" --max-rate=256KiB
+  "${cmd[@]}"
+  compare "pg-dotted-names (dump and restore resumed)" "$want" "$(dot_totals $IT_NAME-pg-dst)"
+
+  # Only an archive with such a name has the later version.
+  dbdr_pg_src -db=it_dot --only=data -fmt=native --include-table='b/c.t' -o="$w/n.zip"
+  expect_eq "pg-dotted-names (versions)" "5 5 1 1" "$(mt_version "$w/d.zip") $(mt_version "$w/n.zip")"
+
+  # An archive by v0.23.1, whose names are as they were. It is no base for
+  # an increment with such a schema.
+  local old="$ROOT/cmd/dbdr/testdata/v0.23.1"
+  pg_fresh it_dot_old
+  pg_q $IT_NAME-pg-dst postgres "DROP DATABASE IF EXISTS it_dot_old" >/dev/null
+  restore_pg_dst -s="$old/dots.sql" -d="$old/dots.zip"
+  rc_is "pg-dotted-names (archive by v0.23.1)" 0 'table it_dot_old.x%25y.t: 7 rows, checksum as recorded' verify_ "$old/dots.zip.manifest.json" -un=postgres -pn="$PG_DST" --tls=disable
+  pg_load $IT_NAME-pg-src it_dot_old <<'SQL'
+CREATE SCHEMA "a.b"; CREATE TABLE "a.b".c (id int);
+SQL
+  # Its names do not say where the schema's ends: the server does.
+  if [ -n "${IT_OLD_DBDR:-}" ]; then
+    pg_q $IT_NAME-pg-src it_dot_old "INSERT INTO \"a.b\".c SELECT generate_series(1, 9)" >/dev/null
+    dbdr_pg_src -db=it_dot_old --only=schema -o="$w/old.sql"
+    "$IT_OLD_DBDR" -e=postgres -un=postgres -pn="$PG_SRC" --tls=disable -db=it_dot_old --only=data -fmt=native -o="$w/old.zip"
+    pg_q $IT_NAME-pg-dst postgres "DROP DATABASE it_dot_old" >/dev/null
+    restore_pg_dst -s="$w/old.sql" -d="$w/old.zip"
+    expect_eq "pg-dotted-names (a dot in the schema, archive by the older dbdr)" 9 "$(pg_q $IT_NAME-pg-dst it_dot_old 'SELECT count(*) FROM "a.b".c')"
+  else echo "skip pg-dotted-names (an older dbdr, IT_OLD_DBDR): not given"; fi
+  rc_is "pg-dotted-names (base by v0.23.1)" 4 "Take a full dump first" dbdr_pg_src -db=it_dot_old --only=data -fmt=native --base="$old/dots.zip.manifest.json" -o="$w/inc.zip"
+  dbdr_pg_src -db=it_dot --only=data -fmt=native --manifest-checksums -o="$w/full.zip"
+  pg_q $IT_NAME-pg-src it_dot "UPDATE \"a.b\".c SET n = 5 WHERE id = 1" >/dev/null
+  dbdr_pg_src -db=it_dot --only=data -fmt=native --manifest-checksums --base="$w/full.zip.manifest.json" -o="$w/inc.zip"
+  expect_eq "pg-dotted-names (increment holds)" "it_dot/a%2Eb.c.native" "$(unzip -Z1 "$w/inc.zip" | grep native)"
+  dot_drop; restore_pg_dst -s="$w/s.sql" -d="$w/full.zip" --increment="$w/inc.zip"
+  expect_eq "pg-dotted-names (increment restored)" "3002" "$(pg_q $IT_NAME-pg-dst it_dot 'SELECT count(*) + max(n) - 3 FROM "a.b".c')"
+  dot_drop; pg_done it_dot; pg_done '"it_dot/b"'; pg_done it_dot_old
 }
 
 # ---------------------------------------------------------------- main

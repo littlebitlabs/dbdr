@@ -80,7 +80,7 @@ func TestNativeEntriesFromZip(t *testing.T) {
 	}
 	defer zr.Close()
 
-	entries := nativeEntriesFromZip(&zr.Reader)
+	entries := (&dumpFiles{}).nativeEntriesFromZip(&zr.Reader)
 
 	type pair struct{ db, table string }
 	var got []pair

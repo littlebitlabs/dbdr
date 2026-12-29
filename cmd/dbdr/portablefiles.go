@@ -19,6 +19,7 @@ import (
 	"github.com/littlebitlabs/dbdr/internal/schema"
 	"github.com/littlebitlabs/dbdr/internal/store"
 	"github.com/littlebitlabs/dbdr/internal/tablefilter"
+	"github.com/littlebitlabs/dbdr/internal/tablekey"
 )
 
 // Which .dbdata files a restore loads (bug 0020). A portable dump can be
@@ -341,6 +342,11 @@ func (m *portableManifest) tables(i int, db *schema.Database) []schema.Table {
 	for _, t := range m.run.Databases[i].Tables {
 		ref := schema.Table{Name: t.Name}
 		if m.run.Engine == string(config.Postgres) {
+			if m.run.EscapedNames {
+				ref.Schema, ref.Name = tablekey.SplitPostgres(t.Name)
+				out = append(out, ref)
+				continue
+			}
 			if at := strings.Index(t.Name[min(1, len(t.Name)):], "."); at >= 0 {
 				ref = schema.Table{Schema: t.Name[:at+1], Name: t.Name[at+2:]}
 			}
@@ -363,6 +369,10 @@ func (m *portableManifest) ownFile(i, version int, name string, listed map[strin
 	refs := []schema.Table{{Name: name}}
 	if m.run.Engine == string(config.Postgres) {
 		refs = nil
+		if m.run.EscapedNames {
+			s, n := tablekey.SplitPostgres(name)
+			refs, name = []schema.Table{{Schema: s, Name: n}}, ""
+		}
 		for at, c := range name {
 			if c == '.' {
 				refs = append(refs, schema.Table{Schema: name[:at], Name: name[at+1:]})
@@ -416,7 +426,7 @@ func (m *portableManifest) check(dataPath string, found []string, db *schema.Dat
 				file = m.group[i]
 			}
 			owner[file] = i
-			names := tableNames("", t.Name, config.DatabaseType(m.run.Engine))
+			names := tableNames("", m.run.Key(t.Name), config.DatabaseType(m.run.Engine))
 			if i != m.db || !inSchema(db, t.Name, names) || !f.Keep(names...) {
 				continue
 			}
@@ -471,6 +481,6 @@ func (m *portableManifest) check(dataPath string, found []string, db *schema.Dat
 // schema file every table counts.
 func inSchema(db *schema.Database, name string, bare []string) bool {
 	return db == nil || slices.ContainsFunc(db.Tables, func(t schema.Table) bool {
-		return tableLabel(t) == name || t.Schema == "" && slices.Contains(bare, t.Name)
+		return tableLabel(t) == name || slices.Contains(bare, tableLabel(t)) || t.Schema == "" && slices.Contains(bare, t.Name)
 	})
 }

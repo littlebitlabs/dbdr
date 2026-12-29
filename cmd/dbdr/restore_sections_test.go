@@ -2,6 +2,7 @@ package main
 
 import (
 	"archive/zip"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -10,6 +11,8 @@ import (
 
 	"github.com/littlebitlabs/dbdr/internal/config"
 	"github.com/littlebitlabs/dbdr/internal/exitcode"
+	"github.com/littlebitlabs/dbdr/internal/formatver"
+	"github.com/littlebitlabs/dbdr/internal/tablekey"
 )
 
 func zipWith(t *testing.T, entries map[string]string) *zip.Reader {
@@ -48,23 +51,23 @@ func TestNativeColumnsFromZip(t *testing.T) {
 		"shop/public.t.native": "x",
 		"shop/columns.json":    `{"version":1,"tables":{"public.t":[{"name":"id","type":"integer"},{"name":"note","type":"text"}]}}`,
 	})
-	got, err := nativeColumnsFromZip(zr)
+	got, err := (&dumpFiles{engine: config.Postgres}).nativeColumnsFromZip(zr)
 	want := map[string][]config.Column{"shop/public.t": {{Name: "id", Type: "integer"}, {Name: "note", Type: "text"}}}
 	if err != nil || !reflect.DeepEqual(got, want) {
 		t.Errorf("got %v, %v", got, err)
 	}
 	// The column list is not taken for a table.
-	if e := nativeEntriesFromZip(zr); len(e) != 1 || e[0].Table != "public.t" {
+	if e := (&dumpFiles{engine: config.Postgres}).nativeEntriesFromZip(zr); len(e) != 1 || e[0].Table != "public.t" {
 		t.Errorf("entries: %v", e)
 	}
 
-	if got, err := nativeColumnsFromZip(zipWith(t, map[string]string{"shop/t.native": "x"})); err != nil || len(got) != 0 {
+	if got, err := (&dumpFiles{engine: config.Postgres}).nativeColumnsFromZip(zipWith(t, map[string]string{"shop/t.native": "x"})); err != nil || len(got) != 0 {
 		t.Errorf("an archive with no list: %v, %v", got, err)
 	}
-	if _, err := nativeColumnsFromZip(zipWith(t, map[string]string{"shop/columns.json": `{"version":2}`})); err == nil || !strings.Contains(err.Error(), "newer dbdr") {
+	if _, err := (&dumpFiles{engine: config.Postgres}).nativeColumnsFromZip(zipWith(t, map[string]string{"shop/columns.json": `{"version":2}`})); err == nil || !strings.Contains(err.Error(), "newer dbdr") {
 		t.Errorf("a list of a later version is refused: %v", err)
 	}
-	if _, err := nativeColumnsFromZip(zipWith(t, map[string]string{"shop/columns.json": `{`})); err == nil {
+	if _, err := (&dumpFiles{engine: config.Postgres}).nativeColumnsFromZip(zipWith(t, map[string]string{"shop/columns.json": `{`})); err == nil {
 		t.Errorf("a damaged list is refused")
 	}
 }
@@ -95,5 +98,36 @@ func TestSectionFlags(t *testing.T) {
 	}
 	if _, err := parseRestoreArgs([]string{"-e=clickhouse", "-un=u", "-s=x.sql", "--no-owner"}); err == nil {
 		t.Errorf("--no-owner is for postgres")
+	}
+}
+
+// Bug 0026: from format version 5 on, the names of an archive's entries
+// are escaped. Before it they are as they were, and cut at the first dot.
+func TestArchiveNames(t *testing.T) {
+	const lists = `{"version":1,"tables":{%q:[{"name":"id","type":"integer"}]}}`
+	for _, c := range []struct {
+		engine       config.DatabaseType
+		version      int
+		folder, name string // in the archive
+		db, table    string
+	}{
+		{config.Postgres, 1, "shop", "a.b.c", "shop", "a.b.c"},
+		{config.Postgres, 0, "shop", "x%y.t", "shop", "x%25y.t"},
+		{config.Postgres, 1, "a%2Fb", "a%2Eb.c", "a%2Fb", "a%252Eb.c"},
+		{config.Postgres, 5, "a%2Fb", "a%2Eb.c", "a/b", "a%2Eb.c"},
+		{config.ClickHouse, 4, "a%", "x%.y", "a%", "x%.y"},
+		{config.ClickHouse, 5, "a%2Fb", "x%25.y/z", "a/b", "x%25.y/z"},
+	} {
+		zr := zipWith(t, map[string]string{c.folder + "/" + c.name + ".native": "x", c.folder + "/columns.json": fmt.Sprintf(lists, c.name)})
+		if c.version > 0 {
+			zr.Comment = formatver.NativeComment(c.version, "", "", false)
+		}
+		fs := &dumpFiles{engine: c.engine}
+		if e := fs.nativeEntriesFromZip(zr); len(e) != 1 || e[0].Database != c.db || e[0].Table != c.table {
+			t.Errorf("%+v: got %+v", c, e)
+		}
+		if cols, err := fs.nativeColumnsFromZip(zr); err != nil || cols[tablekey.In(c.db, c.table)] == nil {
+			t.Errorf("%+v: got %v, %v", c, cols, err)
+		}
 	}
 }

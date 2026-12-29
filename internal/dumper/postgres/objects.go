@@ -7,6 +7,8 @@ import (
 	"strings"
 
 	"github.com/jackc/pgx/v5"
+
+	"github.com/littlebitlabs/dbdr/internal/tablekey"
 )
 
 // What a schema file holds besides tables, views and their sequences
@@ -36,7 +38,8 @@ const unsupportedAggregate = `(a.aggkind <> 'n' OR a.aggmtransfn::oid <> 0 OR a.
 // loaded: a type, a function, a sequence, a table or a view.
 type schemaItem struct {
 	// ID names the item among all items: "ty:schema.name",
-	// "fn:schema.name(args)" or "rel:schema.name".
+	// "fn:schema.name(args)" or "rel:schema.name", the names joined as
+	// package tablekey does.
 	ID string
 	// Rank orders items that do not depend on each other: types, then
 	// sequences, then functions, then tables and views.
@@ -137,11 +140,11 @@ func orderItems(items []*schemaItem, deps map[string]map[string]bool) (ordered [
 func introspectItemDeps(ctx context.Context, conn *pgx.Conn) (map[string]map[string]bool, error) {
 	rows, err := conn.Query(ctx, `
 		WITH rel AS (
-			SELECT c.oid, 'rel:' || n.nspname || '.' || c.relname AS id
+			SELECT c.oid, 'rel:' || `+tablekey.PostgresSQL("n.nspname", "c.relname")+` AS id
 			FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
 			WHERE c.relkind IN ('r', 'p', 'v', 'm', 'S') AND `+userNamespace+`
 		), typ AS (
-			SELECT t.oid, 'ty:' || n.nspname || '.' || t.typname AS id
+			SELECT t.oid, 'ty:' || `+tablekey.PostgresSQL("n.nspname", "t.typname")+` AS id
 			FROM pg_type t JOIN pg_namespace n ON n.oid = t.typnamespace
 			WHERE `+userNamespace+`
 			  AND (t.typtype IN ('e', 'd', 'r')
@@ -166,7 +169,7 @@ func introspectItemDeps(ctx context.Context, conn *pgx.Conn) (map[string]map[str
 			WHERE to_jsonb(r) ? 'rngmultitypid'
 			UNION ALL
 			SELECT 'pg_proc'::regclass, p.oid,
-			       'fn:' || n.nspname || '.' || p.proname || '(' || pg_get_function_identity_arguments(p.oid) || ')'
+			       'fn:' || `+tablekey.PostgresSQL("n.nspname", "p.proname")+` || '(' || pg_get_function_identity_arguments(p.oid) || ')'
 			FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
 			WHERE `+userNamespace+`
 			UNION ALL
@@ -273,7 +276,7 @@ func qualified(schema, name string) string {
 func typeItem(schema, name, label, create string) *schemaItem {
 	q := qualified(schema, name)
 	return &schemaItem{
-		ID: "ty:" + schema + "." + name, Rank: rankType, Label: label, Name: q,
+		ID: "ty:" + tablekey.Postgres(schema, name), Rank: rankType, Label: label, Name: q,
 		Create: create, Drop: "DROP TYPE IF EXISTS " + q,
 	}
 }
@@ -539,7 +542,7 @@ func aggregateStatement(a aggregateDef) string {
 func routineItem(schema, name, args, label, create string) *schemaItem {
 	sig := qualified(schema, name) + "(" + args + ")"
 	return &schemaItem{
-		ID: "fn:" + schema + "." + name + "(" + args + ")", Rank: rankFunction, Label: label, Name: sig,
+		ID: "fn:" + tablekey.Postgres(schema, name) + "(" + args + ")", Rank: rankFunction, Label: label, Name: sig,
 		Create: create, Drop: "DROP ROUTINE IF EXISTS " + sig,
 	}
 }

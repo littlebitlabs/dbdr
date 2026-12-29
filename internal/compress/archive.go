@@ -19,6 +19,7 @@ import (
 	"github.com/littlebitlabs/dbdr/internal/increment"
 	"github.com/littlebitlabs/dbdr/internal/resume"
 	"github.com/littlebitlabs/dbdr/internal/store"
+	"github.com/littlebitlabs/dbdr/internal/tablekey"
 )
 
 // Archive writes the zip file of a native dump: one entry per table. In
@@ -109,7 +110,7 @@ func (a *Archive) Layer(cfg *config.Config, database string, tables []increment.
 	if !cfg.Base.Has(database) || a.Whole() {
 		return nil
 	}
-	w, err := a.Entry(database + "/" + increment.Entry)
+	w, err := a.Entry(tablekey.Prefix(database) + increment.Entry)
 	if err == nil {
 		err = increment.Write(w, tables)
 	}

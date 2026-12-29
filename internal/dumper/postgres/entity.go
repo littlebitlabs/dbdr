@@ -1,5 +1,7 @@
 package postgres
 
+import "github.com/littlebitlabs/dbdr/internal/tablekey"
+
 // entityKind identifies what kind of catalog object an entity represents.
 // Phase 1 covers ordinary/partitioned tables, views, materialized views,
 // and column-owned sequences (for identity/serial defaults) -- foreign
@@ -126,12 +128,13 @@ type entity struct {
 	createDeps map[string]struct{}
 }
 
-// key identifies this entity as a dependency-graph node -- schema-
-// qualified since two schemas in the same database can have same-named
-// tables.
-func (e *entity) key() string {
-	return e.Schema + "." + e.Name
-}
+// key identifies this entity among those of its database, wherever one
+// is looked up or named: see package tablekey.
+func (e *entity) key() string { return tablekey.Postgres(e.Schema, e.Name) }
+
+// plainName is what a table pattern is matched against, and what a
+// person reads.
+func (e *entity) plainName() string { return e.Schema + "." + e.Name }
 
 // qualifiedName is this entity's name as it should appear in emitted SQL.
 func (e *entity) qualifiedName() string {
@@ -208,7 +211,7 @@ type relRef struct {
 	Name   string
 }
 
-func (r relRef) key() string { return r.Schema + "." + r.Name }
+func (r relRef) key() string { return tablekey.Postgres(r.Schema, r.Name) }
 
 func (r relRef) qualifiedName() string {
 	return quoteIdent(r.Schema) + "." + quoteIdent(r.Name)

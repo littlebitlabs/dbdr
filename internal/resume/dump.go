@@ -16,6 +16,7 @@ import (
 	"github.com/littlebitlabs/dbdr/internal/increment"
 	"github.com/littlebitlabs/dbdr/internal/report"
 	"github.com/littlebitlabs/dbdr/internal/store"
+	"github.com/littlebitlabs/dbdr/internal/tablekey"
 )
 
 // Dump is the state of a dump made with --resume. A nil *Dump is a dump
@@ -112,7 +113,7 @@ func (d *Dump) Runs() []time.Time { return d.state.Runs }
 // Files are the files of the finished databases.
 func (d *Dump) Files() []string { return d.state.Files }
 
-func key(database, table string) string { return database + "/" + table }
+func key(database, table string) string { return tablekey.In(database, table) }
 
 // FinishedTables is how many tables a later run would find finished.
 func (d *Dump) FinishedTables() int { return d.safe }
@@ -136,7 +137,7 @@ func (d *Dump) Begun(database string) bool {
 		return false
 	}
 	for k := range d.state.Tables {
-		if strings.HasPrefix(k, database+"/") {
+		if strings.HasPrefix(k, tablekey.Prefix(database)) {
 			return true
 		}
 	}
@@ -151,7 +152,7 @@ func (d *Dump) CheckTables(database string, shapes map[string]string) error {
 		return nil
 	}
 	for k, t := range d.state.Tables {
-		name, ok := strings.CutPrefix(k, database+"/")
+		name, ok := strings.CutPrefix(k, tablekey.Prefix(database))
 		if !ok {
 			continue
 		}
@@ -176,12 +177,12 @@ func (d *Dump) CheckNames(database string, version int) (int, error) {
 		return version, nil
 	}
 	for k, t := range d.state.Tables {
-		if strings.HasPrefix(k, database+"/") && t.Names == formatver.WideValues {
+		if strings.HasPrefix(k, tablekey.Prefix(database)) && t.Names == formatver.WideValues {
 			version = t.Names
 		}
 	}
 	for k, t := range d.state.Tables {
-		if !strings.HasPrefix(k, database+"/") || t.Names == version {
+		if !strings.HasPrefix(k, tablekey.Prefix(database)) || t.Names == version {
 			continue
 		}
 		if version == formatver.WideValues {

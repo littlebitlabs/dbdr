@@ -159,3 +159,20 @@ func TestNewBase(t *testing.T) {
 		t.Error("a full dump has a base")
 	}
 }
+
+// Bug 0026: a base from before names were escaped has "a.b.c" for two
+// tables.
+func TestTakesEscapedNames(t *testing.T) {
+	for v, want := range map[int]exitcode.Class{1: exitcode.Refused, 2: exitcode.Refused, 5: exitcode.OK} {
+		b := &Base{run: &report.Run{FormatVersion: v, Databases: []report.Database{{Name: "shop", Tables: []report.Table{{Name: "a.b.c"}}}}}}
+		if got := exitcode.Of(b.TakesEscapedNames("shop")); got != want {
+			t.Errorf("version %d: %v, want %v", v, got, want)
+		}
+		if err := b.TakesEscapedNames("new"); err != nil {
+			t.Errorf("a database the base does not have: %v", err)
+		}
+	}
+	if err := (*Base)(nil).TakesEscapedNames("shop"); err != nil {
+		t.Error(err)
+	}
+}

@@ -20,6 +20,7 @@ import (
 	"github.com/littlebitlabs/dbdr/internal/safe"
 	"github.com/littlebitlabs/dbdr/internal/schema"
 	"github.com/littlebitlabs/dbdr/internal/store"
+	"github.com/littlebitlabs/dbdr/internal/tablekey"
 )
 
 // A --dry-run connects, changes nothing, writes no file and no row, and
@@ -139,12 +140,6 @@ func dryRunDump(ctx context.Context, d dumper.Dumper, cfg *config.Config, s3 *st
 	if cfg.Base != nil {
 		failed += printChecks("", []dumper.Check{{Name: "base", Status: dumper.CheckOK,
 			Detail: "an increment on top of " + cfg.BaseFile + "; the sizes below are of a full dump, which is the most it can be"}})
-	}
-
-	if cfg.Format == config.FormatNative && !cfg.SchemaOnly {
-		if err := checkEntryNames(cfg); err != nil {
-			failed += printChecks("", []dumper.Check{{Name: "names", Status: dumper.CheckFail, Detail: err.Error()}})
-		}
 	}
 
 	var total dumper.DumpEstimate
@@ -357,7 +352,7 @@ func (fs *dumpFiles) portableTables(paths []string, dataPath string) ([]schema.T
 	return tables, nil
 }
 
-// portableTableName spells a portable table as the destination names it.
+// portableTableName is the key of a portable table at the destination.
 func portableTableName(t schema.Table, engine config.DatabaseType) string {
 	if engine != config.Postgres {
 		return t.Name
@@ -365,7 +360,7 @@ func portableTableName(t schema.Table, engine config.DatabaseType) string {
 	if t.Schema == "" {
 		return "public." + t.Name
 	}
-	return t.Schema + "." + t.Name
+	return tablekey.Postgres(t.Schema, t.Name)
 }
 
 // dryRunRestore runs the preflight checks of a restore. The files have

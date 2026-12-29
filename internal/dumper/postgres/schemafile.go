@@ -11,6 +11,7 @@ import (
 
 	"github.com/littlebitlabs/dbdr/internal/config"
 	"github.com/littlebitlabs/dbdr/internal/safe"
+	"github.com/littlebitlabs/dbdr/internal/tablekey"
 )
 
 // The sections of a schema file. `dbdr restore` runs pre-data, loads
@@ -184,7 +185,7 @@ func readSchemaContents(ctx context.Context, conn *pgx.Conn, cfg *config.Config)
 		c.owners = append(c.owners, ownedObject{Kind: "SCHEMA", Name: s.Name, Owner: s.Owner})
 	}
 	for _, o := range owners {
-		if !o.isRelation() || inFile[o.Schema+"."+o.Name] {
+		if !o.isRelation() || inFile[tablekey.Postgres(o.Schema, o.Name)] {
 			c.owners = append(c.owners, o)
 		}
 	}
@@ -193,7 +194,7 @@ func readSchemaContents(ctx context.Context, conn *pgx.Conn, cfg *config.Config)
 		return nil, err
 	}
 	for _, g := range grants {
-		if !g.Object.isRelation() || inFile[g.Object.Schema+"."+g.Object.Name] {
+		if !g.Object.isRelation() || inFile[tablekey.Postgres(g.Object.Schema, g.Object.Name)] {
 			c.grants = append(c.grants, g)
 		}
 	}

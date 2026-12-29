@@ -21,6 +21,7 @@ import (
 	"github.com/littlebitlabs/dbdr/internal/resume"
 	"github.com/littlebitlabs/dbdr/internal/safe"
 	"github.com/littlebitlabs/dbdr/internal/schema"
+	"github.com/littlebitlabs/dbdr/internal/tablekey"
 )
 
 // portableTables introspects cfg.Database and returns the tables to
@@ -157,6 +158,7 @@ func (d *Dumper) DumpPortableData(ctx context.Context, outputBase string, cfg *c
 		chunkSize = defaultFetchBatchSize
 	}
 
+	escapedNames(cfg, tables)
 	version, facts, err := d.portableFacts(ctx, conn, cfg, tables, schemaTables)
 	if err != nil {
 		return nil, err
@@ -519,7 +521,7 @@ func (d *Dumper) LoadPortableData(ctx context.Context, cfg *config.Config, r io.
 			continue
 		}
 		if cfg.BeforeTable != nil {
-			skip, err := cfg.BeforeTable(ctx, schemaName+"."+tableName)
+			skip, err := cfg.BeforeTable(ctx, tablekey.Postgres(schemaName, tableName))
 			if err != nil {
 				return err
 			}
@@ -579,7 +581,7 @@ func (d *Dumper) LoadPortableData(ctx context.Context, cfg *config.Config, r io.
 		}
 		cfg.Report.AddRows(cfg.Database, name, int64(rowCount), true)
 		if cfg.AfterTable != nil {
-			if err := cfg.AfterTable(ctx, schemaName+"."+tableName, int64(rowCount)); err != nil {
+			if err := cfg.AfterTable(ctx, tablekey.Postgres(schemaName, tableName), int64(rowCount)); err != nil {
 				return err
 			}
 		}

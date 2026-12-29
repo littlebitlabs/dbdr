@@ -15,6 +15,9 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/littlebitlabs/dbdr/internal/compress"
+	"github.com/littlebitlabs/dbdr/internal/config"
+	"github.com/littlebitlabs/dbdr/internal/formatver"
+	"github.com/littlebitlabs/dbdr/internal/tablefilter"
 )
 
 // Bug 0012: rows whose split column is NULL match no range.
@@ -154,12 +157,34 @@ func TestRetryableLoadError(t *testing.T) {
 	}
 }
 
-func TestSplitTableName(t *testing.T) {
-	if s, n := splitTableName("sales.orders"); s != "sales" || n != "orders" {
-		t.Errorf("got %q.%q", s, n)
+// Bug 0026: "a.b".c and a."b.c" are two tables, and only an archive with
+// an escaped name needs the later format version.
+func TestDottedSchema(t *testing.T) {
+	x, y := &entity{Schema: "a.b", Name: "c", Kind: kindTable}, &entity{Schema: "a", Name: "b.c", Kind: kindTable}
+	if x.key() == y.key() || x.plainName() != y.plainName() || (relRef{"a.b", "c"}).key() != x.key() {
+		t.Errorf("keys %q and %q", x.key(), y.key())
 	}
-	if s, n := splitTableName("orders"); s != "public" || n != "orders" {
-		t.Errorf("got %q.%q", s, n)
+	view := &entity{Schema: "a.b", Name: "v", Kind: kindView}
+	for _, c := range []struct {
+		db   string
+		es   []*entity
+		want int
+	}{
+		{"shop", []*entity{y, view}, formatver.Current}, {"shop", []*entity{y, x}, formatver.EscapedNames},
+		{"a/b", []*entity{y}, formatver.EscapedNames}, {"a.b", nil, formatver.Current},
+	} {
+		if got := nativeVersion(c.db, c.es); got != c.want {
+			t.Errorf("%s: version %d, want %d", c.db, got, c.want)
+		}
+	}
+	// Patterns are matched against the plain name: both tables fit.
+	f, err := tablefilter.New([]string{"a.b.c"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	kept, err := applyTableFilter([]*entity{x, y, tbl("z")}, &config.Config{Tables: f}, false)
+	if err != nil || len(kept) != 2 {
+		t.Errorf("kept %d, %v", len(kept), err)
 	}
 }
 

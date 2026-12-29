@@ -43,6 +43,7 @@ import (
 	"github.com/littlebitlabs/dbdr/internal/formatver"
 	"github.com/littlebitlabs/dbdr/internal/safe"
 	"io"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -55,6 +56,7 @@ import (
 	"github.com/littlebitlabs/dbdr/internal/increment"
 	"github.com/littlebitlabs/dbdr/internal/report"
 	"github.com/littlebitlabs/dbdr/internal/resume"
+	"github.com/littlebitlabs/dbdr/internal/tablekey"
 )
 
 // maxNativeRanges bounds how many chunks a single table is split into,
@@ -105,7 +107,16 @@ func (d *Dumper) DumpNative(ctx context.Context, zipPath string, cfg *config.Con
 		return nil, err
 	}
 
-	archive, err := compress.CreateArchive(zipPath, cfg, formatver.Current)
+	version := nativeVersion(cfg.Database, ordered)
+	if version == formatver.EscapedNames {
+		if err := cfg.Base.TakesEscapedNames(cfg.Database); err != nil {
+			return nil, err
+		}
+	}
+	cfg.Report.NeedsVersion(version)
+	escapedNames(cfg, ordered)
+	prefix := tablekey.Prefix(cfg.Database)
+	archive, err := compress.CreateArchive(zipPath, cfg, version)
 	if err != nil {
 		return nil, err
 	}
@@ -138,10 +149,10 @@ func (d *Dumper) DumpNative(ctx context.Context, zipPath string, cfg *config.Con
 			continue
 		}
 
-		entryName := cfg.Database + "/" + e.Schema + "." + e.Name + ".native"
+		entryName := prefix + e.key() + ".native"
 		if t := cfg.Resume.Finished(cfg.Database, e.key()); t != nil {
 			written = append(written, entryName)
-			columns.Tables[e.Schema+"."+e.Name] = t.Columns
+			columns.Tables[e.key()] = t.Columns
 			if t.Layer != nil {
 				layer = append(layer, *t.Layer)
 			}
@@ -177,7 +188,7 @@ func (d *Dumper) DumpNative(ctx context.Context, zipPath string, cfg *config.Con
 			return written, err
 		}
 		written = append(written, entryName)
-		columns.Tables[e.Schema+"."+e.Name] = cols
+		columns.Tables[e.key()] = cols
 		layer = append(layer, held)
 	}
 	if err := archive.Layer(cfg, cfg.Database, layer); err != nil {
@@ -189,7 +200,7 @@ func (d *Dumper) DumpNative(ctx context.Context, zipPath string, cfg *config.Con
 	// (issue #24). An entry of its own: a dbdr from before it looks
 	// only at the .native entries.
 	if len(columns.Tables) > 0 && !archive.Whole() {
-		cw, err := archive.Entry(cfg.Database + "/" + config.NativeColumnsEntry)
+		cw, err := archive.Entry(prefix + config.NativeColumnsEntry)
 		if err == nil {
 			err = json.NewEncoder(cw).Encode(columns)
 		}
@@ -201,6 +212,22 @@ func (d *Dumper) DumpNative(ctx context.Context, zipPath string, cfg *config.Con
 		}
 	}
 	return written, archive.Close()
+}
+
+// nativeVersion is the format version of a native archive of these tables.
+func nativeVersion(database string, entities []*entity) int {
+	if tablekey.EscapedDatabase(database) || slices.ContainsFunc(entities, func(e *entity) bool { return e.hasData() && tablekey.EscapedSchema(e.Schema) }) {
+		return formatver.EscapedNames
+	}
+	return formatver.Current
+}
+
+// escapedNames has the manifest say that a table's name in it is a key
+// and not "schema.table", if one is not the other.
+func escapedNames(cfg *config.Config, entities []*entity) {
+	if slices.ContainsFunc(entities, func(e *entity) bool { return e.hasData() && tablekey.EscapedSchema(e.Schema) }) {
+		cfg.Report.SetEscapedNames()
+	}
 }
 
 // layerOf decides whether an increment must hold e. The table is counted
@@ -591,48 +618,42 @@ func spoolRange(ctx context.Context, copyOut copyOuter, spool *compress.Spool, r
 	return lastErr
 }
 
-// tableOf finds the table that an archive names "<schema>.<table>". With
-// more than one dot in it the server is asked, because either part can
-// have dots of its own.
-func tableOf(ctx context.Context, conn *pgx.Conn, table string) (schema, name string, err error) {
-	schema, name = splitTableName(table)
-	if !strings.Contains(name, ".") {
+// tableOf finds the table with this key. A table of an archive from before
+// names were escaped may have the dot in its schema's name: if no table has
+// the key itself, one whose schema and name read the same is taken.
+func tableOf(ctx context.Context, conn *pgx.Conn, key string) (schema, name string, err error) {
+	schema, name = tablekey.SplitPostgres(key)
+	if !strings.Contains(name, ".") || tablekey.EscapedSchema(schema) {
 		return schema, name, nil
 	}
+	plain := schema + "." + name
 	rows, err := conn.Query(ctx, `SELECT n.nspname, c.relname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
-		WHERE n.nspname || '.' || c.relname = $1 AND c.relkind IN ('r', 'p', 'f', 'v', 'm')`, table)
+		WHERE n.nspname || '.' || c.relname = $1 AND c.relkind IN ('r', 'p', 'f', 'v', 'm')`, plain)
 	if err != nil {
-		return "", "", fmt.Errorf("look up %s: %w", table, err)
+		return "", "", fmt.Errorf("look up %s: %w", plain, err)
 	}
 	defer rows.Close()
-	found := 0
-	for ; rows.Next(); found++ {
-		if err := rows.Scan(&schema, &name); err != nil {
-			return "", "", fmt.Errorf("look up %s: %w", table, err)
+	var found []relRef
+	for rows.Next() {
+		var r relRef
+		if err := rows.Scan(&r.Schema, &r.Name); err != nil {
+			return "", "", fmt.Errorf("look up %s: %w", plain, err)
 		}
+		if r.Schema == schema {
+			return schema, name, nil
+		}
+		found = append(found, r)
 	}
 	if err := rows.Err(); err != nil {
-		return "", "", fmt.Errorf("look up %s: %w", table, err)
+		return "", "", fmt.Errorf("look up %s: %w", plain, err)
 	}
-	if found > 1 {
-		return "", "", exitcode.Wrap(exitcode.Refused, sameKeyError(table))
+	switch len(found) {
+	case 0:
+		return schema, name, nil
+	case 1:
+		return found[0].Schema, found[0].Name, nil
 	}
-	return schema, name, nil
-}
-
-// sameKeyError is about "a.b"."c" and "a"."b.c".
-func sameKeyError(key string) error {
-	return fmt.Errorf("the database has two tables that both read %q, one with a dot in the name of its schema and one with a dot in its own: dbdr cannot tell them apart. Rename one", key)
-}
-
-// splitTableName splits an archive entry's "<schema>.<table>" name; a
-// name without a schema belongs to "public".
-func splitTableName(table string) (schema, name string) {
-	schema, name, ok := strings.Cut(table, ".")
-	if !ok {
-		return "public", table
-	}
-	return schema, name
+	return "", "", exitcode.Wrap(exitcode.Refused, fmt.Errorf("the dump has a table %q, and the database has %d tables that read so: dbdr cannot tell which one it is", plain, len(found)))
 }
 
 // HasRows reports whether database's table holds at least one row.
@@ -691,7 +712,7 @@ func (d *Dumper) RestoreNative(ctx context.Context, cfg *config.Config, database
 	if err != nil {
 		return fmt.Errorf("load %s: read the table's columns: %w", target, err)
 	}
-	query, extra, err := copyFromQueryFor(target, cols, cfg.DumpColumns[database+"/"+table])
+	query, extra, err := copyFromQueryFor(target, cols, cfg.DumpColumns[tablekey.In(database, table)])
 	if err != nil {
 		return err
 	}

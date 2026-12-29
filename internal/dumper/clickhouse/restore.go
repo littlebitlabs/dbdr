@@ -21,6 +21,7 @@ import (
 	"github.com/littlebitlabs/dbdr/internal/dumper"
 	"github.com/littlebitlabs/dbdr/internal/exitcode"
 	"github.com/littlebitlabs/dbdr/internal/safe"
+	"github.com/littlebitlabs/dbdr/internal/tablekey"
 )
 
 // This file is the ClickHouse side of `dbdr restore` for a native
@@ -198,7 +199,7 @@ func (l *nativeLoader) load(ctx context.Context, database, table string, open fu
 	if err != nil {
 		return fmt.Errorf("load %s: look up its columns: %w", name, err)
 	}
-	insert, notes := insertStatement(l.tableName(database, table), l.cfg.DumpColumns[database+"/"+table], dest)
+	insert, notes := insertStatement(l.tableName(database, table), l.cfg.DumpColumns[tablekey.In(database, table)], dest)
 	l.say(name, notes)
 	maxAttempts := l.cfg.FetchRetries + 1
 	if maxAttempts < 1 {

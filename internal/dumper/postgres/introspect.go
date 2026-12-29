@@ -6,7 +6,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
-	"github.com/littlebitlabs/dbdr/internal/exitcode"
+	"github.com/littlebitlabs/dbdr/internal/tablekey"
 )
 
 // systemSchemas are never meaningful dump targets.
@@ -113,9 +113,6 @@ func introspectRelations(ctx context.Context, conn *pgx.Conn) ([]*entity, map[st
 		}
 
 		e := &entity{Schema: schema, Name: name, Kind: kind, PartitionKey: partKey, Options: options}
-		if _, twice := oidByKey[e.key()]; twice {
-			return nil, nil, exitcode.Wrap(exitcode.Refused, sameKeyError(e.key()))
-		}
 		if isPartition {
 			e.PartitionBound = partBound
 			partitions[e.key()] = true
@@ -161,7 +158,7 @@ func introspectParents(ctx context.Context, conn *pgx.Conn, entities []*entity, 
 		if err := rows.Scan(&schema, &name, &parent.Schema, &parent.Name); err != nil {
 			return fmt.Errorf("scan pg_inherits row: %w", err)
 		}
-		e, ok := byKey[schema+"."+name]
+		e, ok := byKey[tablekey.Postgres(schema, name)]
 		if !ok {
 			continue
 		}
@@ -217,7 +214,7 @@ func introspectColumns(ctx context.Context, conn *pgx.Conn, entities []*entity) 
 		if err := rows.Scan(&schema, &name, &col.Name, &col.Type, &col.NotNull, &col.Default, &col.Comment, &identity, &generated); err != nil {
 			return fmt.Errorf("scan pg_attribute row: %w", err)
 		}
-		e, ok := byKey[schema+"."+name]
+		e, ok := byKey[tablekey.Postgres(schema, name)]
 		if !ok {
 			continue
 		}
@@ -280,7 +277,7 @@ func introspectConstraintsAndIndexes(ctx context.Context, conn *pgx.Conn, entiti
 		if err := conRows.Scan(&schema, &name, &conname, &def, &foreignKey, &fromParent, &notValid, &local, &notNull); err != nil {
 			return fmt.Errorf("scan pg_constraint row: %w", err)
 		}
-		e, ok := byKey[schema+"."+name]
+		e, ok := byKey[tablekey.Postgres(schema, name)]
 		if !ok {
 			continue
 		}
@@ -331,7 +328,7 @@ func introspectConstraintsAndIndexes(ctx context.Context, conn *pgx.Conn, entiti
 		if err := idxRows.Scan(&schema, &name, &def); err != nil {
 			return fmt.Errorf("scan pg_index row: %w", err)
 		}
-		e, ok := byKey[schema+"."+name]
+		e, ok := byKey[tablekey.Postgres(schema, name)]
 		if !ok {
 			continue
 		}
@@ -375,7 +372,7 @@ func introspectPrimaryKeys(ctx context.Context, conn *pgx.Conn, entities []*enti
 		if err := rows.Scan(&schema, &name, &contype, &cols); err != nil {
 			return fmt.Errorf("scan key row: %w", err)
 		}
-		e, ok := byKey[schema+"."+name]
+		e, ok := byKey[tablekey.Postgres(schema, name)]
 		if !ok || len(e.PrimaryKey) > 0 {
 			continue // already have a PK (or an earlier, preferred unique key)
 		}
@@ -441,7 +438,7 @@ func introspectOwnedSequences(ctx context.Context, conn *pgx.Conn, entities []*e
 			se.SeqLastValue = se.SeqStart
 		}
 		seqs = append(seqs, se)
-		if owner, ok := byKey[se.SeqOwnerSchema+"."+se.SeqOwnerTable]; ok {
+		if owner, ok := byKey[tablekey.Postgres(se.SeqOwnerSchema, se.SeqOwnerTable)]; ok {
 			owner.addDependency(se.key())
 		}
 	}
@@ -513,7 +510,7 @@ func introspectIdentitySequences(ctx context.Context, conn *pgx.Conn) ([]identit
 	// pg_get_serial_sequence()'s text output, so there's no need to
 	// hand-parse its schema-qualified, sometimes-quoted result.
 	rows, err := conn.Query(ctx, `
-		SELECT sn.nspname, sc.relname, ps.last_value, n.nspname || '.' || c.relname
+		SELECT sn.nspname, sc.relname, ps.last_value, `+tablekey.PostgresSQL("n.nspname", "c.relname")+`
 		FROM pg_attribute a
 		JOIN pg_class c ON c.oid = a.attrelid
 		JOIN pg_namespace n ON n.oid = c.relnamespace
@@ -574,11 +571,11 @@ func introspectForeignKeyDependencies(ctx context.Context, conn *pgx.Conn, entit
 		if err := rows.Scan(&schema, &name, &refSchema, &refName); err != nil {
 			return fmt.Errorf("scan FK row: %w", err)
 		}
-		e, ok := byKey[schema+"."+name]
+		e, ok := byKey[tablekey.Postgres(schema, name)]
 		if !ok {
 			continue
 		}
-		e.addDependency(refSchema + "." + refName)
+		e.addDependency(tablekey.Postgres(refSchema, refName))
 	}
 	return rows.Err()
 }

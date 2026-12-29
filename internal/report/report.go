@@ -22,6 +22,7 @@ import (
 
 	"github.com/littlebitlabs/dbdr/internal/envelope"
 	"github.com/littlebitlabs/dbdr/internal/store"
+	"github.com/littlebitlabs/dbdr/internal/tablekey"
 )
 
 // ManifestVersion is the version of the manifest's own layout.
@@ -157,15 +158,19 @@ type Run struct {
 	ManifestVersion int    `json:"manifest_version"`
 	DbdrVersion     string `json:"dbdr_version"`
 	// DumpID is random. An increment names its base by it.
-	DumpID        string    `json:"dump_id,omitempty"`
-	Base          *Base     `json:"base,omitempty"`
-	Engine        string    `json:"engine"`
-	ServerVersion string    `json:"server_version,omitempty"`
-	Format        string    `json:"format"`
-	FormatVersion int       `json:"format_version"`
-	Only          string    `json:"only,omitempty"`
-	Started       time.Time `json:"started"`
-	Finished      time.Time `json:"finished"`
+	DumpID        string `json:"dump_id,omitempty"`
+	Base          *Base  `json:"base,omitempty"`
+	Engine        string `json:"engine"`
+	ServerVersion string `json:"server_version,omitempty"`
+	Format        string `json:"format"`
+	FormatVersion int    `json:"format_version"`
+	// EscapedNames: a PostgreSQL table's name is its key, with "." and "%"
+	// in the schema written as %2E and %25 (see package tablekey). Not set
+	// if no schema has one, or in a manifest from before v0.24.1.
+	EscapedNames bool      `json:"escaped_names,omitempty"`
+	Only         string    `json:"only,omitempty"`
+	Started      time.Time `json:"started"`
+	Finished     time.Time `json:"finished"`
 	// Resumed is when an interrupted dump was gone on with.
 	Resumed   []time.Time `json:"resumed,omitempty"`
 	Databases []Database  `json:"databases"`
@@ -474,6 +479,21 @@ func (r *Run) NeedsVersion(v int) {
 	if r != nil {
 		r.FormatVersion = max(r.FormatVersion, v)
 	}
+}
+
+// SetEscapedNames sets EscapedNames.
+func (r *Run) SetEscapedNames() {
+	if r != nil {
+		r.EscapedNames = true
+	}
+}
+
+// Key is the key of a table of this name in the manifest.
+func (r *Run) Key(name string) string {
+	if r.Engine != "postgres" || r.EscapedNames {
+		return name
+	}
+	return tablekey.FromPlain(name)
 }
 
 // AddFile records a file the dump wrote. It is hashed by Finish.

@@ -21,7 +21,7 @@ import (
 )
 
 // version is the version of the state file's layout.
-const version = 1
+const version = 2
 
 // Settings is what a run was asked for, by name. A run that goes on with
 // a state must have been asked for the same.

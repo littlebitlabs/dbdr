@@ -15,6 +15,7 @@ import (
 	"github.com/littlebitlabs/dbdr/internal/report"
 	"github.com/littlebitlabs/dbdr/internal/safe"
 	"github.com/littlebitlabs/dbdr/internal/store"
+	"github.com/littlebitlabs/dbdr/internal/tablekey"
 )
 
 // verifyArgs holds the parsed flags of `dbdr verify`.
@@ -210,8 +211,8 @@ func compareTables(ctx context.Context, w io.Writer, tp tableProfiler, cfg *conf
 		for _, t := range db.Tables {
 			// A Postgres table is "schema.table" in the manifest. A
 			// portable dump loaded into ClickHouse has it as "table".
-			table := t.Name
-			if _, bare, ok := strings.Cut(t.Name, "."); ok && run.Engine == string(config.Postgres) && cfg.DatabaseType == config.ClickHouse {
+			table := run.Key(t.Name)
+			if _, bare := tablekey.SplitPostgres(table); run.Engine == string(config.Postgres) && cfg.DatabaseType == config.ClickHouse {
 				table = bare
 			}
 			name := target + "." + table

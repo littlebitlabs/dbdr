@@ -190,3 +190,26 @@ func TestRestoreSteps(t *testing.T) {
 	}
 	r.Succeed()
 }
+
+// Bug 0026: the table b/c.t of the database a is not c.t of a/b.
+func TestSlashInDatabaseName(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state")
+	d, err := OpenDump(path, "v", time.Now(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer Forget(d)
+	d.state.Tables[key("a", "b/c.t")] = &Finished{Shape: "s"}
+	if d.Finished("a", "b/c.t") == nil || d.Finished("a/b", "c.t") != nil {
+		t.Error("the two tables have one key")
+	}
+	if !d.Begun("a") || d.Begun("a/b") {
+		t.Error("the wrong database was begun")
+	}
+	if err := d.CheckTables("a/b", map[string]string{"c.t": "other"}); err != nil {
+		t.Error(err)
+	}
+	if err := d.CheckTables("a", map[string]string{"b/c.t": "s"}); err != nil {
+		t.Error(err)
+	}
+}

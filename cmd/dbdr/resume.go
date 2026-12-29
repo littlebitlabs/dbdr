@@ -19,6 +19,7 @@ import (
 	"github.com/littlebitlabs/dbdr/internal/report"
 	"github.com/littlebitlabs/dbdr/internal/resume"
 	"github.com/littlebitlabs/dbdr/internal/safe"
+	"github.com/littlebitlabs/dbdr/internal/tablekey"
 )
 
 // This file is --resume, for a dump and for a restore (issue #36;
@@ -261,7 +262,7 @@ func expectedRows(rargs *restoreArgs) map[string]int64 {
 		}
 		for _, t := range db.Tables {
 			if t.RowsExact && m.Engine == string(rargs.DatabaseType) {
-				want[name+"/"+t.Name] = t.Rows
+				want[tablekey.In(name, m.Key(t.Name))] = t.Rows
 			}
 		}
 	}
@@ -332,7 +333,7 @@ func endTable(ctx context.Context, d dumper.Dumper, cfg *config.Config, database
 	if err != nil {
 		return err
 	}
-	if want, ok := r.Expect[database+"/"+table]; ok && sent < 0 {
+	if want, ok := r.Expect[tablekey.In(database, table)]; ok && sent < 0 {
 		sent = want
 	}
 	// With triggers firing, and on ClickHouse, a table may rightly keep

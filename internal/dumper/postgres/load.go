@@ -13,6 +13,7 @@ import (
 	"github.com/littlebitlabs/dbdr/internal/config"
 	"github.com/littlebitlabs/dbdr/internal/exitcode"
 	"github.com/littlebitlabs/dbdr/internal/safe"
+	"github.com/littlebitlabs/dbdr/internal/tablekey"
 )
 
 // dumpColumns is the columns a native dump of e holds, in the order it
@@ -258,13 +259,13 @@ func rowSecurityOff(ctx context.Context, conn *pgx.Conn) error {
 	return nil
 }
 
-// rowFilteredTables returns the tables (as "schema.name") whose rows
+// rowFilteredTables returns the tables, by key, whose rows
 // row-level security would filter for the login: tables with row
 // security on, unless the login is a superuser, has BYPASSRLS, or owns
 // the table and the table does not force its policies on its owner.
 func rowFilteredTables(ctx context.Context, conn *pgx.Conn) (map[string]bool, error) {
 	rows, err := conn.Query(ctx, `
-		SELECT n.nspname || '.' || c.relname
+		SELECT `+tablekey.PostgresSQL("n.nspname", "c.relname")+`
 		FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
 		WHERE c.relrowsecurity AND c.relkind IN ('r', 'p')
 		  AND NOT (SELECT rolsuper OR rolbypassrls FROM pg_roles WHERE rolname = current_user)
@@ -298,7 +299,7 @@ func checkRowSecurity(ctx context.Context, conn *pgx.Conn, database string, tabl
 	var hit []string
 	for _, e := range tables {
 		if e.Kind == kindTable && filtered[e.key()] {
-			hit = append(hit, e.key())
+			hit = append(hit, e.plainName())
 		}
 	}
 	if len(hit) == 0 {

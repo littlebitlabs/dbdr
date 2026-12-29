@@ -37,6 +37,12 @@ const QualifiedNames = 3
 // leave the view on during the load, and so load its rows twice.
 const OwnTableViews = 4
 
+// EscapedNames is the format version of a native archive with a schema
+// or a database whose name is escaped in the names of its entries: see
+// package tablekey (bug 0026). An older dbdr would look for a schema of
+// that name, or take part of a database's name for the table's.
+const EscapedNames = 5
+
 // WideValues is the format version of a portable dump with a value that
 // no earlier one holds (bugs 0027 and 0028): a date or time outside 1677
 // to 2262, an array of arrays from PostgreSQL, a NULL inside an array, or

@@ -22,10 +22,12 @@ import (
 	"github.com/littlebitlabs/dbdr/internal/compress"
 	"github.com/littlebitlabs/dbdr/internal/config"
 	"github.com/littlebitlabs/dbdr/internal/exitcode"
+	"github.com/littlebitlabs/dbdr/internal/formatver"
 	"github.com/littlebitlabs/dbdr/internal/increment"
 	"github.com/littlebitlabs/dbdr/internal/report"
 	"github.com/littlebitlabs/dbdr/internal/resume"
 	"github.com/littlebitlabs/dbdr/internal/safe"
+	"github.com/littlebitlabs/dbdr/internal/tablekey"
 )
 
 // maxNativeRanges bounds how many chunks a single table is split into,
@@ -80,6 +82,12 @@ func (d *Dumper) DumpNative(ctx context.Context, zipPath string, cfg *config.Con
 	}
 
 	version := nativeVersion(ordered, cfg.DumpMVData)
+	if tablekey.EscapedDatabase(cfg.Database) {
+		if err := cfg.Base.TakesEscapedNames(cfg.Database); err != nil {
+			return nil, err
+		}
+		version = formatver.EscapedNames
+	}
 	cfg.Report.NeedsVersion(version)
 	archive, err := compress.CreateArchive(zipPath, cfg, version)
 	if err != nil {
@@ -120,7 +128,7 @@ func (d *Dumper) DumpNative(ctx context.Context, zipPath string, cfg *config.Con
 			continue
 		}
 
-		entryName := e.Database + "/" + e.Name + ".native"
+		entryName := tablekey.In(e.Database, e.Name) + ".native"
 		if t := cfg.Resume.Finished(e.Database, e.Name); t != nil {
 			written = append(written, entryName)
 			if len(t.Columns) > 0 {
@@ -191,7 +199,7 @@ func (d *Dumper) DumpNative(ctx context.Context, zipPath string, cfg *config.Con
 	// The columns of the tables that have a MATERIALIZED one, whose values
 	// the server stores only if they are named (bug 0028).
 	if len(columns.Tables) > 0 && !archive.Whole() {
-		cw, err := archive.Entry(cfg.Database + "/" + config.NativeColumnsEntry)
+		cw, err := archive.Entry(tablekey.In(cfg.Database, config.NativeColumnsEntry))
 		if err == nil {
 			err = json.NewEncoder(cw).Encode(columns)
 		}

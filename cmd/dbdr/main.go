@@ -286,9 +286,6 @@ func dumpNative(ctx context.Context, d dumper.Dumper, cfg *config.Config) error 
 
 	base := ensureExt(cfg.Output, ".zip")
 
-	if err := checkEntryNames(cfg); err != nil {
-		return err
-	}
 	for _, dbName := range cfg.Databases {
 		if skipFinished(cfg, dbName) {
 			continue
@@ -390,18 +387,6 @@ func listDatabases(ctx context.Context, d dumper.Dumper) error {
 	}
 	for _, name := range names {
 		fmt.Fprintln(safe.Stdout, safe.Line(name))
-	}
-	return nil
-}
-
-// checkEntryNames refuses a native dump of a database with a "/" in its
-// name. An archive names its entries <database>/<table>.native, and a
-// restore would take what is before the first "/" for the database.
-func checkEntryNames(cfg *config.Config) error {
-	for _, name := range cfg.Databases {
-		if strings.Contains(name, "/") {
-			return exitcode.Wrap(exitcode.Refused, fmt.Errorf("database %q has a \"/\" in its name, which a native archive cannot hold. Nothing was written. Dump it with --format=portable, or ClickHouse also with --format=sql", name))
-		}
 	}
 	return nil
 }

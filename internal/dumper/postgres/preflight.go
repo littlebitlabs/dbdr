@@ -11,6 +11,7 @@ import (
 
 	"github.com/littlebitlabs/dbdr/internal/config"
 	"github.com/littlebitlabs/dbdr/internal/dumper"
+	"github.com/littlebitlabs/dbdr/internal/tablekey"
 )
 
 // minServerVersionNum is the oldest PostgreSQL a dump can read: dbdr
@@ -74,7 +75,7 @@ func (d *Dumper) PreflightDump(ctx context.Context, cfg *config.Config) ([]dumpe
 	}
 
 	rows, err := conn.Query(ctx, `
-		SELECT n.nspname || '.' || c.relname,
+		SELECT `+tablekey.PostgresSQL("n.nspname", "c.relname")+`,
 		       has_schema_privilege(n.oid, 'USAGE') AND has_table_privilege(c.oid, 'SELECT'),
 		       pg_table_size(c.oid), greatest(c.reltuples, 0)::bigint
 		FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
@@ -101,7 +102,7 @@ func (d *Dumper) PreflightDump(ctx context.Context, cfg *config.Config) ([]dumpe
 			continue
 		}
 		if !allowed {
-			denied = append(denied, key)
+			denied = append(denied, e.plainName())
 		}
 		if cfg.SchemaOnly || !e.hasData() {
 			continue
@@ -289,7 +290,7 @@ func (d *Dumper) PreflightRestore(ctx context.Context, cfg *config.Config, plan 
 				notes = append(notes, fmt.Sprintf("%d trigger(s) on %s are switched off for the load", len(trigs), t))
 			}
 		}
-		if byPolicy[schema+"."+name] {
+		if byPolicy[tablekey.Postgres(schema, name)] {
 			notes = append(notes, fmt.Sprintf("row-level security policies apply to this login on %s: a row a policy rejects stops the load", t))
 		}
 		has, err := hasRows(ctx, conn, quoteIdent(schema)+"."+quoteIdent(name))

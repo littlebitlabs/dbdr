@@ -1699,6 +1699,25 @@ v0.20.2 or later can be a base; older versions refuse to load an increment.
 
 The design is in [`docs/design/0035-incremental.md`](docs/design/0035-incremental.md).
 
+## Names with a dot or a slash
+
+The table `c` of the PostgreSQL schema `a.b` and the table `b.c` of the schema
+`a` are both `a.b.c` if the names are only put together. In an archive, a
+manifest, the result JSON and the `--resume` state, dbdr therefore writes a
+`%` in the schema's name as `%25` and a `.` as `%2E`: `a%2Eb.c` and `a.b.c`.
+The first dot always ends the schema's name. A manifest with such a name has
+`"escaped_names": true`. A database's name has its `%` and `/` written as
+`%25` and `%2F` in an archive and the state, and is as it is in a manifest.
+Every other name looks as it always did.
+
+`--include-table` and `--exclude-table` take the name without any of this:
+`a.b.c` matches both tables.
+
+Up to v0.24.0 the two tables shared one name. In a native archive one took
+the place of the other. If you have such schemas, take those dumps again, and
+start an incremental chain with a new full dump: an increment on an older one
+is refused (exit 4).
+
 ## Compressed output: `--compress`
 
 `--compress=gzip` or `--compress=zip` wraps the output file in a streaming
@@ -1742,7 +1761,9 @@ of dump that an older dbdr would restore wrongly:
 - **4**: a native ClickHouse archive, full or incremental, of a database with
   a materialized view that has no `TO` table, with its rows (v0.23.1). An
   older dbdr can fail on such a view, or load its rows twice.
-
+- **5**: a native archive with a table in a PostgreSQL schema that has a `.`
+  or `%` in its name, or of a database that has a `/` or `%` in its name
+  (v0.24.1). See [Names with a dot or a slash](#names-with-a-dot-or-a-slash).
 - **6**: a portable dump with a date or time before 1677-09-22 or after
   2262-04-11, an array of arrays from PostgreSQL, a `NULL` inside an array,
   or a `numeric` column without a precision (v0.24.1). An older dbdr wrote
@@ -1765,7 +1786,8 @@ The promise:
   not by itself change it.
 
 A native archive of format version 1 still restores with an older dbdr.
-One of version 4 needs v0.23.1, so upgrade the hosts you restore on first:
+One of version 4 needs v0.23.1, and one of version 5 or 6 needs v0.24.1, so
+upgrade the hosts you restore on first:
 v0.13.1 and later refuse it, but v0.12 and earlier do not look at the
 version. `.dbdata` and `.dbschema` files
 written by this version need v0.13.1 or later to restore: an older dbdr
@@ -1863,11 +1885,9 @@ by hand is 24.8.
   tablespaces, that a table is `UNLOGGED`, column collations,
   subscriptions and security labels, and the roles themselves. `pg_dump` and `pg_dumpall`
   write these.
-- **Names.** Table and column names may have any character, except that
-  these are refused (exit 4) before anything is written: a native dump of
-  a database with a `/` in its name (use another format); a portable dump
-  with a ClickHouse name that is not UTF-8; and a PostgreSQL database with
-  two tables that both read `a.b.c`, one with the dot in its schema's name.
+- **Names.** Table and column names may have any character, except that a
+  portable dump with a ClickHouse name that is not UTF-8 is refused (exit 4)
+  before anything is written.
   If a column has other characters than letters, digits and `_`, a
   portable restore into an existing ClickHouse table needs the same
   columns in the table and in the file.

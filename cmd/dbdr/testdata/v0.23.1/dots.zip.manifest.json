@@ -1,0 +1,49 @@
+{
+  "manifest_version": 1,
+  "dbdr_version": "v0.23.1",
+  "dump_id": "6ee16eac0303fc4082a34aba97245986",
+  "engine": "postgres",
+  "server_version": "17.10",
+  "format": "native",
+  "format_version": 1,
+  "only": "data",
+  "started": "2026-12-29T16:42:52.297086Z",
+  "finished": "2026-12-29T16:42:52.430749Z",
+  "databases": [
+    {
+      "name": "it_dot_old",
+      "tables": [
+        {
+          "name": "a.b.c",
+          "rows": 5,
+          "rows_exact": true,
+          "checksum": "pg-hashtextextended-sum:7339447365207041012",
+          "fingerprint": "52672a561bd6afd118afc47155024426c903ba0bab982f56988883532b7a180f",
+          "bytes": 101,
+          "duration_ms": 1
+        },
+        {
+          "name": "x%y.t",
+          "rows": 7,
+          "rows_exact": true,
+          "checksum": "pg-hashtextextended-sum:17126792967909939234",
+          "fingerprint": "47da905ab0552c33c521ae915f6de6d48bc55464cb204bd992ed9c3ed1ccd125",
+          "bytes": 133,
+          "duration_ms": 1
+        }
+      ]
+    }
+  ],
+  "files": [
+    {
+      "path": "dots.sql",
+      "bytes": 1766,
+      "sha256": "d8d8474d1d945d1f80d12ce2cf7213d99042a6ebddca80c9b4320c0a810c88f1"
+    },
+    {
+      "path": "dots.zip",
+      "bytes": 998,
+      "sha256": "d3cd5c4a3d747879fa5db090f67ddbbb64b6a7418be2886c2b664b86ef4398a8"
+    }
+  ]
+}

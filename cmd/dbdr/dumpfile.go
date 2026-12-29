@@ -6,6 +6,7 @@ import (
 	"os"
 	"strings"
 
+	"github.com/littlebitlabs/dbdr/internal/config"
 	"github.com/littlebitlabs/dbdr/internal/dumper"
 	"github.com/littlebitlabs/dbdr/internal/envelope"
 	"github.com/littlebitlabs/dbdr/internal/exitcode"
@@ -22,6 +23,8 @@ import (
 type dumpFiles struct {
 	key  *envelope.PrivateKey // --decrypt-key, or nil
 	open map[string]*dumpFile
+
+	engine config.DatabaseType // the one restored into
 
 	// Of a portable dump, set by checkFormatVersions: the .dbdata files to
 	// load, their highest format version, the tables the manifest lists

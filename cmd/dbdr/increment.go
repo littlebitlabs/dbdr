@@ -17,6 +17,7 @@ import (
 	"github.com/littlebitlabs/dbdr/internal/increment"
 	"github.com/littlebitlabs/dbdr/internal/report"
 	"github.com/littlebitlabs/dbdr/internal/store"
+	"github.com/littlebitlabs/dbdr/internal/tablekey"
 )
 
 // This file is --base and --increment (issue #35;
@@ -132,7 +133,7 @@ func (e *nativeEntry) size() int64 {
 // has to load.
 type nativeData struct {
 	entries []nativeEntry
-	columns map[string][]config.Column // by "<database>/<table>"
+	columns map[string][]config.Column // by tablekey.In
 	last    *zip.Reader
 }
 
@@ -141,7 +142,7 @@ type nativeData struct {
 func (fs *dumpFiles) nativeData(path string, increments []string) (*nativeData, error) {
 	var chain []increment.Archive
 	var zips []*zip.Reader
-	var files []map[string]*zip.File // by "<database>/<table>"
+	var files []map[string]*zip.File // by tablekey.In
 	for _, p := range append([]string{path}, increments...) {
 		zr, err := fs.openZip(p)
 		if err != nil {
@@ -155,7 +156,7 @@ func (fs *dumpFiles) nativeData(path string, increments []string) (*nativeData, 
 		a.DumpID, a.BaseID = formatver.NativeIDs(zr.Comment)
 		byName := map[string]*zip.File{}
 		for _, f := range zr.File {
-			db, rest, ok := strings.Cut(f.Name, "/")
+			db, rest, ok := entryDatabase(f.Name, version)
 			if !ok || rest == "" {
 				continue
 			}
@@ -167,14 +168,17 @@ func (fs *dumpFiles) nativeData(path string, increments []string) (*nativeData, 
 				if err == nil {
 					a.Tables, err = increment.Read(r)
 					_ = r.Close()
+					for i := range a.Tables {
+						a.Tables[i].Name = fs.archiveKey(a.Tables[i].Name, version)
+					}
 				}
 				if err != nil {
 					return nil, exitcode.Wrap(exitcode.Archive, fmt.Errorf("%s: %w", p, err))
 				}
 			}
 		}
-		for _, e := range nativeEntriesFromZip(zr) {
-			byName[e.Database+"/"+e.Table] = e.steps[0].file
+		for _, e := range fs.nativeEntriesFromZip(zr) {
+			byName[tablekey.In(e.Database, e.Table)] = e.steps[0].file
 			if a.BaseID == "" {
 				a.Tables = append(a.Tables, increment.Table{Name: e.Table, Whole: true})
 			}
@@ -187,9 +191,9 @@ func (fs *dumpFiles) nativeData(path string, increments []string) (*nativeData, 
 
 	d := &nativeData{last: zips[len(zips)-1]}
 	if len(chain) == 1 {
-		d.entries = nativeEntriesFromZip(d.last)
+		d.entries = fs.nativeEntriesFromZip(d.last)
 		var err error
-		if d.columns, err = nativeColumnsFromZip(d.last); err != nil {
+		if d.columns, err = fs.nativeColumnsFromZip(d.last); err != nil {
 			return nil, exitcode.Wrap(exitcode.Archive, fmt.Errorf("%s: %w", path, err))
 		}
 		if len(d.entries) == 0 {
@@ -204,7 +208,7 @@ func (fs *dumpFiles) nativeData(path string, increments []string) (*nativeData, 
 	}
 	var columns []map[string][]config.Column
 	for i, zr := range zips {
-		c, err := nativeColumnsFromZip(zr)
+		c, err := fs.nativeColumnsFromZip(zr)
 		if err != nil {
 			return nil, exitcode.Wrap(exitcode.Archive, fmt.Errorf("%s: %w", chain[i].Path, err))
 		}
@@ -214,7 +218,7 @@ func (fs *dumpFiles) nativeData(path string, increments []string) (*nativeData, 
 	d.columns = map[string][]config.Column{}
 	for _, l := range loads {
 		e := nativeEntry{Database: db, Table: l.Table}
-		name := db + "/" + l.Table
+		name := tablekey.In(db, l.Table)
 		for _, s := range l.Steps {
 			step := nativeStep{drop: s.Drop}
 			if s.Rows {

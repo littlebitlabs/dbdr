@@ -8,6 +8,7 @@ import (
 	"github.com/littlebitlabs/dbdr/internal/config"
 	"github.com/littlebitlabs/dbdr/internal/exitcode"
 	"github.com/littlebitlabs/dbdr/internal/safe"
+	"github.com/littlebitlabs/dbdr/internal/tablekey"
 )
 
 // applyTableFilter returns the entities --include-table and
@@ -32,9 +33,11 @@ func applyTableFilter(entities []*entity, cfg *config.Config, writesSchema bool)
 	f.Reset()
 
 	left := map[string]bool{}
+	var names []string
 	for _, e := range entities {
-		if e.Kind != kindSequence && !f.Keep(e.key(), e.Name) {
+		if e.Kind != kindSequence && !f.Keep(e.plainName(), e.Name) {
 			left[e.key()] = true
+			names = append(names, e.plainName())
 		}
 	}
 	if err := f.UnmatchedError(fmt.Sprintf("database %q", cfg.Database)); err != nil {
@@ -45,7 +48,7 @@ func applyTableFilter(entities []*entity, cfg *config.Config, writesSchema bool)
 	for _, e := range entities {
 		switch {
 		case left[e.key()]:
-		case e.Kind == kindSequence && left[e.SeqOwnerSchema+"."+e.SeqOwnerTable]:
+		case e.Kind == kindSequence && left[tablekey.Postgres(e.SeqOwnerSchema, e.SeqOwnerTable)]:
 		default:
 			kept = append(kept, e)
 		}
@@ -56,7 +59,7 @@ func applyTableFilter(entities []*entity, cfg *config.Config, writesSchema bool)
 		for _, e := range kept {
 			for dep := range e.dependsOn {
 				if left[dep] {
-					broken = append(broken, fmt.Sprintf("%s %s depends on %s", strings.ToLower(entityLabel(e)), e.key(), dep))
+					broken = append(broken, fmt.Sprintf("%s %s depends on %s", strings.ToLower(entityLabel(e)), e.plainName(), dep))
 				}
 			}
 		}
@@ -68,10 +71,6 @@ func applyTableFilter(entities []*entity, cfg *config.Config, writesSchema bool)
 	}
 
 	if len(left) > 0 {
-		names := make([]string, 0, len(left))
-		for n := range left {
-			names = append(names, n)
-		}
 		sort.Strings(names)
 		fmt.Fprintf(safe.Stderr, "left out by --include-table/--exclude-table (%d): %s\n", len(names), strings.Join(names, ", "))
 		for _, n := range names {
@@ -91,7 +90,7 @@ func checkRequiredTables(entities []*entity, cfg *config.Config) error {
 	req.Reset()
 	for _, e := range entities {
 		if e.Kind != kindSequence {
-			req.Keep(e.key(), e.Name)
+			req.Keep(e.plainName(), e.Name)
 		}
 	}
 	if missing := req.Unmatched(); len(missing) > 0 {

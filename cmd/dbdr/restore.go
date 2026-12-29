@@ -31,6 +31,7 @@ import (
 	"github.com/littlebitlabs/dbdr/internal/schema"
 	"github.com/littlebitlabs/dbdr/internal/store"
 	"github.com/littlebitlabs/dbdr/internal/tablefilter"
+	"github.com/littlebitlabs/dbdr/internal/tablekey"
 )
 
 // restoreArgs holds the parsed flags for the `dbdr restore` subcommand.
@@ -153,6 +154,7 @@ func runRestore(args []string) (err error) {
 	// Encrypted files are checked whole as they are first opened, which
 	// for every one of them is before the server is connected to.
 	files := newDumpFiles(rargs.Key)
+	files.engine = rargs.DatabaseType
 	defer files.close()
 
 	// A same-engine schema file names its database in its own text, and
@@ -560,8 +562,8 @@ func restoreData(ctx context.Context, d dumper.Dumper, cfg *config.Config, files
 		return err
 	}
 	for i, e := range entries {
-		if cols, ok := archiveColumns[archiveDB[i]+"/"+e.Table]; ok {
-			cfg.DumpColumns[e.Database+"/"+e.Table] = cols
+		if cols, ok := archiveColumns[tablekey.In(archiveDB[i], e.Table)]; ok {
+			cfg.DumpColumns[tablekey.In(e.Database, e.Table)] = cols
 		}
 	}
 	// The whole archive, before --include-table/--exclude-table: the
@@ -682,12 +684,13 @@ func dropReplaced(ctx context.Context, d dumper.Dumper, cfg *config.Config, e na
 
 // tableNames is the spellings of a table's name that --include-table and
 // --exclude-table are matched against. A Postgres table is known as
-// "schema.table" and can also be named by "table" alone.
+// "schema.table" and can also be named by "table" alone. Without a
+// schemaName, table is its key.
 func tableNames(schemaName, table string, engine config.DatabaseType) []string {
 	if engine == config.Postgres {
 		if schemaName == "" {
-			if s, t, ok := strings.Cut(table, "."); ok {
-				schemaName, table = s, t
+			if strings.Contains(table, ".") {
+				schemaName, table = tablekey.SplitPostgres(table)
 			}
 		}
 		if schemaName != "" {
@@ -920,18 +923,37 @@ func discoverPortableDataFiles(dataPath string, tables []schema.Table) ([]string
 
 type nativeEntry struct {
 	Database string
-	Table    string
+	Table    string // its key (package tablekey)
 	steps    []nativeStep
+}
+
+// entryDatabase takes the database off the name of an archive's entry.
+// Up to formatver.OwnTableViews the name is as it is.
+func entryDatabase(entry string, version int) (database, rest string, ok bool) {
+	if version >= formatver.EscapedNames {
+		return tablekey.SplitDatabase(entry)
+	}
+	return strings.Cut(entry, "/")
+}
+
+// archiveKey is the key of a table that an archive of this version names
+// so.
+func (fs *dumpFiles) archiveKey(name string, version int) string {
+	if fs.engine != config.Postgres || version >= formatver.EscapedNames {
+		return name
+	}
+	return tablekey.FromPlain(name)
 }
 
 // nativeColumnsFromZip reads the column lists a native archive records
 // (one <database>/columns.json per database), keyed by
-// "<database>/<table>". An archive without any is from a dbdr that
+// tablekey.In. An archive without any is from a dbdr that
 // recorded none, or from ClickHouse.
-func nativeColumnsFromZip(zr *zip.Reader) (map[string][]config.Column, error) {
+func (fs *dumpFiles) nativeColumnsFromZip(zr *zip.Reader) (map[string][]config.Column, error) {
+	version, _ := formatver.ParseNativeComment(zr.Comment)
 	out := map[string][]config.Column{}
 	for _, f := range zr.File {
-		database, rest, ok := strings.Cut(f.Name, "/")
+		database, rest, ok := entryDatabase(f.Name, version)
 		if !ok || rest != config.NativeColumnsEntry {
 			continue
 		}
@@ -949,7 +971,7 @@ func nativeColumnsFromZip(zr *zip.Reader) (map[string][]config.Column, error) {
 			return nil, fmt.Errorf("%s has version %d, and this dbdr reads version 1; use a newer dbdr", f.Name, cf.Version)
 		}
 		for table, cols := range cf.Tables {
-			out[database+"/"+table] = cols
+			out[tablekey.In(database, fs.archiveKey(table, version))] = cols
 		}
 	}
 	return out, nil
@@ -960,13 +982,14 @@ func nativeColumnsFromZip(zr *zip.Reader) (map[string][]config.Column, error) {
 // each dumpable table as one such entry, DEFLATE-compressed or stored
 // raw depending on --compress; zip.File.Open transparently decompresses
 // either way).
-func nativeEntriesFromZip(zr *zip.Reader) []nativeEntry {
+func (fs *dumpFiles) nativeEntriesFromZip(zr *zip.Reader) []nativeEntry {
+	version, _ := formatver.ParseNativeComment(zr.Comment)
 	var entries []nativeEntry
 	for _, f := range zr.File {
 		if f.FileInfo().IsDir() {
 			continue
 		}
-		database, rest, ok := strings.Cut(f.Name, "/")
+		database, rest, ok := entryDatabase(f.Name, version)
 		if !ok {
 			continue
 		}
@@ -974,7 +997,7 @@ func nativeEntriesFromZip(zr *zip.Reader) []nativeEntry {
 		if !ok {
 			continue
 		}
-		entries = append(entries, nativeEntry{Database: database, Table: table, steps: []nativeStep{{file: f}}})
+		entries = append(entries, nativeEntry{Database: database, Table: fs.archiveKey(table, version), steps: []nativeStep{{file: f}}})
 	}
 	return entries
 }
