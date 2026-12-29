@@ -205,6 +205,7 @@ func runRestore(args []string) (err error) {
 			return err
 		}
 		connCfg.PlainNames = data.plain
+		connCfg.ExtensionRows = extensionRows(data, rargs)
 	}
 
 	fmt.Fprintf(safe.Stderr, "connecting to %s at %s:%d as %q...\n", rargs.DatabaseType, rargs.Hostname, rargs.Port, rargs.Username)
@@ -230,7 +231,9 @@ func runRestore(args []string) (err error) {
 	// after, and the roles they name.
 	var before, after []string
 	var schemaRoles, ownerRoles []string
+	var optional map[string]bool
 	if sqlSchema != nil {
+		optional = sqlSchema.optional()
 		before, after = sqlSchema.plan(rargs.Section, rargs.NoOwner, rargs.NoPrivileges)
 		schemaRoles = sqlSchema.rolesNeeded(rargs.Section, rargs.NoOwner, rargs.NoPrivileges)
 		if !rargs.NoOwner && rargs.Section != sectionPreData {
@@ -312,7 +315,7 @@ func runRestore(args []string) (err error) {
 			}
 			fmt.Fprintf(safe.Stderr, "schema applied in %s\n", time.Since(start).Round(time.Millisecond))
 		} else {
-			if err := restoreSchema(ctx, d, connCfg, rargs.SchemaPath, before, len(after)); err != nil {
+			if err := restoreSchema(ctx, d, connCfg, rargs.SchemaPath, before, optional, len(after)); err != nil {
 				return err
 			}
 		}
@@ -324,7 +327,7 @@ func runRestore(args []string) (err error) {
 		if len(after) == 0 {
 			return nil
 		}
-		return restoreSchemaAfter(ctx, d, connCfg, rargs.SchemaPath, after)
+		return restoreSchemaAfter(ctx, d, connCfg, rargs.SchemaPath, after, optional)
 	}
 	notApplied := func(err error) error {
 		if len(after) == 0 || rargs.ResumeFile != "" {
@@ -436,14 +439,14 @@ func checkSchemaDatabase(database, schemaPath string, stmts []string) error {
 // restoreSchema applies the statements of a schema file that run before
 // any row is loaded. later is how many statements the same run applies
 // after the rows.
-func restoreSchema(ctx context.Context, d dumper.Dumper, cfg *config.Config, schemaPath string, stmts []string, later int) error {
+func restoreSchema(ctx context.Context, d dumper.Dumper, cfg *config.Config, schemaPath string, stmts []string, optional map[string]bool, later int) error {
 	if later > 0 {
 		fmt.Fprintf(safe.Stderr, "applying schema from %s (%d statement(s) now, %d after the rows)...\n", schemaPath, len(stmts), later)
 	} else {
 		fmt.Fprintf(safe.Stderr, "applying schema from %s (%d statement(s))...\n", schemaPath, len(stmts))
 	}
 	start := time.Now()
-	if err := execStatements(ctx, d, cfg, "schema before the rows", schemaPath, stmts); err != nil {
+	if err := execStatements(ctx, d, cfg, "schema before the rows", schemaPath, stmts, optional); err != nil {
 		return err
 	}
 	fmt.Fprintf(safe.Stderr, "schema applied in %s\n", time.Since(start).Round(time.Millisecond))
@@ -451,10 +454,10 @@ func restoreSchema(ctx context.Context, d dumper.Dumper, cfg *config.Config, sch
 }
 
 // restoreSchemaAfter applies the statements that run after the rows.
-func restoreSchemaAfter(ctx context.Context, d dumper.Dumper, cfg *config.Config, schemaPath string, stmts []string) error {
+func restoreSchemaAfter(ctx context.Context, d dumper.Dumper, cfg *config.Config, schemaPath string, stmts []string, optional map[string]bool) error {
 	fmt.Fprintf(safe.Stderr, "applying the rest of %s (%d statement(s): indexes, foreign keys, triggers, policies, owners, grants)...\n", schemaPath, len(stmts))
 	start := time.Now()
-	if err := execStatements(ctx, d, cfg, "schema after the rows", schemaPath, stmts); err != nil {
+	if err := execStatements(ctx, d, cfg, "schema after the rows", schemaPath, stmts, optional); err != nil {
 		return err
 	}
 	fmt.Fprintf(safe.Stderr, "applied in %s\n", time.Since(start).Round(time.Millisecond))
@@ -462,15 +465,23 @@ func restoreSchemaAfter(ctx context.Context, d dumper.Dumper, cfg *config.Config
 }
 
 // execStatements runs a phase's statements, or those of them that an
-// earlier run of a restore that can be resumed has not run.
-func execStatements(ctx context.Context, d dumper.Dumper, cfg *config.Config, phase, schemaPath string, stmts []string) error {
+// earlier run of a restore that can be resumed has not run. One of optional
+// that the server refuses is reported, and the next one is run.
+func execStatements(ctx context.Context, d dumper.Dumper, cfg *config.Config, phase, schemaPath string, stmts []string, optional map[string]bool) error {
 	var exists func(error) bool
 	session := func(string) bool { return false }
 	if r, ok := d.(dumper.Resumer); ok {
 		exists, session = r.AlreadyExists, r.SetsSession
 	}
 	for i, stmt := range stmts {
-		if err := cfg.Loaded.Step(phase, session(stmt), func() error { return d.Exec(ctx, stmt) }, exists); err != nil {
+		if err := cfg.Loaded.Step(phase, session(stmt), func() error {
+			err := d.Exec(ctx, stmt)
+			if t, ok := d.(dumper.ExtensionTeller); ok && optional[stmt] && t.Refused(err) {
+				fmt.Fprintf(safe.Stderr, "warning: not applied, and the restore goes on: %s\n  %v\n  It is about an object of an extension. Run it yourself, as a role that may, if this database needs it\n", stmt, err)
+				return nil
+			}
+			return err
+		}, exists); err != nil {
 			first, _, _ := strings.Cut(stmt, "\n")
 			return fmt.Errorf("%s: statement %d/%d (%s): %w", schemaPath, i+1, len(stmts), first, err)
 		}
@@ -586,6 +597,7 @@ func checkLoad(ctx context.Context, d dumper.Dumper, cfg *config.Config, files *
 // nothing at the destination.
 func checkTablesEmpty(ctx context.Context, rc dumper.RowChecker, cfg *config.Config, entries []nativeEntry) error {
 	var nonEmpty []string
+	var hints strings.Builder
 	for _, e := range entries {
 		has, err := rc.HasRows(ctx, cfg, e.Database, e.Table)
 		if err != nil {
@@ -593,14 +605,55 @@ func checkTablesEmpty(ctx context.Context, rc dumper.RowChecker, cfg *config.Con
 		}
 		if has {
 			nonEmpty = append(nonEmpty, e.Database+"."+e.Table)
+			hint, err := extensionHint(ctx, rc, cfg, e)
+			if err != nil {
+				return err
+			}
+			hints.WriteString(hint)
 		}
 	}
 	if len(nonEmpty) == 0 {
 		return nil
 	}
 	return exitcode.Wrap(exitcode.Refused, fmt.Errorf("%d destination table(s) already hold rows: %s. Nothing was loaded. "+
-		"Loading would add the archive's rows to them; pass --append if that is what you want",
-		len(nonEmpty), strings.Join(nonEmpty, ", ")))
+		"Loading would add the archive's rows to them; pass --append if that is what you want%s",
+		len(nonEmpty), strings.Join(nonEmpty, ", "), hints.String()))
+}
+
+// extensionHint says what to do about the rows of a table that an extension
+// makes. Where the dump has every row of the table, the extension's own can
+// go. Where it has only a user's, they must stay: no dump brings them back.
+func extensionHint(ctx context.Context, rc dumper.RowChecker, cfg *config.Config, e nativeEntry) (string, error) {
+	t, ok := rc.(dumper.ExtensionTeller)
+	if !ok {
+		return "", nil
+	}
+	ext, err := t.ExtensionOf(ctx, cfg, e.Database, e.Table)
+	if err != nil || ext == "" {
+		return "", err
+	}
+	if condition, ok := cfg.ExtensionCondition(e.Database, e.Table); ok && condition != "" {
+		return fmt.Sprintf("\n%s belongs to extension %s. The rows counted are a user's (%s); the others are the extension's own and are not in the dump, so do not TRUNCATE the table", e.Table, ext, condition), nil
+	}
+	return fmt.Sprintf("\n%s belongs to extension %s, which may have put them there. The dump has all rows of the table: TRUNCATE it if nothing else wrote to it, and run this again", e.Table, ext), nil
+}
+
+// extensionRows are the tables of extensions that this run loads, in the
+// order of the archive.
+func extensionRows(data *nativeData, rargs *restoreArgs) []config.ExtensionRows {
+	var out []config.ExtensionRows
+	for _, e := range data.entries {
+		condition, ok := data.extensionRows[tablekey.In(e.Database, e.Table)]
+		if !ok || rargs.Tables.Active() && !rargs.Tables.Keep(tableNames("", e.Table, rargs.DatabaseType)...) {
+			continue
+		}
+		t := config.ExtensionRows{Database: e.Database, Table: e.Table, Condition: condition}
+		if rargs.Database != "" {
+			t.Database = rargs.Database
+		}
+		out = append(out, t)
+	}
+	return out
 }
 
 // afterLoadTimeout bounds the work that puts the destination back after a
@@ -1027,13 +1080,13 @@ func (fs *dumpFiles) archiveKey(name string, version int) string {
 	return tablekey.FromPlain(name)
 }
 
-// nativeColumnsFromZip reads the column lists a native archive records
-// (one <database>/columns.json per database), keyed by
-// tablekey.In. An archive without any is from a dbdr that
-// recorded none, or from ClickHouse.
-func (fs *dumpFiles) nativeColumnsFromZip(zr *zip.Reader) (map[string][]config.Column, error) {
+// nativeColumnsFromZip reads the column lists that a native archive records
+// (one <database>/columns.json per database), keyed by tablekey.In, and the
+// conditions of the tables that an extension registers. An archive without
+// any is from a dbdr that recorded none, or from ClickHouse.
+func (fs *dumpFiles) nativeColumnsFromZip(zr *zip.Reader) (columns map[string][]config.Column, extensionRows map[string]string, err error) {
 	version, _ := formatver.ParseNativeComment(zr.Comment)
-	out := map[string][]config.Column{}
+	columns, extensionRows = map[string][]config.Column{}, map[string]string{}
 	for _, f := range zr.File {
 		database, rest, ok := entryDatabase(f.Name, version)
 		if !ok || rest != config.NativeColumnsEntry {
@@ -1041,22 +1094,25 @@ func (fs *dumpFiles) nativeColumnsFromZip(zr *zip.Reader) (map[string][]config.C
 		}
 		r, err := f.Open()
 		if err != nil {
-			return nil, fmt.Errorf("open %s: %w", f.Name, err)
+			return nil, nil, fmt.Errorf("open %s: %w", f.Name, err)
 		}
 		var cf config.NativeColumnsFile
 		err = json.NewDecoder(io.LimitReader(r, 64<<20)).Decode(&cf)
 		r.Close()
 		if err != nil {
-			return nil, fmt.Errorf("read %s: %w", f.Name, err)
+			return nil, nil, fmt.Errorf("read %s: %w", f.Name, err)
 		}
 		if cf.Version != 1 {
-			return nil, fmt.Errorf("%s has version %d, and this dbdr reads version 1; use a newer dbdr", f.Name, cf.Version)
+			return nil, nil, fmt.Errorf("%s has version %d, and this dbdr reads version 1; use a newer dbdr", f.Name, cf.Version)
 		}
 		for table, cols := range cf.Tables {
-			out[tablekey.In(database, fs.archiveKey(table, version))] = cols
+			columns[tablekey.In(database, fs.archiveKey(table, version))] = cols
+		}
+		for table, condition := range cf.ExtensionRows {
+			extensionRows[tablekey.In(database, fs.archiveKey(table, version))] = condition
 		}
 	}
-	return out, nil
+	return columns, extensionRows, nil
 }
 
 // nativeEntriesFromZip finds every <database>/<table>.native entry in a

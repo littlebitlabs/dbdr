@@ -43,6 +43,12 @@ func portableTables(ctx context.Context, conn *pgx.Conn, cfg *config.Config) ([]
 	}
 	var tables []*entity
 	for _, e := range entities {
+		// Whoever reads this dump may not have the extension, so a table of
+		// one is carried with every row, whatever the extension says.
+		e.Registered, e.Condition = false, ""
+		if e.Extension != "" && e.Kind == kindTable && e.PartitionOf == nil {
+			fmt.Fprintf(safe.Stderr, "note: %s belongs to extension %s, and is carried as any other table. If the destination is to have the extension, leave the table out with --exclude-table\n", e.qualifiedName(), e.Extension)
+		}
 		switch e.Kind {
 		case kindTable:
 			if e.PartitionOf != nil {
@@ -433,6 +439,11 @@ func (d *Dumper) ApplyPortableSchema(ctx context.Context, cfg *config.Config, db
 		}
 		create := func() error { return d.Exec(ctx, renderCreateTable(schemaName, t)) }
 		if err := cfg.Loaded.Step("portable schema", false, create, d.AlreadyExists); err != nil {
+			if d.AlreadyExists(err) {
+				if ext, xerr := d.ExtensionOf(ctx, cfg, dbName, tablekey.Postgres(schemaName, t.Name)); xerr == nil && ext != "" {
+					return exitcode.Wrap(exitcode.Refused, fmt.Errorf("postgres: create table %s.%s: %w. Extension %s of this database makes it, with the rows it needs: leave the table out with --exclude-table", schemaName, t.Name, err, ext))
+				}
+			}
 			return fmt.Errorf("postgres: create table %s.%s: %w", schemaName, t.Name, err)
 		}
 	}

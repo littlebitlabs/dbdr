@@ -21,7 +21,7 @@ import (
 // So is, when the run writes the schema, a kept object that depends on
 // one that was left out -- a view over it, a foreign key to it, a
 // partition of it: the schema file would not apply. A data-only run has
-// no such rule.
+// no such rule. An extension's table is there in any case.
 func applyTableFilter(entities []*entity, cfg *config.Config, writesSchema bool) ([]*entity, error) {
 	if err := checkRequiredTables(entities, cfg); err != nil {
 		return nil, err
@@ -33,8 +33,10 @@ func applyTableFilter(entities []*entity, cfg *config.Config, writesSchema bool)
 	f.Reset()
 
 	left := map[string]bool{}
+	member := map[string]bool{} // there as soon as the extension is
 	var names []string
 	for _, e := range entities {
+		member[e.key()] = e.Extension != ""
 		if e.Kind != kindSequence && !f.Keep(e.plainName(), e.Name) {
 			left[e.key()] = true
 			names = append(names, e.plainName())
@@ -58,7 +60,7 @@ func applyTableFilter(entities []*entity, cfg *config.Config, writesSchema bool)
 		var broken []string
 		for _, e := range kept {
 			for dep := range e.dependsOn {
-				if left[dep] {
+				if left[dep] && !member[dep] {
 					broken = append(broken, fmt.Sprintf("%s %s depends on %s", strings.ToLower(entityLabel(e)), e.plainName(), dep))
 				}
 			}

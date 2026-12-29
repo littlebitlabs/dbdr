@@ -620,6 +620,11 @@ type trigger struct {
 	Name    string
 	Def     string // pg_get_triggerdef(); "" for a partition's copy of its parent's trigger
 	Enabled string // pg_trigger.tgenabled: O, D, R or A
+
+	// Extension is the extension that makes the table, and Own says that a
+	// user made the trigger all the same: its function belongs to none.
+	Extension string
+	Own       bool
 }
 
 // triggerStatements returns the statements that create t and, if it is
@@ -653,8 +658,11 @@ func triggerStatements(t trigger) []string {
 func introspectTriggers(ctx context.Context, conn *pgx.Conn) ([]trigger, error) {
 	rows, err := conn.Query(ctx, `
 		SELECT n.nspname, c.relname, t.tgname,
-		       CASE WHEN pt.oid IS NULL THEN pg_get_triggerdef(t.oid) ELSE '' END, t.tgenabled::text
-		FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid JOIN pg_namespace n ON n.oid = c.relnamespace
+		       CASE WHEN pt.oid IS NULL THEN pg_get_triggerdef(t.oid) ELSE '' END, t.tgenabled::text,
+		       coalesce(xt.extname, ''),
+		       EXISTS (SELECT 1 FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+		               WHERE p.oid = t.tgfoid AND `+userNamespace+` AND `+notExtensionMember("pg_proc", "p.oid")+`)
+		FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid JOIN pg_namespace n ON n.oid = c.relnamespace`+membershipJoin+`
 		LEFT JOIN pg_trigger pt ON pt.oid = (to_jsonb(t)->>'tgparentid')::oid
 		WHERE (NOT t.tgisinternal OR pt.oid IS NOT NULL) AND `+userNamespace+`
 		  AND (pt.oid IS NULL OR (NOT pt.tgisinternal AND pt.tgenabled <> t.tgenabled))
@@ -666,7 +674,7 @@ func introspectTriggers(ctx context.Context, conn *pgx.Conn) ([]trigger, error) 
 	var out []trigger
 	for rows.Next() {
 		var t trigger
-		if err := rows.Scan(&t.Table.Schema, &t.Table.Name, &t.Name, &t.Def, &t.Enabled); err != nil {
+		if err := rows.Scan(&t.Table.Schema, &t.Table.Name, &t.Name, &t.Def, &t.Enabled, &t.Extension, &t.Own); err != nil {
 			return nil, err
 		}
 		out = append(out, t)
@@ -795,7 +803,7 @@ type ownedObject struct {
 // sqlName is the object's name as written in SQL.
 func (o ownedObject) sqlName() string {
 	switch {
-	case o.Kind == "SCHEMA":
+	case o.Schema == "": // a schema, language, wrapper or server
 		return quoteIdent(o.Name)
 	case o.Kind == "ROUTINE":
 		return qualified(o.Schema, o.Name) + "(" + o.Args + ")"

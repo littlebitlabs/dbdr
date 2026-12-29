@@ -17,6 +17,11 @@ import (
 type schemaStmt struct {
 	Text    string
 	Section string
+	// Optional: the restore goes on if the server refuses it. A line
+	// "-- dbdr:optional" comes before such a statement. It is about an object
+	// of an extension, which may be another version at the destination, or
+	// not the login's to change (bug 0032).
+	Optional bool
 }
 
 // sqlFile is a schema file cut into statements.
@@ -53,6 +58,17 @@ func (f *sqlFile) hasSections() bool {
 		}
 	}
 	return false
+}
+
+// optional returns the statements that may be refused.
+func (f *sqlFile) optional() map[string]bool {
+	out := map[string]bool{}
+	for _, s := range f.Stmts {
+		if s.Optional {
+			out[s.Text] = true
+		}
+	}
+	return out
 }
 
 // texts returns every statement, in file order.
@@ -164,6 +180,7 @@ func splitSQL(src string, d sqlDialect) *sqlFile {
 	f := &sqlFile{}
 	var cur strings.Builder
 	section, stmtSection := "", ""
+	optional := false
 	started := false // cur holds something other than white space
 
 	// BEGIN ATOMIC bodies: depth counts the open BEGIN ATOMIC and the
@@ -173,7 +190,8 @@ func splitSQL(src string, d sqlDialect) *sqlFile {
 
 	flush := func() {
 		if text := strings.TrimSpace(cur.String()); text != "" {
-			f.Stmts = append(f.Stmts, schemaStmt{Text: text, Section: stmtSection})
+			f.Stmts = append(f.Stmts, schemaStmt{Text: text, Section: stmtSection, Optional: optional})
+			optional = false
 		}
 		cur.Reset()
 		started = false
@@ -221,6 +239,8 @@ func splitSQL(src string, d sqlDialect) *sqlFile {
 			line := strings.TrimSpace(src[i+2 : i+end])
 			if rest, ok := strings.CutPrefix(line, "dbdr:section "); ok {
 				section = strings.TrimSpace(rest)
+			} else if line == "dbdr:optional" && !started {
+				optional = true
 			} else if rest, ok := strings.CutPrefix(line, "dbdr:locale "); ok {
 				f.Locale = strings.TrimSpace(rest)
 			} else if rest, ok := strings.CutPrefix(line, "dbdr:role "); ok {

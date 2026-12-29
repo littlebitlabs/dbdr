@@ -93,8 +93,8 @@ GRANT SELECT ON TABLE t TO "reader";
 
 func TestSchemaFileSelect(t *testing.T) {
 	f := &sqlFile{Stmts: []schemaStmt{
-		{"CREATE DATABASE d", ""}, {"CREATE TABLE t ()", "pre-data"}, {"CREATE INDEX i", "post-data"},
-		{"ALTER TABLE t OWNER TO o", "owners"}, {"GRANT x", "grants"},
+		{Text: "CREATE DATABASE d", Section: ""}, {Text: "CREATE TABLE t ()", Section: "pre-data"}, {Text: "CREATE INDEX i", Section: "post-data"},
+		{Text: "ALTER TABLE t OWNER TO o", Section: "owners"}, {Text: "GRANT x", Section: "grants"},
 	}}
 	cases := []struct {
 		name                  string
@@ -113,5 +113,15 @@ func TestSchemaFileSelect(t *testing.T) {
 		if !reflect.DeepEqual(before, c.wantBefore) || !reflect.DeepEqual(after, c.wantAfter) {
 			t.Errorf("%s: got %q / %q, want %q / %q", c.name, before, after, c.wantBefore, c.wantAfter)
 		}
+	}
+}
+
+// A statement about an extension's object may be refused; the mark is for one
+// statement and does not pass on.
+func TestOptionalStatements(t *testing.T) {
+	f := splitSQL("-- dbdr:section grants\nGRANT a;\n-- dbdr:optional\nGRANT b;\nGRANT c\n-- dbdr:optional\n;\nGRANT d;\n", postgresDialect)
+	got := f.optional()
+	if len(f.Stmts) != 4 || len(got) != 1 || !got["GRANT b"] {
+		t.Errorf("optional = %v of %v, want GRANT b alone", got, f.Stmts)
 	}
 }

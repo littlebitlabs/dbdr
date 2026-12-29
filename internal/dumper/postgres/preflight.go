@@ -11,6 +11,7 @@ import (
 
 	"github.com/littlebitlabs/dbdr/internal/config"
 	"github.com/littlebitlabs/dbdr/internal/dumper"
+	"github.com/littlebitlabs/dbdr/internal/exitcode"
 	"github.com/littlebitlabs/dbdr/internal/tablekey"
 )
 
@@ -68,6 +69,9 @@ func (d *Dumper) PreflightDump(ctx context.Context, cfg *config.Config) ([]dumpe
 	// dump would refuse.
 	if entities, err = applyTableFilter(entities, cfg, !cfg.DataOnly); err != nil {
 		return append(checks, dumper.Check{Name: "tables", Status: dumper.CheckFail, Detail: err.Error()}), est, nil
+	}
+	if cfg.Format != config.FormatPortable {
+		entities = withoutMembers(entities, !cfg.SchemaOnly)
 	}
 	selected := map[string]*entity{}
 	for _, e := range entities {
@@ -312,7 +316,11 @@ func (d *Dumper) PreflightRestore(ctx context.Context, cfg *config.Config, plan 
 		if byPolicy[tablekey.Postgres(schema, name)] {
 			notes = append(notes, fmt.Sprintf("row-level security policies apply to this login on %s: a row a policy rejects stops the load", t))
 		}
-		has, err := hasRows(ctx, conn, quoteIdent(schema)+"."+quoteIdent(name))
+		has, err := d.HasRows(ctx, cfg, plan.Database, t)
+		if exitcode.Of(err) == exitcode.Refused {
+			problems = append(problems, err.Error())
+			continue
+		}
 		if err != nil {
 			return nil, fmt.Errorf("check %s for rows: %w", t, err)
 		}

@@ -94,6 +94,8 @@ func (d *Dumper) DumpNative(ctx context.Context, zipPath string, cfg *config.Con
 	if entities, err = applyTableFilter(entities, cfg, false); err != nil {
 		return nil, err
 	}
+	members := entities
+	entities = withoutMembers(entities, true)
 	if len(entities) == 0 && !cfg.Base.Has(cfg.Database) {
 		return nil, nil
 	}
@@ -104,6 +106,9 @@ func (d *Dumper) DumpNative(ctx context.Context, zipPath string, cfg *config.Con
 	}
 
 	if err := reportLargeObjects(ctx, conn, cfg); err != nil {
+		return nil, err
+	}
+	if err := reportMemberRows(ctx, conn, cfg, members); err != nil {
 		return nil, err
 	}
 
@@ -151,6 +156,11 @@ func (d *Dumper) DumpNative(ctx context.Context, zipPath string, cfg *config.Con
 	for _, e := range ordered {
 		if !e.hasData() {
 			continue
+		}
+		if e.Registered {
+			columns.MarkExtensionRows(e.key(), e.Condition)
+			cfg.MarkExtensionRows(cfg.Database, e.key(), e.Condition)
+			cfg.Report.SetExtensionRows(cfg.Database, e.key(), e.Condition)
 		}
 
 		entryName := prefix + e.key() + ".native"
@@ -259,9 +269,13 @@ func (d *Dumper) layerOf(ctx context.Context, cfg *config.Config, e *entity) (in
 	return t, nil
 }
 
-// shape identifies a table's columns, for a dump that is resumed.
+// shape identifies a table's columns, and which of its rows are dumped, for
+// a dump that is resumed.
 func shape(e *entity) string {
 	data, _ := json.Marshal(e.Columns)
+	if e.Registered {
+		data = append(data, "\x00"+e.Condition...)
+	}
 	sum := sha256.Sum256(data)
 	return hex.EncodeToString(sum[:])
 }
@@ -663,6 +677,13 @@ func (d *Dumper) HasRows(ctx context.Context, cfg *config.Config, database, tabl
 	if err != nil {
 		return false, err
 	}
+	condition, marked, err := markedRows(ctx, conn, cfg, database, table, schema, name)
+	if err != nil {
+		return false, err
+	}
+	if marked {
+		return hasRows(ctx, conn, rowsWhere(schema, name, condition))
+	}
 	return hasRows(ctx, conn, quoteIdent(schema)+"."+quoteIdent(name))
 }
 
@@ -717,7 +738,7 @@ func (d *Dumper) RestoreNative(ctx context.Context, cfg *config.Config, database
 		fmt.Fprintf(safe.Stderr, " (the dump has no value for %s: left to the column default)", strings.Join(extra, ", "))
 	}
 
-	hadRows, err := hasRows(ctx, conn, target)
+	hadRows, err := d.HasRows(ctx, cfg, database, table)
 	if err != nil {
 		return fmt.Errorf("load %s: check for existing rows: %w", target, err)
 	}
@@ -763,11 +784,21 @@ func (d *Dumper) RestoreNative(ctx context.Context, cfg *config.Config, database
 			return fail(fmt.Sprintf("not retried, because reconnecting failed (%v); %s", cerr, unknown))
 		}
 		conn = newConn
-		if _, terr := conn.Exec(ctx, "TRUNCATE TABLE "+target); terr != nil {
+		if terr := d.emptyAgain(ctx, conn, cfg, database, table, schema, name); terr != nil {
 			return fail(fmt.Sprintf("not retried, because the table could not be emptied first (%v); %s", terr, unknown))
 		}
 		fmt.Fprintf(safe.Stderr, "\n  retrying %s (attempt %d/%d) after: %v; table emptied...", target, attempt+1, maxAttempts, err)
 	}
+}
+
+// emptyAgain empties a table that was empty before a load of it whose end is
+// not known.
+func (d *Dumper) emptyAgain(ctx context.Context, conn *pgx.Conn, cfg *config.Config, database, table, schema, name string) error {
+	if _, ok := cfg.ExtensionCondition(database, table); ok {
+		return d.EmptyTable(ctx, cfg, database, table)
+	}
+	_, err := conn.Exec(ctx, "TRUNCATE TABLE "+quoteIdent(schema)+"."+quoteIdent(name))
+	return err
 }
 
 func copyFromOpen(ctx context.Context, conn *pgx.Conn, query string, open func() (io.ReadCloser, error)) error {

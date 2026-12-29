@@ -12,7 +12,10 @@ import (
 
 // introspectSequences returns every sequence of the database's own
 // schemas: those of serial columns, those of identity columns
-// (SeqIdentity) and those no column owns.
+// (SeqIdentity), those no column owns, and those of extensions. Of the last,
+// Registered are the ones whose value a dump holds: the extension registers
+// them, or a table with a column that owns them. pg_dump writes the rows of
+// such a table and not where its sequence stands.
 //
 // A login can see a sequence and not be allowed to read it. Asked for
 // its value all the same, the server would end the snapshot the whole
@@ -22,7 +25,9 @@ func introspectSequences(ctx context.Context, conn *pgx.Conn) ([]*entity, error)
 		SELECT n.nspname, c.relname, format_type(s.seqtypid, NULL), s.seqstart, s.seqmin, s.seqmax,
 		       s.seqincrement, s.seqcycle, s.seqcache, c.relpersistence = 'u',
 		       coalesce(tn.nspname, ''), coalesce(t.relname, ''), coalesce(a.attname, ''), coalesce(d.deptype = 'i', false),
-		       r.reads, CASE WHEN r.uses AND NOT r.reads THEN pg_sequence_last_value(c.oid) END
+		       r.reads, CASE WHEN r.uses AND NOT r.reads THEN pg_sequence_last_value(c.oid) END,
+		       coalesce(xt.extname, ''),
+		       xt.cond IS NOT NULL OR xt.extname IS NOT NULL AND EXISTS (SELECT 1 FROM pg_extension oe WHERE t.oid = ANY (oe.extconfig))
 		FROM pg_sequence s
 		JOIN pg_class c ON c.oid = s.seqrelid
 		JOIN pg_namespace n ON n.oid = c.relnamespace
@@ -36,8 +41,8 @@ func introspectSequences(ctx context.Context, conn *pgx.Conn) ([]*entity, error)
 			SELECT NOT (c.relpersistence = 'u' AND pg_is_in_recovery())
 			         AND has_schema_privilege(n.oid, 'USAGE') AND has_table_privilege(c.oid, 'SELECT') AS reads,
 			       NOT (c.relpersistence = 'u' AND pg_is_in_recovery()) AND has_sequence_privilege(c.oid, 'USAGE') AS uses
-		) r
-		WHERE `+userNamespace+` AND `+notExtensionMember("pg_class", "c.oid")+`
+		) r`+membershipJoin+`
+		WHERE `+userNamespace+`
 		ORDER BY n.nspname, c.relname`)
 	if err != nil {
 		return nil, fmt.Errorf("query sequences: %w", err)
@@ -50,7 +55,7 @@ func introspectSequences(ctx context.Context, conn *pgx.Conn) ([]*entity, error)
 		var last *int64
 		if err := rows.Scan(&e.Schema, &e.Name, &e.SeqDataType, &e.SeqStart, &e.SeqMin, &e.SeqMax,
 			&e.SeqIncrement, &e.SeqCycle, &e.SeqCache, &e.Unlogged,
-			&e.SeqOwnerSchema, &e.SeqOwnerTable, &e.SeqOwnerColumn, &e.SeqIdentity, &reads, &last); err != nil {
+			&e.SeqOwnerSchema, &e.SeqOwnerTable, &e.SeqOwnerColumn, &e.SeqIdentity, &reads, &last, &e.Extension, &e.Registered); err != nil {
 			return nil, fmt.Errorf("scan sequence: %w", err)
 		}
 		switch {

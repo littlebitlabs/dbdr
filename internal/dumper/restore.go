@@ -103,6 +103,16 @@ type Resumer interface {
 	ServerID(ctx context.Context) (string, error)
 }
 
+// ExtensionTeller is implemented by a backend with extensions, whose
+// objects are there before a restore gets to them (PostgreSQL).
+type ExtensionTeller interface {
+	// ExtensionOf returns the extension a table belongs to, or "".
+	ExtensionOf(ctx context.Context, cfg *config.Config, database, table string) (string, error)
+	// Refused reports whether err is the server's answer to a statement,
+	// after which the next one can be sent.
+	Refused(err error) bool
+}
+
 // PartitionDropper is implemented by a backend whose increments hold
 // partitions (issue #35).
 type PartitionDropper interface {

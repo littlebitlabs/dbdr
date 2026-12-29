@@ -28,7 +28,9 @@ type leftOut struct {
 
 // leftOutQuery lists, by kind and name, what a schema dump leaves out
 // (issue #39). Objects that belong to an extension are not listed one by
-// one: the extension is written, and creates them.
+// one: the extension is written, and creates them. Nor is what belongs to an
+// extension's table: whether the extension or a user made that index or rule,
+// the catalogs do not say.
 //
 // Extensions, types, functions, triggers, standalone sequences, policies,
 // owners and grants used to be on this list and are now dumped (issue
@@ -155,16 +157,7 @@ WHERE b.datname = current_database() AND x.is_set
 UNION ALL
 -- 10 is the superuser every server starts with.
 SELECT 'owner of the database', pg_get_userbyid(b.datdba), NULL
-FROM pg_database b WHERE b.datname = current_database() AND b.datdba <> 10
-UNION ALL
-SELECT 'privileges on an object of an extension', i.type || ' ' || i.identity, CASE WHEN x.classid = 'pg_class'::regclass THEN x.objid END
-FROM (SELECT 'pg_class'::regclass AS classid, oid AS objid, relacl AS acl FROM pg_class
-      UNION ALL SELECT 'pg_proc'::regclass, oid, proacl FROM pg_proc
-      UNION ALL SELECT 'pg_type'::regclass, oid, typacl FROM pg_type) x
-JOIN pg_depend d ON d.classid = x.classid AND d.objid = x.objid AND d.objsubid = 0 AND d.deptype = 'e'
-CROSS JOIN LATERAL pg_identify_object(x.classid, x.objid, 0) i
-WHERE x.acl IS NOT NULL
-  AND x.acl::text IS DISTINCT FROM (SELECT ip.initprivs::text FROM pg_init_privs ip WHERE ip.classoid = x.classid AND ip.objoid = x.objid AND ip.objsubid = 0)`
+FROM pg_database b WHERE b.datname = current_database() AND b.datdba <> 10`
 
 // introspectLeftOut returns what the database has that a schema dump
 // does not write, grouped by kind, kinds and names in order.
@@ -174,6 +167,7 @@ func introspectLeftOut(ctx context.Context, conn *pgx.Conn, keep func(key, plain
 	rows, err := conn.Query(ctx, `
 		SELECT l.kind, l.name, coalesce(n.nspname, ''), coalesce(c.relname, '')
 		FROM (`+leftOutQuery+`) l LEFT JOIN pg_class c ON c.oid = l.rel LEFT JOIN pg_namespace n ON n.oid = c.relnamespace
+		WHERE l.rel IS NULL OR `+notExtensionMember("pg_class", "l.rel")+`
 		ORDER BY 1, 2`)
 	if err != nil {
 		return nil, fmt.Errorf("query objects a schema dump leaves out: %w", err)

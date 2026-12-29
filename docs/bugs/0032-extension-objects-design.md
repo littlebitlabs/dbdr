@@ -1,8 +1,61 @@
 # 0032 — PostgreSQL: objects that belong to an extension (design)
 
 Research: [0032 research](0032-extension-objects-research.md).
-**Waits for approval**, except the item on `--add-drop-statement` in part 5,
-which is done. The decisions are at the end.
+**Approved with changes** (three reviews, 2026-12-29). All six decisions are
+(a). The next section has the changes; where they differ from the parts below,
+they apply.
+
+## Changes the reviews require
+
+**Rows**
+
+1. *The condition is the one in the archive.* The archive and the manifest store
+   the text of each registered table's condition. A restore and `dbdr verify`
+   compare it with the text that the destination's extension has. If the two
+   differ (another version of the extension), the restore refuses. No SQL from
+   the archive is run: what runs is the destination's own text, once it is known
+   to be the same.
+2. *Everything that looks at the table looks through the condition*: whether it
+   holds rows, also in `RestoreNative` when a connection is lost; how it is
+   emptied before a load is repeated; and the counts before and after a load
+   with `--resume`.
+3. *Rows that the extension ships and that the condition selects* (a registered
+   table without a condition, for example) are in the dump as well. They are
+   replaced, but only if this restore created the extension, and that has to
+   hold across `--resume`.
+4. *Rows are removed with the triggers off*, and not at all if a foreign key of
+   another table would change or remove rows there (`CASCADE`, `SET NULL`,
+   `SET DEFAULT`).
+5. *Rows that the condition does not select* (a shipped row that was edited, a
+   `NULL` in the condition) are counted and named per table.
+
+**Schema file**
+
+6. `setval` also for each sequence that a column of a registered table owns.
+   `pg_dump` writes the rows and not the sequence.
+7. `setval`, `GRANT` and `REVOKE` on a member do not stop the restore. The login
+   may lack the right, or another version of the extension may not have the
+   object. The statement and the error are shown, and the restore goes on.
+8. Privileges are compared with `pg_init_privs`, or with `acldefault()` if the
+   extension's script set none. They do not go through `grantStatements`, whose
+   `REVOKE ALL` would remove what the extension granted. The member's owner is
+   not among the roles that the restore needs.
+9. A trigger is written only if its function is in a schema of the user *and*
+   belongs to no extension.
+
+**Messages and documents**
+
+10. The line about unregistered tables says "not in this dump", and that a
+    portable dump has them.
+11. A refusal because of rows in an extension's table says to `TRUNCATE` it only
+    if the archive has all its rows: an archive of an older dbdr, or a table
+    registered without a condition. Never for one with a condition.
+12. Documented: how to restore an older dump of such a database, without editing
+    the file; objects that were added with `ALTER EXTENSION .. ADD` are the
+    extension's, and are not in the dump.
+
+**Tests**: also a login that is not a superuser, and another version of the
+extension at the destination.
 
 ## The rule
 
@@ -37,8 +90,8 @@ as today.
   becomes `(SELECT * FROM ONLY tiny.config WHERE NOT builtin) AS config`. Tried
   with a range and with `COPY`. `ONLY` avoids the doubled rows of `pg_dump`.
 - The counts, checksums and fingerprints of the manifest are of those rows.
-- `columns.json` in the archive marks such a table (`"extension_rows"`), and so
-  does the manifest.
+- `columns.json` in the archive marks such a table (`"extension_rows"`, the
+  condition), and so does the manifest.
 - For the rows of other members see decision 1.
 
 **Restore.** The extension's own rows are there before the load. For a marked
@@ -50,9 +103,8 @@ table, these three look only at the rows for which the condition holds:
 | Empty it after a load that was interrupted (`--resume`) | `TRUNCATE ONLY` | `DELETE FROM ONLY .. <condition>`: `TRUNCATE` would remove the extension's rows |
 | `dbdr verify` | the whole table | the same with the condition |
 
-The condition is that of the **destination's** catalog. dbdr does not run SQL
-that it finds in an archive for this. If the destination does not register the
-table, it is treated as any other.
+See changes 1 to 5. If the destination does not register the table, it is
+treated as any other.
 
 **Compatibility.** No new format version is needed.
 
@@ -117,6 +169,7 @@ Integration, on PostgreSQL 17.10 and 18, a new case `pg-extension`:
 - An increment on top. An archive by v0.23.1 is refused as today.
 - Portable into PostgreSQL and ClickHouse.
 - By hand: a schema with PostGIS, if an image of it is at hand.
+- For a lost connection, the fault proxy has a new mode, `drop-copy`.
 
 ## Decisions
 
@@ -177,3 +230,30 @@ function is not a member.
 - (b) Write `INHERITS` where the order of the columns is the same, and today's
   way elsewhere. The two ways need tests of their own, for a difference that
   shows only when a column of the parent is dropped later.
+
+## As implemented
+
+- **Nothing to remember for `--resume` (change 3).** The rows that the extension
+  ships and the dump holds too are removed in the transaction that runs `CREATE
+  EXTENSION`. A restore that is killed leaves either no extension, or one
+  without those rows, so the state file needs no entry, and rows that somebody
+  adds in between are never taken for the extension's. If the condition differs
+  or a foreign key is in the way, the extension is not created either.
+- **A foreign key with `CASCADE`, `SET NULL` or `SET DEFAULT` (change 4)** stops the
+  restore only if the other table still has rows. Tables are emptied children
+  first, so two registered tables of one extension that refer to each other
+  this way are restored.
+- **Statements that may fail (change 7)** have the line `-- dbdr:optional` before
+  them. An older dbdr and `psql` take it as a comment. For a `GRANT` that a login
+  may not give, the server often reports no error, only "no privileges were
+  granted"; dbdr now prints that as a warning for every object.
+- `REVOKE` and `GRANT` on a language (`plpgsql` belongs to an extension) and on a
+  foreign server of an extension are written as well.
+- A sequence that a user added to an extension's table is written, without the
+  link to its column.
+- Rows that a policy, `ONLY` or an unreadable table hides are treated as anywhere
+  else: a registered table that the login may not read stops the dump; one that
+  is not registered is named.
+- The dump by the older dbdr in the test needed 13 runs with `--resume`, one of
+  them after `TRUNCATE`.
+- Not tried: PostGIS. The images at hand do not have it.

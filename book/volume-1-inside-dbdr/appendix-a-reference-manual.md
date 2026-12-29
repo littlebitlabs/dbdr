@@ -294,6 +294,7 @@ file.
 | `ALIAS`, `EPHEMERAL` columns (CH) | in DDL | n/a | no data | omitted, with a note |
 | Comments | in DDL | yes, on every object that is written | n/a | of columns, plus origin marker |
 | Extensions, collations, functions, triggers, enum/domain/range/composite types, row-level policies, grants, owners (PG) | n/a | yes; roles themselves are not | n/a | **omitted** |
+| Objects of an extension (PG) | n/a | not written, `CREATE EXTENSION` makes them; privileges, sequence values and your own triggers on them are | the rows the extension marks as yours; tables with others are named | every table, as any other |
 | Rules, casts, operators and their classes, statistics, event triggers, publications, subscriptions, text search objects, foreign tables, default privileges, tablespaces, settings of the database, indexes on materialized views (PG) | n/a | **not written**; listed by name at dump time and in the file's header; `--strict-schema` fails instead | n/a | **omitted** |
 | Large objects (PG) | n/a | **not written**; their number is listed as above | **not written**; listed too | **not written**; listed too |
 | Restorable into | same engine | same engine | same engine | any engine |

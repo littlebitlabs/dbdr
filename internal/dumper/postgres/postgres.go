@@ -62,6 +62,16 @@ type Dumper struct {
 	// without Exec's signature needing a database parameter.
 	currentDatabase string
 
+	// restore is what Connect was given: a CREATE EXTENSION statement has
+	// to know which of the extension's rows the dump holds (see
+	// createExtension).
+	restore config.Config
+
+	// notGranted is the server's warning that a GRANT or REVOKE did
+	// nothing, or less than it says: the login has a privilege on the
+	// object, and not the right to grant it. That is no error to the server.
+	notGranted string
+
 	// facts are what the rows of the tables in the snapshot say about a
 	// portable dump of them, by "<database>/<table>" (see portableFacts).
 	facts map[string]*tableFacts
@@ -83,6 +93,7 @@ func (d *Dumper) Connect(ctx context.Context, cfg *config.Config) error {
 	d.password = cfg.Password
 	d.tls = cfg.TLS
 	d.limits = cfg.Limits
+	d.restore = *cfg
 
 	initialDB := cfg.Database
 	if initialDB == "" {
@@ -107,6 +118,11 @@ func (d *Dumper) ensureDB(ctx context.Context, database string) (*pgx.Conn, erro
 	cc, err := d.connConfig(database)
 	if err != nil {
 		return nil, err
+	}
+	cc.OnNotice = func(_ *pgconn.PgConn, n *pgconn.Notice) {
+		if n.Code == "01007" || n.Code == "01006" { // not granted, not revoked
+			d.notGranted = n.Message
+		}
 	}
 	conn, err := pgx.ConnectConfig(ctx, cc)
 	if err != nil {
@@ -308,7 +324,14 @@ func (d *Dumper) Exec(ctx context.Context, statement string) error {
 	if err != nil {
 		return err
 	}
+	if name, ok := parseCreateExtension(statement); ok && len(d.restore.ExtensionRows) > 0 {
+		return d.createExtension(ctx, conn, name, statement)
+	}
+	d.notGranted = ""
 	_, err = conn.Exec(ctx, statement)
+	if err == nil && d.notGranted != "" {
+		fmt.Fprintf(safe.Stderr, "warning: not applied, or not all of it: %s\n  %s\n  Run it yourself, as a role that may, if this database needs it\n", statement, d.notGranted)
+	}
 	return err
 }
 

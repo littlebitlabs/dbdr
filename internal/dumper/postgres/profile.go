@@ -74,6 +74,13 @@ func (d *Dumper) ProfileTable(ctx context.Context, cfg *config.Config, database,
 	if relkind == "p" {
 		from = target
 	}
+	condition, marked, err := markedRows(ctx, conn, cfg, database, table, schema, name)
+	if err != nil {
+		return 0, "", err
+	}
+	if marked {
+		from = "(SELECT * FROM " + rowsWhere(schema, name, condition) + ")"
+	}
 
 	var rows int64
 	if !checksum {

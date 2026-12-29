@@ -176,37 +176,53 @@ func withTriggersOff(ctx context.Context, conn *pgx.Conn, cfg *config.Config, sc
 			_, _ = conn.Exec(context.WithoutCancel(ctx), "ROLLBACK")
 		}
 	}
-	// ONLY: a partition's trigger is on the list by itself. Without it,
-	// switching the parent's back on would also switch on a partition's
-	// that was off before the load.
-	for _, t := range trigs {
-		if _, err := conn.Exec(ctx, fmt.Sprintf("ALTER TABLE ONLY %s DISABLE TRIGGER %s", t.Table, quoteIdent(t.Name))); err != nil {
-			rollback()
-			if isInsufficientPrivilege(err) {
-				return exitcode.Wrap(exitcode.Refused, fmt.Errorf("load %s: the table has %d trigger(s) that would fire for every loaded row (%s), and this login may not switch them off (%v). Load as the table's owner or a superuser, or pass --fire-triggers to load with the triggers firing. Nothing was loaded into this table",
-					target, len(trigs), triggerNames(trigs), err))
-			}
-			return fmt.Errorf("load %s: switch off trigger %s: %w", target, t.Name, err)
+	if err := switchTriggersOff(ctx, conn, trigs); err != nil {
+		rollback()
+		if isInsufficientPrivilege(err) {
+			return exitcode.Wrap(exitcode.Refused, fmt.Errorf("load %s: the table has %d trigger(s) that would fire for every loaded row (%s), and this login may not switch them off (%v). Load as the table's owner or a superuser, or pass --fire-triggers to load with the triggers firing. Nothing was loaded into this table",
+				target, len(trigs), triggerNames(trigs), err))
 		}
+		return fmt.Errorf("load %s: %w", target, err)
 	}
 	fmt.Fprintf(safe.Stderr, " (%d trigger(s) switched off for the load)", len(trigs))
 	if err := load(); err != nil {
 		rollback()
 		return err
 	}
+	if err := switchTriggersOn(ctx, conn, trigs); err != nil {
+		rollback()
+		return fmt.Errorf("load %s: %w (the load was rolled back)", target, err)
+	}
+	if _, err := conn.Exec(ctx, "COMMIT"); err != nil {
+		rollback()
+		return fmt.Errorf("load %s: commit: %w", target, err)
+	}
+	return nil
+}
+
+// switchTriggersOff disables triggers, inside a transaction.
+//
+// ONLY: a partition's trigger is on the list by itself. Without it,
+// switching the parent's back on would also switch on a partition's
+// that was off before the load.
+func switchTriggersOff(ctx context.Context, conn *pgx.Conn, trigs []loadTrigger) error {
+	for _, t := range trigs {
+		if _, err := conn.Exec(ctx, fmt.Sprintf("ALTER TABLE ONLY %s DISABLE TRIGGER %s", t.Table, quoteIdent(t.Name))); err != nil {
+			return fmt.Errorf("switch off trigger %s: %w", t.Name, err)
+		}
+	}
+	return nil
+}
+
+func switchTriggersOn(ctx context.Context, conn *pgx.Conn, trigs []loadTrigger) error {
 	for _, t := range trigs {
 		state := "ENABLE TRIGGER"
 		if t.Enabled == "A" {
 			state = "ENABLE ALWAYS TRIGGER"
 		}
 		if _, err := conn.Exec(ctx, fmt.Sprintf("ALTER TABLE ONLY %s %s %s", t.Table, state, quoteIdent(t.Name))); err != nil {
-			rollback()
-			return fmt.Errorf("load %s: switch trigger %s back on: %w (the load was rolled back)", target, t.Name, err)
+			return fmt.Errorf("switch trigger %s back on: %w", t.Name, err)
 		}
-	}
-	if _, err := conn.Exec(ctx, "COMMIT"); err != nil {
-		rollback()
-		return fmt.Errorf("load %s: commit: %w", target, err)
 	}
 	return nil
 }

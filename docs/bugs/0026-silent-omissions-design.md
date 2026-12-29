@@ -272,7 +272,7 @@ provider. The query runs against an empty catalog.
   unless it is the server's first superuser. Every database has an owner, so
   with a failure the flag could not pass for most databases.
 - Privileges given on an extension's own objects are reported. They were on no
-  list.
+  list. (Since [bug 0032](0032-extension-objects-design.md) they are written.)
 - A sequence that the login may use but not read has its value from
   `pg_sequences`, if it was used. If not, it is reported.
 - `--dry-run` no longer fails for a sequence that may not be read, since the

@@ -12,6 +12,8 @@
 //	            passed on whole, and the connection is closed when the
 //	            server's reply starts. The server has stored every row; the
 //	            client never learns it.
+//	drop-copy   The same for PostgreSQL: the first connection that ends a
+//	            COPY FROM STDIN.
 //	cut-mid     The first connection that carries an INSERT: both sides are
 //	            closed once -after request bytes have been passed on. The
 //	            server has stored part of the rows.
@@ -38,19 +40,19 @@ import (
 func main() {
 	listen := flag.Int("listen", 0, "port to listen on (127.0.0.1)")
 	upstream := flag.Int("upstream", 0, "port to forward to (127.0.0.1)")
-	mode := flag.String("mode", "", "drop-reply | cut-mid | http10")
+	mode := flag.String("mode", "", "drop-reply | drop-copy | cut-mid | http10")
 	after := flag.Int64("after", 0, "cut-mid: request bytes to pass on before cutting")
 	flag.Parse()
 
 	switch *mode {
-	case "drop-reply", "http10":
+	case "drop-reply", "drop-copy", "http10":
 	case "cut-mid":
 		if *after <= 0 {
 			fmt.Fprintln(os.Stderr, "faultproxy: -mode=cut-mid needs -after")
 			os.Exit(2)
 		}
 	default:
-		fmt.Fprintln(os.Stderr, "faultproxy: -mode must be drop-reply, cut-mid or http10")
+		fmt.Fprintln(os.Stderr, "faultproxy: -mode must be drop-reply, drop-copy, cut-mid or http10")
 		os.Exit(2)
 	}
 	if *listen == 0 || *upstream == 0 {
@@ -80,7 +82,7 @@ type proxy struct {
 	after    int64
 
 	mu   sync.Mutex
-	used bool // the one fault of drop-reply / cut-mid has been spent
+	used bool // the one fault of drop-reply / drop-copy / cut-mid has been spent
 }
 
 // claim reports whether the request that starts in chunk is the one to
@@ -88,7 +90,12 @@ type proxy struct {
 // for several requests, so every chunk is looked at, not only the first
 // of a connection.
 func (p *proxy) claim(chunk []byte) bool {
-	if p.mode != "drop-reply" && p.mode != "cut-mid" {
+	switch p.mode {
+	case "drop-copy":
+		// The CopyDone message.
+		return bytes.HasSuffix(chunk, []byte{'c', 0, 0, 0, 4}) && p.spend()
+	case "drop-reply", "cut-mid":
+	default:
 		return false
 	}
 	head := chunk
@@ -98,6 +105,11 @@ func (p *proxy) claim(chunk []byte) bool {
 	if !bytes.HasPrefix(head, []byte("POST ")) || !bytes.Contains(head, []byte("INSERT")) {
 		return false
 	}
+	return p.spend()
+}
+
+// spend reports whether the one fault is still to be made, and takes it.
+func (p *proxy) spend() bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.used {
@@ -170,7 +182,7 @@ func (p *proxy) handle(client net.Conn) {
 		for {
 			n, err := server.Read(reply)
 			if n > 0 {
-				if faulty.Load() && p.mode == "drop-reply" {
+				if faulty.Load() && (p.mode == "drop-reply" || p.mode == "drop-copy") {
 					log.Printf("faultproxy: dropped the server's reply")
 					client.Close()
 					server.Close()

@@ -76,6 +76,46 @@ const NativeColumnsEntry = "columns.json"
 type NativeColumnsFile struct {
 	Version int                 `json:"version"`
 	Tables  map[string][]Column `json:"tables"`
+	// ExtensionRows are the tables that a PostgreSQL extension makes and
+	// registers for a dump, each with the condition that says which rows are
+	// a user's ("" is all of them). The archive holds those rows alone.
+	ExtensionRows map[string]string `json:"extension_rows,omitempty"`
+}
+
+// MarkExtensionRows records a table of an extension.
+func (f *NativeColumnsFile) MarkExtensionRows(table, condition string) {
+	if f.ExtensionRows == nil {
+		f.ExtensionRows = map[string]string{}
+	}
+	f.ExtensionRows[table] = condition
+}
+
+// ExtensionRows is a table that an extension registers for a dump.
+type ExtensionRows struct {
+	Database, Table string // Table as in DumpColumns
+	Condition       string
+}
+
+// ExtensionCondition returns the condition that a table's rows were chosen
+// by. ok is false for a table of no extension.
+func (c *Config) ExtensionCondition(database, table string) (condition string, ok bool) {
+	for _, t := range c.ExtensionRows {
+		if t.Database == database && t.Table == table {
+			return t.Condition, true
+		}
+	}
+	return "", false
+}
+
+// MarkExtensionRows adds a table to c.ExtensionRows, or changes its entry.
+func (c *Config) MarkExtensionRows(database, table, condition string) {
+	for i, t := range c.ExtensionRows {
+		if t.Database == database && t.Table == table {
+			c.ExtensionRows[i].Condition = condition
+			return
+		}
+	}
+	c.ExtensionRows = append(c.ExtensionRows, ExtensionRows{Database: database, Table: table, Condition: condition})
 }
 
 type Config struct {
@@ -173,6 +213,11 @@ type Config struct {
 	// list the archive recorded for each table, keyed by
 	// "<database>/<table>". A table with no entry is loaded by position.
 	DumpColumns map[string][]Column
+
+	// ExtensionRows are the tables of extensions whose rows the dump holds,
+	// as far as the condition selects them: in the order of the archive for
+	// a restore, which has only those it loads.
+	ExtensionRows []ExtensionRows
 
 	// DryRun is --dry-run: connect, check that the run could go ahead,
 	// write nothing.

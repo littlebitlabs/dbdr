@@ -53,6 +53,9 @@ type entity struct {
 	Name   string
 	Kind   entityKind
 
+	// membership is of a table, view or sequence that an extension makes.
+	membership
+
 	Columns []column // tables only
 
 	// Options is pg_class.reloptions, "name=value" each: a table's
@@ -195,7 +198,8 @@ func (e *entity) dataSource() string {
 	if e.isPartitioned() {
 		return e.qualifiedName()
 	}
-	return "ONLY " + e.qualifiedName()
+	// Of an extension's table, the rows that are a user's.
+	return rowsWhere(e.Schema, e.Name, e.Condition)
 }
 
 // hasData reports whether this entity's data should be extracted for

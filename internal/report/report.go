@@ -60,6 +60,10 @@ type Table struct {
 	// did not change, "partitions" if some did. Empty is all of it. Rows
 	// and Checksum are of the whole table in any case.
 	Held string `json:"held,omitempty"`
+	// ExtensionRows is set for a table that a PostgreSQL extension makes: the
+	// condition by which the extension says which rows are a user's, "" for
+	// all of them. Rows and Checksum are of those rows.
+	ExtensionRows *string `json:"extension_rows,omitempty"`
 	// Bytes is the size of the table's data as dbdr wrote it, before any
 	// compression of the output file.
 	Bytes int64 `json:"bytes"`
@@ -365,6 +369,13 @@ func (r *Run) FingerprintKey() []byte { return r.fpKey }
 func (r *Run) SetShape(database, table, shape string) {
 	if r != nil {
 		r.database(database).table(table).shape = shape
+	}
+}
+
+// SetExtensionRows records the condition of a table of an extension.
+func (r *Run) SetExtensionRows(database, table, condition string) {
+	if r != nil {
+		r.database(database).table(table).ExtensionRows = &condition
 	}
 }
 

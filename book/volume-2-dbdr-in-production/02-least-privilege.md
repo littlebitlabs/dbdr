@@ -166,7 +166,9 @@ A Postgres schema file also sets owners and grants. Giving an object to
 another role takes a superuser, or a login that is a member of that
 role. A restorer that is neither uses `--no-owner --no-privileges` and
 owns what it creates. Some extensions can only be created by a
-superuser.
+superuser. If one did that beforehand, the login needs `SELECT` and `INSERT`
+on the extension's tables that the dump has rows of. What it may not do to the
+extension's sequences and privileges is a warning, and the restore goes on.
 
 Rows loaded into a table that already has triggers need the login to own
 that table, so that the triggers can be switched off for the load; see

@@ -108,9 +108,10 @@ func introspectRelations(ctx context.Context, conn *pgx.Conn) ([]*entity, map[st
 		       c.relpersistence = 'u' AND c.relkind = 'r',
 		       coalesce((SELECT am.amname::text FROM pg_am am WHERE am.oid = c.relam AND c.relkind <> 'v'
 		                 AND EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_am'::regclass AND d.objid = am.oid AND d.deptype = 'e')), ''),
-		       CASE WHEN c.reloftype <> 0 THEN format_type(c.reloftype, NULL) ELSE '' END
+		       CASE WHEN c.reloftype <> 0 THEN format_type(c.reloftype, NULL) ELSE '' END,
+		       `+membershipColumns+`
 		FROM pg_class c
-		JOIN pg_namespace n ON n.oid = c.relnamespace
+		JOIN pg_namespace n ON n.oid = c.relnamespace`+membershipJoin+`
 		WHERE c.relkind IN ('r', 'p', 'v', 'm')
 		ORDER BY n.nspname, c.relname`)
 	if err != nil {
@@ -126,7 +127,8 @@ func introspectRelations(ctx context.Context, conn *pgx.Conn) ([]*entity, map[st
 		var oid uint32
 		var isPartition bool
 		e := &entity{}
-		if err := rows.Scan(&schema, &name, &relkind, &oid, &partKey, &isPartition, &partBound, &e.Options, &e.Unlogged, &e.AccessMethod, &e.OfType); err != nil {
+		if err := rows.Scan(&schema, &name, &relkind, &oid, &partKey, &isPartition, &partBound, &e.Options, &e.Unlogged, &e.AccessMethod, &e.OfType,
+			&e.Extension, &e.Registered, &e.Condition); err != nil {
 			return nil, nil, fmt.Errorf("scan pg_class row: %w", err)
 		}
 		if systemSchemas[schema] || isTempSchema(schema) {

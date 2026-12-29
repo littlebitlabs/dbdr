@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -51,7 +52,7 @@ func TestNativeColumnsFromZip(t *testing.T) {
 		"shop/public.t.native": "x",
 		"shop/columns.json":    `{"version":1,"tables":{"public.t":[{"name":"id","type":"integer"},{"name":"note","type":"text"}]}}`,
 	})
-	got, err := (&dumpFiles{engine: config.Postgres}).nativeColumnsFromZip(zr)
+	got, _, err := (&dumpFiles{engine: config.Postgres}).nativeColumnsFromZip(zr)
 	want := map[string][]config.Column{"shop/public.t": {{Name: "id", Type: "integer"}, {Name: "note", Type: "text"}}}
 	if err != nil || !reflect.DeepEqual(got, want) {
 		t.Errorf("got %v, %v", got, err)
@@ -61,13 +62,13 @@ func TestNativeColumnsFromZip(t *testing.T) {
 		t.Errorf("entries: %v", e)
 	}
 
-	if got, err := (&dumpFiles{engine: config.Postgres}).nativeColumnsFromZip(zipWith(t, map[string]string{"shop/t.native": "x"})); err != nil || len(got) != 0 {
+	if got, _, err := (&dumpFiles{engine: config.Postgres}).nativeColumnsFromZip(zipWith(t, map[string]string{"shop/t.native": "x"})); err != nil || len(got) != 0 {
 		t.Errorf("an archive with no list: %v, %v", got, err)
 	}
-	if _, err := (&dumpFiles{engine: config.Postgres}).nativeColumnsFromZip(zipWith(t, map[string]string{"shop/columns.json": `{"version":2}`})); err == nil || !strings.Contains(err.Error(), "newer dbdr") {
+	if _, _, err := (&dumpFiles{engine: config.Postgres}).nativeColumnsFromZip(zipWith(t, map[string]string{"shop/columns.json": `{"version":2}`})); err == nil || !strings.Contains(err.Error(), "newer dbdr") {
 		t.Errorf("a list of a later version is refused: %v", err)
 	}
-	if _, err := (&dumpFiles{engine: config.Postgres}).nativeColumnsFromZip(zipWith(t, map[string]string{"shop/columns.json": `{`})); err == nil {
+	if _, _, err := (&dumpFiles{engine: config.Postgres}).nativeColumnsFromZip(zipWith(t, map[string]string{"shop/columns.json": `{`})); err == nil {
 		t.Errorf("a damaged list is refused")
 	}
 }
@@ -126,8 +127,32 @@ func TestArchiveNames(t *testing.T) {
 		if e := fs.nativeEntriesFromZip(zr); len(e) != 1 || e[0].Database != c.db || e[0].Table != c.table {
 			t.Errorf("%+v: got %+v", c, e)
 		}
-		if cols, err := fs.nativeColumnsFromZip(zr); err != nil || cols[tablekey.In(c.db, c.table)] == nil {
+		if cols, _, err := fs.nativeColumnsFromZip(zr); err != nil || cols[tablekey.In(c.db, c.table)] == nil {
 			t.Errorf("%+v: got %v, %v", c, cols, err)
 		}
+	}
+}
+
+func TestExtensionRows(t *testing.T) {
+	zr := zipWith(t, map[string]string{"shop/columns.json": `{"version":1,"tables":{"cron.job":[]},"extension_rows":{"cron.job":"WHERE mine","cron.run":""}}`})
+	_, conditions, err := (&dumpFiles{engine: config.Postgres}).nativeColumnsFromZip(zr)
+	if err != nil || len(conditions) != 2 || conditions[tablekey.In("shop", "cron.job")] != "WHERE mine" {
+		t.Fatalf("conditions = %v, %v", conditions, err)
+	}
+	data := &nativeData{extensionRows: conditions, entries: []nativeEntry{
+		{Database: "shop", Table: "public.t"}, {Database: "shop", Table: "cron.run"}, {Database: "shop", Table: "cron.job"}}}
+	args := &restoreArgs{}
+	args.DatabaseType, args.Database = config.Postgres, "copy"
+	got := extensionRows(data, args)
+	want := []config.ExtensionRows{{Database: "copy", Table: "cron.run"}, {Database: "copy", Table: "cron.job", Condition: "WHERE mine"}}
+	if !slices.Equal(got, want) {
+		t.Errorf("extensionRows = %v, want %v", got, want)
+	}
+	cfg := &config.Config{ExtensionRows: got}
+	if c, ok := cfg.ExtensionCondition("copy", "cron.run"); !ok || c != "" {
+		t.Errorf("a table without a condition: %q, %v", c, ok)
+	}
+	if _, ok := cfg.ExtensionCondition("copy", "public.t"); ok {
+		t.Error("a table of no extension is marked")
 	}
 }

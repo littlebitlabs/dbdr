@@ -67,10 +67,14 @@ type schemaContents struct {
 	details    []tableStatement // pre-data, after the tables
 	indexed    []tableStatement // post-data, after the indexes
 	comments   []comment
-	missing    []leftOut
-	inFile     map[string]bool // keys of the tables, views and sequences
-	version    int             // server_version_num
-	locale     string          // see databaseLocale
+	// What a user did to the objects of an extension: the values of its
+	// sequences, and privileges. A restore goes on if one is refused.
+	memberSequences  []string
+	memberPrivileges []memberPrivilege
+	missing          []leftOut
+	inFile           map[string]bool // keys of the tables, views and sequences
+	version          int             // server_version_num
+	locale           string          // see databaseLocale
 }
 
 // ordered returns the tables, views and sequences in creation order.
@@ -116,7 +120,14 @@ func readSchemaContents(ctx context.Context, conn *pgx.Conn, cfg *config.Config)
 	for _, e := range c.entities {
 		known[e.key()] = true
 	}
+	var memberSeqs []*entity
 	for _, s := range seqs {
+		if s.Extension != "" {
+			if keepMember(cfg, s) {
+				memberSeqs = append(memberSeqs, s)
+			}
+			continue
+		}
 		if !s.standalone() && !known[tablekey.Postgres(s.SeqOwnerSchema, s.SeqOwnerTable)] {
 			// A foreign table's, which is not written. An identity column
 			// takes its sequence with it; a serial one's stands by itself.
@@ -133,6 +144,7 @@ func readSchemaContents(ctx context.Context, conn *pgx.Conn, cfg *config.Config)
 	if c.entities, err = applyTableFilter(c.entities, cfg, true); err != nil {
 		return nil, err
 	}
+	c.entities = withoutMembers(c.entities, false)
 	inFile := make(map[string]bool, len(c.entities))
 	c.inFile = inFile
 	var values []*entity
@@ -153,7 +165,7 @@ func readSchemaContents(ctx context.Context, conn *pgx.Conn, cfg *config.Config)
 			}
 		}
 	}
-	values = append(values, c.identity...)
+	values = append(append(values, c.identity...), memberSeqs...)
 	if err := readSequenceValues(ctx, conn, values); err != nil {
 		return nil, err
 	}
@@ -168,6 +180,11 @@ func readSchemaContents(ctx context.Context, conn *pgx.Conn, cfg *config.Config)
 		return cfg.Tables.Keep(plain, name) // a foreign table
 	}); err != nil {
 		return nil, err
+	}
+	var unregistered []string
+	c.memberSequences, unregistered = memberSequenceStatements(memberSeqs)
+	if len(unregistered) > 0 {
+		c.missing = append(c.missing, leftOut{Kind: "value of a sequence that its extension does not mark for a dump", Names: unregistered, Usual: true})
 	}
 	c.missing = append(c.missing, unreadSequences(values)...)
 	if c.details, err = introspectColumnDetails(ctx, conn); err != nil {
@@ -227,7 +244,7 @@ func readSchemaContents(ctx context.Context, conn *pgx.Conn, cfg *config.Config)
 		return nil, err
 	}
 	for _, t := range triggers {
-		if inFile[t.Table.key()] {
+		if inFile[t.Table.key()] || t.Extension != "" && t.Own && cfg.Tables.Keep(t.Table.Schema+"."+t.Table.Name, t.Table.Name) {
 			c.triggers = append(c.triggers, t)
 		}
 	}
@@ -272,6 +289,15 @@ func readSchemaContents(ctx context.Context, conn *pgx.Conn, cfg *config.Config)
 			c.grants = append(c.grants, g)
 		}
 	}
+	privs, err := introspectMemberPrivileges(ctx, conn)
+	if err != nil {
+		return nil, err
+	}
+	for _, p := range privs {
+		if !p.Object.isRelation() || cfg.Tables.Keep(p.Object.Schema+"."+p.Object.Name, p.Object.Name) {
+			c.memberPrivileges = append(c.memberPrivileges, p)
+		}
+	}
 
 	return c, nil
 }
@@ -302,6 +328,12 @@ func (c *schemaContents) roles() map[string][]string {
 		}
 		add(sectionGrants, g.Grantee)
 	}
+	for _, p := range c.memberPrivileges {
+		// The object's owner is whoever creates the extension there.
+		if p.Grantee != p.Object.Owner {
+			add(sectionGrants, p.Grantee)
+		}
+	}
 	for _, roles := range out {
 		sort.Strings(roles)
 	}
@@ -326,6 +358,24 @@ func block(w io.Writer, title string, stmts []string) {
 		fmt.Fprintf(w, "%s;\n", s)
 	}
 	fmt.Fprintln(w)
+}
+
+// optionalBlock is block for statements that a restore may go on without. It
+// reads the line before each (see sqlFile).
+func optionalBlock(w io.Writer, title string, stmts []string) {
+	for i, s := range stmts {
+		stmts[i] = "-- dbdr:optional\n" + s
+	}
+	block(w, title, stmts)
+}
+
+// keepMember says whether a table filter keeps an extension's sequence: by
+// its own name, or by that of the table that owns it.
+func keepMember(cfg *config.Config, s *entity) bool {
+	if s.standalone() {
+		return cfg.Tables.Keep(s.plainName(), s.Name)
+	}
+	return cfg.Tables.Keep(s.SeqOwnerSchema+"."+s.SeqOwnerTable, s.SeqOwnerTable)
 }
 
 func (d *Dumper) dumpSchema(ctx context.Context, w io.Writer, cfg *config.Config) error {
@@ -498,6 +548,7 @@ func (d *Dumper) dumpSchema(ctx context.Context, w io.Writer, cfg *config.Config
 	}
 	block(w, "Identity sequences that are not logged as their table is", identityPersistence(c.identity, tables, c.version))
 	block(w, "Restore identity column sequence counters (COPY doesn't advance them)", setvals)
+	optionalBlock(w, "Sequences of extensions", c.memberSequences)
 
 	// The rows are loaded by the same session, with the search_path the
 	// restoring role has: a default or a generated column may call a
@@ -562,6 +613,7 @@ func (d *Dumper) dumpSchema(ctx context.Context, w io.Writer, cfg *config.Config
 
 	fmt.Fprintf(w, "-- dbdr:section %s\n", sectionGrants)
 	block(w, "Privileges (dbdr restore --no-privileges leaves these out)", grantStatements(c.grants))
+	optionalBlock(w, "Privileges on objects of extensions, where they are not those the extension sets", memberPrivilegeStatements(c.memberPrivileges))
 
 	return nil
 }

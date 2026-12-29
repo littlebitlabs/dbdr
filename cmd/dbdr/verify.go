@@ -217,6 +217,9 @@ func compareTables(ctx context.Context, w io.Writer, tp tableProfiler, cfg *conf
 				table = bare
 			}
 			name := target + "." + table
+			if t.ExtensionRows != nil {
+				cfg.MarkExtensionRows(target, table, *t.ExtensionRows)
+			}
 			wantSum := t.Checksum != "" && sameEngine
 			rows, sum, err := tp.ProfileTable(ctx, cfg, target, table, wantSum)
 			switch {

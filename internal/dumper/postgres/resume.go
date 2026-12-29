@@ -17,7 +17,8 @@ import (
 //
 // ONLY: the rows of a table that inherits from this one are a load of
 // their own, and may be complete. A partitioned table has no rows of its
-// own; it is loaded, and emptied, whole.
+// own; it is loaded, and emptied, whole. Of a table that an extension
+// registers, the extension's own rows stay.
 func (d *Dumper) EmptyTable(ctx context.Context, cfg *config.Config, database, table string) error {
 	conn, err := d.ensureDB(ctx, database)
 	if err != nil {
@@ -28,6 +29,19 @@ func (d *Dumper) EmptyTable(ctx context.Context, cfg *config.Config, database, t
 		return err
 	}
 	target := quoteIdent(schema) + "." + quoteIdent(name)
+	condition, marked, err := markedRows(ctx, conn, cfg, database, table, schema, name)
+	if err != nil {
+		return err
+	}
+	if marked {
+		if err := inTransaction(ctx, conn, func() error {
+			_, err := removeRows(ctx, conn, schema, name, condition)
+			return err
+		}); err != nil {
+			return fmt.Errorf("empty %s: %w", target, err)
+		}
+		return nil
+	}
 	var relkind string
 	if err := conn.QueryRow(ctx, `SELECT c.relkind::text FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
 		WHERE n.nspname = $1 AND c.relname = $2`, schema, name).Scan(&relkind); err != nil {

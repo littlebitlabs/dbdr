@@ -134,8 +134,11 @@ func (e *nativeEntry) size() int64 {
 type nativeData struct {
 	entries []nativeEntry
 	columns map[string][]config.Column // by tablekey.In
-	last    *zip.Reader
-	plain   bool // no archive has escaped names: see config.Config.PlainNames
+	// extensionRows are the conditions of tables that an extension
+	// registers, by tablekey.In.
+	extensionRows map[string]string
+	last          *zip.Reader
+	plain         bool // no archive has escaped names: see config.Config.PlainNames
 }
 
 // nativeData opens a full archive and its increments, and refuses them if
@@ -196,7 +199,7 @@ func (fs *dumpFiles) nativeData(path string, increments []string) (*nativeData, 
 	if len(chain) == 1 {
 		d.entries = fs.nativeEntriesFromZip(d.last)
 		var err error
-		if d.columns, err = fs.nativeColumnsFromZip(d.last); err != nil {
+		if d.columns, d.extensionRows, err = fs.nativeColumnsFromZip(d.last); err != nil {
 			return nil, exitcode.Wrap(exitcode.Archive, fmt.Errorf("%s: %w", path, err))
 		}
 		if len(d.entries) == 0 {
@@ -210,15 +213,16 @@ func (fs *dumpFiles) nativeData(path string, increments []string) (*nativeData, 
 		return nil, err
 	}
 	var columns []map[string][]config.Column
+	var conditions []map[string]string
 	for i, zr := range zips {
-		c, err := fs.nativeColumnsFromZip(zr)
+		c, x, err := fs.nativeColumnsFromZip(zr)
 		if err != nil {
 			return nil, exitcode.Wrap(exitcode.Archive, fmt.Errorf("%s: %w", chain[i].Path, err))
 		}
-		columns = append(columns, c)
+		columns, conditions = append(columns, c), append(conditions, x)
 	}
 	db := chain[0].Databases[0]
-	d.columns = map[string][]config.Column{}
+	d.columns, d.extensionRows = map[string][]config.Column{}, map[string]string{}
 	for _, l := range loads {
 		e := nativeEntry{Database: db, Table: l.Table}
 		name := tablekey.In(db, l.Table)
@@ -230,6 +234,9 @@ func (fs *dumpFiles) nativeData(path string, increments []string) (*nativeData, 
 				}
 				if c, ok := columns[s.Archive][name]; ok {
 					d.columns[name] = c
+				}
+				if x, ok := conditions[s.Archive][name]; ok {
+					d.extensionRows[name] = x
 				}
 			}
 			e.steps = append(e.steps, step)

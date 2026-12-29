@@ -53,6 +53,7 @@
 #        ch-incremental pg-incremental                 (issue #35)
 #        ch-sql-types pg-dotted-names pg-schema-complete
 #        pg-reported                                   (bug 0026)
+#        pg-extension                                  (bug 0032)
 #        pg-vector   (needs pgvector in the Postgres image; issue #32)
 #
 # Environment overrides:
@@ -62,7 +63,7 @@
 #                        image has no pgvector (CI sets it for the
 #                        pgvector/pgvector image)
 #   IT_PORT_BASE  first of 8 host ports to use (default 19000); the 7th is
-#                 the fault proxy's (scripts/faultproxy), used by two cases,
+#                 the fault proxy's (scripts/faultproxy), used by some cases,
 #                 the 8th the S3 server's
 #   IT_OLD_DBDR   a dbdr v0.23.1, for the checks that an older one loads or
 #                 refuses new dumps; without it they are skipped
@@ -105,7 +106,7 @@ CASES=()
 for arg in "$@"; do
   case "$arg" in
     --keep) KEEP=1 ;;
-    -h|--help) sed -n '2,74p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,75p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) CASES+=("$arg") ;;
   esac
 done
@@ -117,7 +118,7 @@ ALL_CASES=(ch-sql ch-native ch-portable-ch ch-portable-pg pg-native pg-portable-
   s3-formats s3-failures resume-dump resume-restore ch-incremental pg-incremental
   portable-missing-file portable-schemas ch-mv-inner ch-mv-target hostile-names
   portable-values pg-not-valid ch-materialized
-  ch-sql-types pg-dotted-names pg-schema-complete pg-reported
+  ch-sql-types pg-dotted-names pg-schema-complete pg-reported pg-extension
   ch-view-through ch-view-refresh ch-view-renamed ch-detached ch-engines portable-views)
 [ ${#CASES[@]} -eq 0 ] && CASES=("${ALL_CASES[@]}")
 for c in "${CASES[@]}"; do
@@ -5024,6 +5025,233 @@ SQL
   "${no_http[@]}" -d="$d/ch.dbdata" --dry-run >"$d/dry.log" 2>&1
   mt_said "portable-views (--dry-run)" "ok   views" "$d/dry.log"
   mt_drop it_vp it_vp2; pg_done it_vp
+}
+
+# Bug 0032: an extension that has every kind of member. Version 1.1 lacks a
+# sequence and a function of 1.0; 2.0 has another condition for tiny.config;
+# in 3.0 a table with rows refers to a registered one with a cascade.
+ext_install() { # ext_install <container> <default version>
+  local dir v extra; dir="$(pg_q "$1" postgres "SELECT setting FROM pg_config() WHERE name = 'SHAREDIR'" | tr -d '\r')/extension"
+  docker exec -i -u root "$1" sh -c "cat > $dir/it_ext.control" <<<"comment = 'every kind of member'
+default_version = '$2'
+relocatable = false
+superuser = false"
+  for v in 1.0 1.1 2.0 3.0; do
+    extra=""
+    [ $v = 1.1 ] || extra="CREATE SEQUENCE tiny.sq; SELECT pg_catalog.pg_extension_config_dump('tiny.sq', '');
+CREATE FUNCTION tiny.f() RETURNS int LANGUAGE sql AS 'SELECT 1';"
+    [ $v != 3.0 ] || extra="$extra CREATE TABLE tiny.uses (a int REFERENCES tiny.allcfg ON DELETE CASCADE); INSERT INTO tiny.uses VALUES (1);"
+    [ $v != 2.0 ] || extra="$extra SELECT pg_catalog.pg_extension_config_dump('tiny.config', 'WHERE id > 1');"
+    docker exec -i -u root "$1" sh -c "cat > $dir/it_ext--$v.sql" <<SQL
+CREATE SCHEMA tiny;
+CREATE TYPE tiny.mood AS ENUM ('ok', 'bad');
+CREATE DOMAIN tiny.pos AS int CHECK (VALUE > 0);
+CREATE TYPE tiny.pair AS (a int, b int);
+CREATE TABLE tiny.config (id int PRIMARY KEY, v text, builtin bool DEFAULT false);
+INSERT INTO tiny.config VALUES (1, 'shipped', true);
+CREATE TABLE tiny.allcfg (id serial PRIMARY KEY, v text);
+INSERT INTO tiny.allcfg (v) VALUES ('shipped');
+CREATE TABLE tiny.sub (a int REFERENCES tiny.allcfg ON DELETE CASCADE, v text);
+INSERT INTO tiny.sub VALUES (1, 'shipped');
+CREATE TABLE tiny.plain (id int PRIMARY KEY, v text);
+INSERT INTO tiny.plain VALUES (1, 'shipped');
+CREATE SEQUENCE tiny.internal;
+CREATE VIEW tiny.vw AS SELECT * FROM tiny.config;
+CREATE MATERIALIZED VIEW tiny.mv AS SELECT * FROM tiny.config;
+CREATE UNIQUE INDEX mv_ix ON tiny.mv (id);
+CREATE RULE r AS ON DELETE TO tiny.plain DO ALSO NOTHING;
+CREATE STATISTICS tiny.st ON id, v FROM tiny.plain;
+CREATE FUNCTION tiny.trg() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NEW; END';
+CREATE FUNCTION tiny.keep() RETURNS trigger LANGUAGE plpgsql AS \$\$ BEGIN RAISE EXCEPTION 'the rows of % must stay', TG_TABLE_NAME; END \$\$;
+CREATE TRIGGER t BEFORE INSERT ON tiny.plain FOR EACH ROW EXECUTE FUNCTION tiny.trg();
+CREATE TRIGGER keep BEFORE DELETE ON tiny.allcfg FOR EACH ROW EXECUTE FUNCTION tiny.keep();
+ALTER TABLE tiny.allcfg ENABLE ALWAYS TRIGGER keep;
+ALTER TABLE tiny.plain ENABLE ROW LEVEL SECURITY;
+CREATE POLICY pol ON tiny.plain USING (true);
+GRANT SELECT ON tiny.vw TO PUBLIC;
+SELECT pg_catalog.pg_extension_config_dump('tiny.config', 'WHERE NOT builtin');
+SELECT pg_catalog.pg_extension_config_dump('tiny.allcfg', '');
+SELECT pg_catalog.pg_extension_config_dump('tiny.sub', '');
+$extra
+SQL
+  done
+}
+ext_dst() { pg_q $IT_NAME-pg-dst postgres "DROP DATABASE IF EXISTS it_ext WITH (FORCE)" >/dev/null; }
+# What pg_dump has to say of it, rows included, in any order.
+ext_dump() { docker exec "$1" pg_dump -U postgres --inserts "${@:2}" it_ext | grep -v -E '^\\(un)?restrict |^--|setval|^$' | sort; }
+ext_rows() { pg_q "$1" it_ext "SELECT (SELECT string_agg(c::text, ' ' ORDER BY id) FROM tiny.config c), (SELECT string_agg(c::text, ' ' ORDER BY id) FROM tiny.allcfg c), (SELECT string_agg(c::text, ' ' ORDER BY a) FROM tiny.sub c), (SELECT string_agg(c::text, ' ' ORDER BY id) FROM tiny.plain c), (SELECT count(*) FROM users)" | tr -d '\r'; }
+case_pg-extension() {
+  local w="$WORK/ext" c want; rm -rf "$w"; mkdir -p "$w"
+  pg_done it_ext it_ext_app it_ext_reader
+  pg_fresh it_ext
+  pg_roles_fresh it_ext_app it_ext_reader
+  for c in src dst; do ext_install $IT_NAME-pg-$c 1.0; done
+
+  # An extension with nothing of the user's: no line, no failure.
+  pg_load $IT_NAME-pg-src it_ext <<<"CREATE EXTENSION pg_stat_statements; CREATE TABLE t (id int); INSERT INTO t VALUES (1)"
+  dbdr_pg_src -db=it_ext --only=data -fmt=native --strict-schema --schema-output="$w/s.sql" -o="$w/s.zip" 2>"$w/s.err"
+  expect_eq "pg-extension (pg_stat_statements: nothing is left out)" 0 "$(grep -c "stat_statements\|belong to an ext" "$w/s.err")"
+  restore_pg_dst -s="$w/s.sql" -d="$w/s.zip"
+  compare "pg-extension (pg_stat_statements: pg_dump of source and restore)" "$(ext_dump $IT_NAME-pg-src)" "$(ext_dump $IT_NAME-pg-dst)"
+
+  pg_fresh it_ext
+  pg_load $IT_NAME-pg-src it_ext <<'SQL'
+CREATE EXTENSION it_ext;
+-- 4: the condition is neither true nor false. 1: a shipped row, edited.
+INSERT INTO tiny.config VALUES (2, 'mine', false), (3, 'mine too', false), (4, 'unknown', NULL);
+UPDATE tiny.config SET v = 'edited' WHERE id = 1;
+INSERT INTO tiny.allcfg (v) VALUES ('a'), ('b');
+UPDATE tiny.allcfg SET v = 'edited' WHERE id = 1;
+INSERT INTO tiny.sub VALUES (2, 'mine');
+INSERT INTO tiny.plain VALUES (2, 'mine');
+SELECT nextval('tiny.sq') FROM generate_series(1, 41); SELECT nextval('tiny.internal');
+CREATE TABLE users (id int PRIMARY KEY, c int REFERENCES tiny.config ON DELETE CASCADE, m tiny.mood, p tiny.pos);
+INSERT INTO users SELECT g, 2, 'ok', g FROM generate_series(1, 5) g;
+CREATE VIEW uses_ext AS SELECT * FROM tiny.config;
+CREATE TABLE heir (extra int) INHERITS (tiny.plain); INSERT INTO heir VALUES (9, 'heir', 1);
+CREATE FUNCTION audit() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+CREATE TRIGGER audit AFTER INSERT ON tiny.config FOR EACH ROW EXECUTE FUNCTION audit();
+GRANT USAGE ON SCHEMA tiny TO it_ext_reader; GRANT SELECT, INSERT ON tiny.config TO it_ext_reader; GRANT SELECT ON tiny.config TO it_ext_app WITH GRANT OPTION;
+GRANT SELECT (v), UPDATE (v, id) ON tiny.plain TO it_ext_reader; REVOKE SELECT ON tiny.vw FROM PUBLIC;
+GRANT SELECT ON tiny.vw TO it_ext_reader; GRANT USAGE ON SEQUENCE tiny.sq TO it_ext_reader;
+REVOKE EXECUTE ON FUNCTION tiny.f() FROM PUBLIC; REVOKE USAGE ON TYPE tiny.mood FROM PUBLIC; REVOKE USAGE ON LANGUAGE plpgsql FROM PUBLIC;
+SQL
+  want="$(ext_rows $IT_NAME-pg-src)"
+  # The rows that are not dumped are those that CREATE EXTENSION makes.
+  local got='(1,shipped,t) (2,mine,f) (3,"mine too",f)|(1,edited) (2,a) (3,b)|(1,shipped) (2,mine)|(1,shipped) (9,heir)|5'
+  local cmd=(dbdr_pg_src -db=it_ext --only=data -fmt=native --strict-schema --manifest-checksums --schema-output="$w/x.sql" -o="$w/x.zip")
+  "${cmd[@]}" 2>"$w/x.err" || { cat "$w/x.err" >&2; return 1; }
+  for c in "does not mark for a dump (1): tiny.plain of it_ext" "are its own (1): tiny.config 2" "value of a sequence that its extension does not mark for a dump (1): tiny.internal of it_ext" "a portable dump has them"; do
+    grep -q "$c" "$w/x.err" || { echo "FAIL pg-extension: not said: $c" >&2; cat "$w/x.err" >&2; return 1; }
+  done
+  grep -q "tiny.plain of it_ext" "$w/x.zip.manifest.json"
+  dbdr_pg_src -db=it_ext --only=schema --strict-schema -o="$w/only.sql"
+  rc_is "pg-extension (dry run of the dump)" 0 "the login may read all" "${cmd[@]}" --dry-run
+
+  restore_pg_dst -s="$w/x.sql" -d="$w/x.zip" 2>"$w/r.err" || { cat "$w/r.err" >&2; return 1; }
+  expect_eq "pg-extension (no warning)" "" "$(grep -A1 '^warning: not' "$w/r.err" || true)"
+  expect_eq "pg-extension (rows)" "$got" "$(ext_rows $IT_NAME-pg-dst)"
+  # pg_dump loses the trigger of the user, so it is not in this comparison.
+  # Nor is heir: its columns become its own (Known limitations).
+  compare "pg-extension (pg_dump of source and restore)" "$(ext_dump $IT_NAME-pg-src -T heir)" "$(ext_dump $IT_NAME-pg-dst -T heir)"
+  expect_eq "pg-extension (a table that inherits from the extension's)" "tiny.plain" "$(pg_q $IT_NAME-pg-dst it_ext "SELECT inhparent::regclass FROM pg_inherits WHERE inhrelid = 'heir'::regclass")"
+  local trg="SELECT string_agg(tgrelid::regclass || ' ' || tgname || ' ' || tgenabled::text, ', ' ORDER BY tgrelid::regclass::text) FROM pg_trigger WHERE NOT tgisinternal"
+  expect_eq "pg-extension (triggers)" "tiny.allcfg keep A, tiny.config audit O, tiny.plain t O" "$(pg_q $IT_NAME-pg-dst it_ext "$trg")"
+  expect_eq "pg-extension (the next number of each sequence)" "4 42" "$(pg_q $IT_NAME-pg-dst it_ext "SELECT nextval('tiny.allcfg_id_seq') || ' ' || nextval('tiny.sq')")"
+  rc_is "pg-extension (verify)" 0 "table it_ext.tiny.config: 2 rows, checksum as recorded" verify_ "$w/x.zip.manifest.json" -e=postgres -un=postgres -pn="$PG_DST" --tls=disable
+  pg_q $IT_NAME-pg-dst it_ext "UPDATE tiny.config SET v = 'x' WHERE id = 3" >/dev/null
+  rc_is "pg-extension (verify finds a changed row)" 7 "the content differs" verify_ "$w/x.zip.manifest.json" -e=postgres -un=postgres -pn="$PG_DST" --tls=disable
+  pg_q $IT_NAME-pg-dst it_ext "UPDATE tiny.config SET v = 'x' WHERE id = 1" >/dev/null
+
+  # The rows of a user are there: refused. What to do about them depends on
+  # whether the dump has all of the table.
+  rc_is "pg-extension (a second restore)" 4 "do not TRUNCATE" restore_pg_dst -d="$w/x.zip" --include-table=tiny.config
+  rc_is "pg-extension (a second restore, no condition)" 4 "TRUNCATE it if" restore_pg_dst -d="$w/x.zip" --include-table=tiny.sub
+  # The extension was there before this restore: its rows are not replaced.
+  ext_dst; pg_q $IT_NAME-pg-dst postgres "CREATE DATABASE it_ext" >/dev/null; pg_q $IT_NAME-pg-dst it_ext "CREATE EXTENSION it_ext" >/dev/null
+  rc_is "pg-extension (an extension from before)" 4 "TRUNCATE it if" restore_pg_dst -s="$w/x.sql" -d="$w/x.zip"
+  expect_eq "pg-extension (its rows are there)" "1|shipped" "$(pg_q $IT_NAME-pg-dst it_ext "SELECT * FROM tiny.allcfg")"
+
+  # A run that is killed, and goes on.
+  ext_dst
+  local st="$w/state" res=("$WORK/dbdr" restore -e=postgres -un=postgres -pn="$PG_DST" --tls=disable --resume="$w/state" -s="$w/x.sql" -d="$w/x.zip")
+  pg_q $IT_NAME-pg-dst postgres "CREATE DATABASE it_ext" >/dev/null
+  pg_q $IT_NAME-pg-dst it_ext "CREATE TABLE users (id int)" >/dev/null
+  rc_is "pg-extension (a restore that fails after CREATE EXTENSION)" 1 "already exists" "${res[@]}"
+  expect_eq "pg-extension (the shipped rows are gone by then)" "0 1" "$(pg_q $IT_NAME-pg-dst it_ext "SELECT (SELECT count(*) FROM tiny.allcfg) || ' ' || (SELECT count(*) FROM tiny.config)")"
+  pg_q $IT_NAME-pg-dst it_ext "DROP TABLE users; ALTER TABLE tiny.config ADD CONSTRAINT stop CHECK (id < 3)" >/dev/null
+  rc_is "pg-extension (a restore that fails in the table with a condition)" 1 "stop" "${res[@]}"
+  # As if that load had been cut off after its rows were in.
+  pg_q $IT_NAME-pg-dst it_ext "ALTER TABLE tiny.config DROP CONSTRAINT stop; INSERT INTO tiny.config VALUES (2, 'half', false)" >/dev/null
+  rc_is "pg-extension (it goes on)" 0 "emptied, to be loaded again" "${res[@]}"
+  expect_eq "pg-extension (rows, resumed)" "$got" "$(ext_rows $IT_NAME-pg-dst)"
+
+  # The connection is lost after the server has stored the rows: the load is
+  # repeated, and only the rows of the load go before that.
+  ext_dst; restore_pg_dst -s="$w/x.sql" --section=pre-data
+  : > "$WORK/faultproxy.log"; start_proxy "$PG_DST" drop-copy
+  "$WORK/dbdr" restore -e=postgres -un=postgres -pn="$PROXY" --tls=disable -d="$w/x.zip" --include-table=tiny.config 2>"$w/f.err" || { cat "$w/f.err" >&2; return 1; }
+  stop_proxy
+  grep -q "dropped the server's reply" "$WORK/faultproxy.log"; grep -q "table emptied" "$w/f.err"
+  expect_eq "pg-extension (connection lost: the shipped row stays, the others are there once)" '(1,shipped,t) (2,mine,f) (3,"mine too",f)' "$(pg_q $IT_NAME-pg-dst it_ext "SELECT string_agg(c::text, ' ' ORDER BY id) FROM tiny.config c" | tr -d '\r')"
+  echo "ok   pg-extension (connection lost after the rows were in)"
+
+  # Increments.
+  local inc=(dbdr_pg_src -db=it_ext --only=data -fmt=native)
+  "${inc[@]}" --manifest-checksums --schema-output="$w/i0.sql" -o="$w/i0.zip"
+  pg_q $IT_NAME-pg-src it_ext "INSERT INTO tiny.config VALUES (5, 'later', false)" >/dev/null
+  "${inc[@]}" --base="$w/i0.zip.manifest.json" --schema-output="$w/i1.sql" -o="$w/i1.zip"
+  pg_q $IT_NAME-pg-src it_ext "UPDATE tiny.config SET v = 'shipped, edited again' WHERE id = 1" >/dev/null
+  "${inc[@]}" --base="$w/i1.zip.manifest.json" --schema-output="$w/i2.sql" -o="$w/i2.zip" 2>"$w/i2.err"
+  grep -q 'config": unchanged' "$w/i2.err"
+  ext_dst; restore_pg_dst -s="$w/i2.sql" -d="$w/i0.zip" --increment="$w/i1.zip" --increment="$w/i2.zip"
+  expect_eq "pg-extension (increments)" "${got/\"mine too\",f)/\"mine too\",f) (5,later,f)}" "$(ext_rows $IT_NAME-pg-dst)"
+  pg_q $IT_NAME-pg-src it_ext "DELETE FROM tiny.config WHERE id = 5; UPDATE tiny.config SET v = 'edited' WHERE id = 1" >/dev/null
+
+  # Another version of the extension at the destination.
+  ext_dst; ext_install $IT_NAME-pg-dst 1.1
+  restore_pg_dst -s="$w/x.sql" -d="$w/x.zip" 2>"$w/v.err" || { cat "$w/v.err" >&2; return 1; }
+  expect_eq "pg-extension (version 1.1: what it lacks is a warning)" "3" "$(grep -c '^warning: not applied' "$w/v.err")"
+  grep -q "setval('\"tiny\".\"sq\"', 41, true)" "$w/v.err"
+  expect_eq "pg-extension (version 1.1, rows)" "$got" "$(ext_rows $IT_NAME-pg-dst)"
+  for c in 2.0 3.0; do
+    ext_dst; ext_install $IT_NAME-pg-dst $c
+    want='WHERE id > 1'; [ $c = 2.0 ] || want='a foreign key of tiny.uses would change or remove'
+    rc_is "pg-extension (version $c)" 4 "$want" restore_pg_dst -s="$w/x.sql" -d="$w/x.zip"
+    expect_eq "pg-extension (version $c: nothing was created)" 0 "$(pg_q $IT_NAME-pg-dst it_ext "SELECT count(*) FROM pg_extension WHERE extname = 'it_ext'")"
+  done
+  # The dry run sees it where the extension is there, and verify does.
+  ext_dst; ext_install $IT_NAME-pg-dst 2.0; pg_q $IT_NAME-pg-dst postgres "CREATE DATABASE it_ext" >/dev/null; pg_q $IT_NAME-pg-dst it_ext "CREATE EXTENSION it_ext" >/dev/null
+  rc_is "pg-extension (dry run, another condition)" 4 "WHERE id > 1" restore_pg_dst -s="$w/x.sql" -d="$w/x.zip" --dry-run
+  rc_is "pg-extension (verify, another condition)" 7 "WHERE id > 1" verify_ "$w/x.zip.manifest.json" -e=postgres -un=postgres -pn="$PG_DST" --tls=disable
+  ext_install $IT_NAME-pg-dst 1.0
+
+  # A login that is not a superuser: it creates the extension, and then one
+  # that a superuser created before, with tables that are not the login's.
+  ext_dst; pg_q $IT_NAME-pg-dst postgres "ALTER ROLE it_ext_app CREATEDB" >/dev/null
+  local app=("$WORK/dbdr" restore -e=postgres -un=it_ext_app -pn="$PG_DST" --tls=disable -s="$w/x.sql" -d="$w/x.zip" --no-owner)
+  "${app[@]}" 2>"$w/a.err" || { cat "$w/a.err" >&2; return 1; }
+  expect_eq "pg-extension (not a superuser, rows)" "$got" "$(ext_rows $IT_NAME-pg-dst)"
+  ext_dst; pg_q $IT_NAME-pg-dst postgres "CREATE DATABASE it_ext OWNER it_ext_app" >/dev/null
+  pg_q $IT_NAME-pg-dst it_ext "CREATE EXTENSION it_ext; GRANT USAGE ON SCHEMA tiny TO it_ext_app; GRANT ALL ON ALL TABLES IN SCHEMA tiny TO it_ext_app; SET session_replication_role = replica; ALTER TABLE tiny.allcfg DISABLE TRIGGER keep; TRUNCATE tiny.allcfg, tiny.sub" >/dev/null
+  # Only the owner of a table may let another inherit from it.
+  dbdr_pg_src -db=it_ext --only=data -fmt=native --exclude-table=heir --schema-output="$w/h.sql" -o="$w/h.zip"
+  "${app[@]:0:6}" -s="$w/h.sql" -d="$w/h.zip" --no-owner 2>"$w/a.err" || { cat "$w/a.err" >&2; return 1; }
+  # The server says of the last one only that it did nothing.
+  for c in "and the restore goes on: SELECT pg_catalog.setval('\"tiny\".\"sq\"', 41, true)" "and the restore goes on: GRANT USAGE ON SEQUENCE \"tiny\".\"sq\" TO" "or not all of it: GRANT USAGE ON SCHEMA \"tiny\" TO"; do
+    grep -qF "warning: not applied, $c" "$w/a.err" || { echo "FAIL pg-extension: no warning about $c" >&2; cat "$w/a.err" >&2; return 1; }
+  done
+  expect_eq "pg-extension (not a superuser, not its extension, rows)" "${got/ (9,heir)/}" "$(ext_rows $IT_NAME-pg-dst)"
+
+  # Portable: every table with all rows, into both engines.
+  dbdr_pg_src -db=it_ext --only=data -fmt=portable --schema-output="$w/p.dbschema" -o="$w/p.dbdata" 2>"$w/p.err"
+  grep -q 'plain" belongs to extension it_ext' "$w/p.err"
+  ext_dst; restore_pg_dst -s="$w/p.dbschema" -d="$w/p.dbdata"
+  want="4 3 2 2"
+  expect_eq "pg-extension (portable into PostgreSQL)" "$want" "$(pg_q $IT_NAME-pg-dst it_ext "SELECT (SELECT count(*) FROM tiny.config) || ' ' || (SELECT count(*) FROM tiny.allcfg) || ' ' || (SELECT count(*) FROM tiny.sub) || ' ' || (SELECT count(*) FROM tiny.plain)")"
+  ch_q $IT_NAME-ch-dst "DROP DATABASE IF EXISTS it_ext SYNC"; restore_ch_dst -s="$w/p.dbschema" -d="$w/p.dbdata"
+  expect_eq "pg-extension (portable into ClickHouse)" "$want" "$(ch_q $IT_NAME-ch-dst "SELECT (SELECT count() FROM it_ext.config) || ' ' || (SELECT count() FROM it_ext.allcfg) || ' ' || (SELECT count() FROM it_ext.sub) || ' ' || (SELECT count() FROM it_ext.plain)")"
+  ch_q $IT_NAME-ch-dst "DROP DATABASE it_ext SYNC"
+  ext_dst; pg_q $IT_NAME-pg-dst postgres "CREATE DATABASE it_ext" >/dev/null; pg_q $IT_NAME-pg-dst it_ext "CREATE EXTENSION it_ext" >/dev/null
+  rc_is "pg-extension (portable, the extension is there)" 4 "leave the table out with --exclude-table" restore_pg_dst -s="$w/p.dbschema" -d="$w/p.dbdata"
+
+  # A dump by the older dbdr has the extension's tables, with all rows. It is
+  # restored with --resume: each run gets past one table that is there.
+  if [ -n "${IT_OLD_DBDR:-}" ]; then
+    "$IT_OLD_DBDR" -e=postgres -un=postgres -pn="$PG_SRC" --tls=disable -db=it_ext --only=data -fmt=native --schema-output="$w/old.sql" -o="$w/old.zip" 2>/dev/null
+    ext_dst; local n=0 rc out
+    while n=$((n + 1)); do
+      rc=0; out="$(restore_pg_dst -s="$w/old.sql" -d="$w/old.zip" --resume="$w/old.state" 2>&1)" || rc=$?
+      if [ $rc = 0 ] || [ $n = 40 ]; then break; fi
+      if [ $rc = 4 ] && [[ "$out" == *"TRUNCATE it if"* ]]; then
+        pg_q $IT_NAME-pg-dst it_ext "TRUNCATE tiny.config, tiny.allcfg, tiny.sub, tiny.plain CASCADE" >/dev/null
+      elif [[ "$out" != *"already exists"* ]]; then echo "$out" | tail -4 >&2; break; fi
+    done
+    [ $rc = 0 ] || { echo "FAIL pg-extension: the older dump was not restored in $n runs" >&2; echo "$out" | tail -4 >&2; return 1; }
+    echo "ok   pg-extension (a dump by the older dbdr, in $n runs)"
+    expect_eq "pg-extension (a dump by the older dbdr, rows)" "$(ext_rows $IT_NAME-pg-src)" "$(ext_rows $IT_NAME-pg-dst)"
+  else echo "skip pg-extension (an older dbdr, IT_OLD_DBDR): not given"; fi
+  pg_done it_ext it_ext_app it_ext_reader
 }
 
 # ---------------------------------------------------------------- main

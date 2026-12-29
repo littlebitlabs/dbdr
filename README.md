@@ -446,6 +446,9 @@ of a portable dump reads it to notice a file that is missing.
   object a schema dump does not write (see Known limitations), and on
   ClickHouse what is
   [detached, or in a table that cannot be read](#what-a-clickhouse-dump-leaves-out).
+- **`extension_rows`** is on a Postgres table that an extension makes: the
+  condition by which the extension says which rows are yours, empty for all
+  of them. `rows` and `checksum` are of those rows.
 - **`--manifest-checksums`** adds a checksum of each table's content,
   computed by the server: one more read of each table. On Postgres it is
   computed inside the dump's snapshot, so it is of exactly the rows in
@@ -1230,6 +1233,26 @@ arguments for its full flag reference.
   extra column gets that column's default, and restore says so. An
   archive from a dbdr older than v0.15.1 has no list and loads by
   position.
+- **Postgres: rows in the tables of an extension.** `CREATE EXTENSION` makes
+  the tables of an extension, and may put rows into them. The dump holds the
+  rows that are yours, as the extension marks them
+  (`pg_extension_config_dump`), and a restore leaves the extension's own
+  where they are. Rows that are marked as yours and that the extension comes
+  with are replaced by the dump's if this restore creates the extension. If
+  it was there before and its table holds such rows, the restore refuses
+  (exit 4) and says what to do. It refuses too if the destination's version
+  of the extension marks other rows than the source's; `dbdr verify` compares
+  the marked rows only. A sequence value or a privilege on an extension's
+  object that the server refuses is printed as a warning, and the restore
+  goes on. (v0.24.1, [bug 0032](docs/bugs/0032-extension-objects-design.md).)
+- **Postgres: an older dump of a database with extensions.** A schema file
+  from before v0.24.1 creates the tables and views of an extension a second
+  time, and stops with `already exists`. It can be restored as it is, with
+  `--resume`: repeat the same `dbdr restore --schema=... --data=...
+  --resume=<state file>`, and each run gets past one object that is there.
+  When it says that a table of an extension already holds rows, `TRUNCATE`
+  that table, since the old dump has all its rows, and repeat. Or take a new
+  dump, if the source is still there.
 - **Materialized views are off while their targets load** (see
   [Views during a restore](#views-during-a-restore)).
 
@@ -1956,8 +1979,7 @@ by hand is 24.8.
     operator, and range types with a canonical function;
   - foreign-data wrappers, foreign servers, user mappings and foreign
     tables;
-  - default privileges (`ALTER DEFAULT PRIVILEGES`), and privileges you gave
-    on an extension's own objects;
+  - default privileges (`ALTER DEFAULT PRIVILEGES`);
   - subscriptions and security labels;
   - which tablespace a table or index is in: a tablespace is part of the
     server, and one that is missing would stop the restore;
@@ -1984,6 +2006,26 @@ by hand is 24.8.
   the columns of a table made with `INHERITS` came from its parent: they are
   its own after the restore, so a later `DROP COLUMN` on the parent leaves
   them.
+- **Postgres: extensions.** The schema file has `CREATE EXTENSION`, and what
+  you changed on the extension's objects as far as it can be told from the
+  extension's own work: privileges, the values of the sequences it marks for
+  a dump, and triggers with a function of yours. The rest:
+  - An index, constraint, column, policy, rule, comment, option or statistics
+    target that you added to an extension's table is not written and **not**
+    reported: the catalogs do not say who made it. `pg_dump` has the same
+    limit. If you added a column to a table whose rows are dumped, the restore
+    stops at that table and names the column.
+  - Whatever you added to an extension with `ALTER EXTENSION ... ADD` is the
+    extension's from then on, a table with its rows as well as a view or a
+    function. It is not written. `pg_dump` does the same.
+  - `CREATE EXTENSION` names no version, as in `pg_dump`: the destination gets
+    its own default version. Create the extension first to have another.
+  - Rows in a table that the extension does not mark for a dump, and marked
+    tables' rows that are the extension's own, even if you changed them, are
+    not in a native dump. The dump names each such table. They are not a
+    failure for `--strict-schema`. A portable dump has every row of every
+    table, and no extension: if the destination is to have the extension,
+    leave its tables out with `--exclude-table`.
 - **Postgres: encoding and locale of the database.** The restore creates the
   database with the server's default. The schema file has the source's, and
   `dbdr restore` and its `--dry-run` say so if the two differ: text can then
