@@ -23,7 +23,10 @@ func (d *Dumper) EmptyTable(ctx context.Context, cfg *config.Config, database, t
 	if err != nil {
 		return err
 	}
-	schema, name := splitTableName(table)
+	schema, name, err := tableOf(ctx, conn, table)
+	if err != nil {
+		return err
+	}
 	target := quoteIdent(schema) + "." + quoteIdent(name)
 	var relkind string
 	if err := conn.QueryRow(ctx, `SELECT c.relkind::text FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace

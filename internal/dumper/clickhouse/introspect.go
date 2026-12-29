@@ -100,12 +100,15 @@ func addStatementDependencies(entities []*entity) {
 	}
 }
 
+// quotedName matches a name in backticks, with whatever is escaped in it.
+const quotedName = "`(?:[^`\\\\]|\\\\(?s:.)|``)+`"
+
 var (
 	distributedEngineRe = regexp.MustCompile(`(?i)Distributed\(\s*'[^']*'\s*,\s*'([^']*)'\s*,\s*'([^']*)'`)
 	dictSourceTableRe   = regexp.MustCompile(`(?i)TABLE\s+'([^']+)'`)
 	dictSourceDBRe      = regexp.MustCompile(`(?i)\bDB\s+'([^']+)'`)
 
-	fromJoinRefRe = regexp.MustCompile("(?i)\\b(?:FROM|JOIN)\\s+(`[^`]+`|\\w+)(?:\\.(`[^`]+`|\\w+))?")
+	fromJoinRefRe = regexp.MustCompile("(?i)\\b(?:FROM|JOIN)\\s+(" + quotedName + "|\\w+)(?:\\.(" + quotedName + "|\\w+))?")
 	asSelectRe    = regexp.MustCompile(`(?i)\bAS\s+SELECT\b`)
 )
 
@@ -159,10 +162,10 @@ func selectSourceRefs(e *entity) []string {
 // (first, second) captured from DDL text, returning the table name if it
 // belongs to database, or "" otherwise.
 func resolveQualifiedName(database, first, second string) string {
-	first = unquoteIdent(first)
+	first = UnquoteIdent(first)
 	if second != "" {
 		db := first
-		table := unquoteIdent(second)
+		table := UnquoteIdent(second)
 		if db != database {
 			return ""
 		}
@@ -171,10 +174,12 @@ func resolveQualifiedName(database, first, second string) string {
 	return first
 }
 
-func unquoteIdent(s string) string {
+// UnquoteIdent is the name that s, taken from a statement, stands for.
+func UnquoteIdent(s string) string {
 	s = strings.TrimSpace(s)
-	if len(s) >= 2 && s[0] == '`' && s[len(s)-1] == '`' {
-		return strings.ReplaceAll(s[1:len(s)-1], "``", "`")
+	r := &clauseReader{rest: s}
+	if name, ok := r.quoted('`'); ok && r.rest == "" {
+		return name
 	}
 	return s
 }

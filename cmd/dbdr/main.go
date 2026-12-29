@@ -19,6 +19,7 @@ import (
 	"github.com/littlebitlabs/dbdr/internal/exitcode"
 	"github.com/littlebitlabs/dbdr/internal/formatver"
 	"github.com/littlebitlabs/dbdr/internal/report"
+	"github.com/littlebitlabs/dbdr/internal/safe"
 	"github.com/littlebitlabs/dbdr/internal/store"
 
 	_ "github.com/littlebitlabs/dbdr/internal/dumper/clickhouse"
@@ -36,12 +37,12 @@ func main() {
 		os.Exit(0)
 	}
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "dbdr: %v\n", err)
+		fmt.Fprintf(safe.Stderr, "dbdr: %v\n", err)
 	}
 	code := exitcode.Code(exitcode.Of(err))
 	if path := resultPathFromArgs(args); path != "" {
 		if werr := writeResult(path, buildResult(args, started, time.Now(), err)); werr != nil {
-			fmt.Fprintf(os.Stderr, "dbdr: %v\n", werr)
+			fmt.Fprintf(safe.Stderr, "dbdr: %v\n", werr)
 			if code == 0 {
 				code = exitcode.Code(exitcode.Other)
 			}
@@ -94,7 +95,7 @@ func run(args []string) (err error) {
 		}
 	}()
 
-	fmt.Fprintf(os.Stderr, "connecting to %s at %s:%d as %q...\n", cfg.DatabaseType, cfg.Hostname, cfg.Port, cfg.Username)
+	fmt.Fprintf(safe.Stderr, "connecting to %s at %s:%d as %q...\n", cfg.DatabaseType, cfg.Hostname, cfg.Port, cfg.Username)
 	if err := d.Connect(ctx, cfg); err != nil {
 		return exitcode.Wrap(exitcode.Connect, err)
 	}
@@ -109,7 +110,7 @@ func run(args []string) (err error) {
 			return fmt.Errorf("--database=all: no databases found on the server")
 		}
 		cfg.Databases = names
-		fmt.Fprintf(os.Stderr, "--database=all resolved to %d database(s): %s\n", len(names), strings.Join(names, ", "))
+		fmt.Fprintf(safe.Stderr, "--database=all resolved to %d database(s): %s\n", len(names), strings.Join(names, ", "))
 	}
 
 	// The record of this run, written beside its files as the manifest
@@ -146,10 +147,10 @@ func run(args []string) (err error) {
 		rep.StartDatabase(dbName)
 	}
 	if rep.Base != nil {
-		fmt.Fprintf(os.Stderr, "making an increment on top of %s\n", cfg.BaseFile)
+		fmt.Fprintf(safe.Stderr, "making an increment on top of %s\n", cfg.BaseFile)
 	}
 	if rep.Encryption != nil {
-		fmt.Fprintf(os.Stderr, "encrypting to key %s\n", strings.Join(rep.Encryption.KeyIDs, ", "))
+		fmt.Fprintf(safe.Stderr, "encrypting to key %s\n", strings.Join(rep.Encryption.KeyIDs, ", "))
 	}
 	if cfg.ResumeFile != "" {
 		if rep, err = resumeDump(ctx, cfg, d, rep); err != nil {
@@ -177,10 +178,10 @@ func run(args []string) (err error) {
 		return err
 	}
 	outcome.manifest = manifestPath
-	fmt.Fprintf(os.Stderr, "manifest -> %s\n", manifestPath)
+	fmt.Fprintf(safe.Stderr, "manifest -> %s\n", manifestPath)
 	if cfg.Resume != nil {
 		cfg.Resume.Succeed()
-		warnNotOneMoment(os.Stderr, rep)
+		warnNotOneMoment(safe.Stderr, rep)
 	}
 	return nil
 }
@@ -285,6 +286,9 @@ func dumpNative(ctx context.Context, d dumper.Dumper, cfg *config.Config) error 
 
 	base := ensureExt(cfg.Output, ".zip")
 
+	if err := checkEntryNames(cfg); err != nil {
+		return err
+	}
 	for _, dbName := range cfg.Databases {
 		if skipFinished(cfg, dbName) {
 			continue
@@ -305,17 +309,17 @@ func dumpNative(ctx context.Context, d dumper.Dumper, cfg *config.Config) error 
 			return err
 		}
 
-		fmt.Fprintf(os.Stderr, "dumping database %q (native) -> %s...", dbName, zipPath)
+		fmt.Fprintf(safe.Stderr, "dumping database %q (native) -> %s...", dbName, zipPath)
 		dbStart := time.Now()
 
 		entries, err := d.DumpNative(ctx, zipPath, cfg)
 		if err != nil {
-			fmt.Fprintln(os.Stderr)
+			fmt.Fprintln(safe.Stderr)
 			return fmt.Errorf("database %q: %w", dbName, err)
 		}
 
 		totalEntries += len(entries)
-		fmt.Fprintf(os.Stderr, " %d table(s) in %s\n", len(entries), time.Since(dbStart).Round(time.Millisecond))
+		fmt.Fprintf(safe.Stderr, " %d table(s) in %s\n", len(entries), time.Since(dbStart).Round(time.Millisecond))
 		if wrote(cfg, zipPath) {
 			cfg.Report.AddFile(zipPath)
 		}
@@ -327,7 +331,7 @@ func dumpNative(ctx context.Context, d dumper.Dumper, cfg *config.Config) error 
 		}
 	}
 
-	fmt.Fprintf(os.Stderr, "done in %s (%d table(s) total)\n", time.Since(overallStart).Round(time.Millisecond), totalEntries)
+	fmt.Fprintf(safe.Stderr, "done in %s (%d table(s) total)\n", time.Since(overallStart).Round(time.Millisecond), totalEntries)
 	return nil
 }
 
@@ -353,7 +357,7 @@ func dumpSchemaBeside(ctx context.Context, d dumper.Dumper, cfg *config.Config, 
 	}
 	bw := bufio.NewWriter(wc)
 
-	fmt.Fprintf(os.Stderr, "dumping database %q (schema) -> %s...", dbName, actualPath)
+	fmt.Fprintf(safe.Stderr, "dumping database %q (schema) -> %s...", dbName, actualPath)
 	start := time.Now()
 	var dumpErr error
 	if cfg.Format == config.FormatPortable {
@@ -367,14 +371,14 @@ func dumpSchemaBeside(ctx context.Context, d dumper.Dumper, cfg *config.Config, 
 	discardOnFailure(actualPath, dumpErr, flushErr, closeErr)
 	switch {
 	case dumpErr != nil:
-		fmt.Fprintln(os.Stderr)
+		fmt.Fprintln(safe.Stderr)
 		return fmt.Errorf("database %q: %w", dbName, dumpErr)
 	case flushErr != nil:
 		return fmt.Errorf("flush schema file for database %q: %w", dbName, flushErr)
 	case closeErr != nil:
 		return fmt.Errorf("finalize schema file for database %q: %w", dbName, closeErr)
 	}
-	fmt.Fprintf(os.Stderr, " done in %s\n", time.Since(start).Round(time.Millisecond))
+	fmt.Fprintf(safe.Stderr, " done in %s\n", time.Since(start).Round(time.Millisecond))
 	cfg.Report.AddFile(actualPath)
 	return nil
 }
@@ -385,7 +389,19 @@ func listDatabases(ctx context.Context, d dumper.Dumper) error {
 		return err
 	}
 	for _, name := range names {
-		fmt.Println(name)
+		fmt.Fprintln(safe.Stdout, safe.Line(name))
+	}
+	return nil
+}
+
+// checkEntryNames refuses a native dump of a database with a "/" in its
+// name. An archive names its entries <database>/<table>.native, and a
+// restore would take what is before the first "/" for the database.
+func checkEntryNames(cfg *config.Config) error {
+	for _, name := range cfg.Databases {
+		if strings.Contains(name, "/") {
+			return exitcode.Wrap(exitcode.Refused, fmt.Errorf("database %q has a \"/\" in its name, which a native archive cannot hold. Nothing was written. Dump it with --format=portable, or ClickHouse also with --format=sql", name))
+		}
 	}
 	return nil
 }
@@ -422,7 +438,7 @@ func dumpPortableSchema(ctx context.Context, d dumper.Dumper, cfg *config.Config
 		}
 		bw := bufio.NewWriter(wc)
 
-		fmt.Fprintf(os.Stderr, "dumping database %q (portable) -> %s...", dbName, actualPath)
+		fmt.Fprintf(safe.Stderr, "dumping database %q (portable) -> %s...", dbName, actualPath)
 		dbStart := time.Now()
 
 		dumpErr := d.DumpPortableSchema(ctx, bw, cfg)
@@ -431,7 +447,7 @@ func dumpPortableSchema(ctx context.Context, d dumper.Dumper, cfg *config.Config
 		discardOnFailure(actualPath, dumpErr, flushErr, closeErr)
 
 		if dumpErr != nil {
-			fmt.Fprintln(os.Stderr)
+			fmt.Fprintln(safe.Stderr)
 			return fmt.Errorf("database %q: %w", dbName, dumpErr)
 		}
 		if flushErr != nil {
@@ -441,14 +457,14 @@ func dumpPortableSchema(ctx context.Context, d dumper.Dumper, cfg *config.Config
 			return fmt.Errorf("finalize output file for database %q: %w", dbName, closeErr)
 		}
 
-		fmt.Fprintf(os.Stderr, " done in %s\n", time.Since(dbStart).Round(time.Millisecond))
+		fmt.Fprintf(safe.Stderr, " done in %s\n", time.Since(dbStart).Round(time.Millisecond))
 		cfg.Report.AddFile(actualPath)
 		if err := profileTables(ctx, d, cfg); err != nil {
 			return err
 		}
 	}
 
-	fmt.Fprintf(os.Stderr, "done in %s\n", time.Since(overallStart).Round(time.Millisecond))
+	fmt.Fprintf(safe.Stderr, "done in %s\n", time.Since(overallStart).Round(time.Millisecond))
 	return nil
 }
 
@@ -482,7 +498,7 @@ func dumpPortableData(ctx context.Context, d dumper.Dumper, cfg *config.Config) 
 			return err
 		}
 
-		fmt.Fprintf(os.Stderr, "dumping database %q (portable) -> %s...\n", dbName, path)
+		fmt.Fprintf(safe.Stderr, "dumping database %q (portable) -> %s...\n", dbName, path)
 		dbStart := time.Now()
 
 		written, err := d.DumpPortableData(ctx, path, cfg)
@@ -491,7 +507,7 @@ func dumpPortableData(ctx context.Context, d dumper.Dumper, cfg *config.Config) 
 		}
 
 		totalFiles += len(written)
-		fmt.Fprintf(os.Stderr, "  %d file(s) in %s\n", len(written), time.Since(dbStart).Round(time.Millisecond))
+		fmt.Fprintf(safe.Stderr, "  %d file(s) in %s\n", len(written), time.Since(dbStart).Round(time.Millisecond))
 		for _, w := range written {
 			cfg.Report.AddFile(w)
 		}
@@ -503,7 +519,7 @@ func dumpPortableData(ctx context.Context, d dumper.Dumper, cfg *config.Config) 
 		}
 	}
 
-	fmt.Fprintf(os.Stderr, "done in %s (%d file(s) total)\n", time.Since(overallStart).Round(time.Millisecond), totalFiles)
+	fmt.Fprintf(safe.Stderr, "done in %s (%d file(s) total)\n", time.Since(overallStart).Round(time.Millisecond), totalFiles)
 	return nil
 }
 
@@ -516,12 +532,12 @@ func dumpCombined(ctx context.Context, d dumper.Dumper, cfg *config.Config) erro
 	}
 	bw := bufio.NewWriter(wc)
 
-	fmt.Fprintf(os.Stderr, "dumping database %q -> %s...", cfg.Databases[0], actualPath)
+	fmt.Fprintf(safe.Stderr, "dumping database %q -> %s...", cfg.Databases[0], actualPath)
 	dbStart := time.Now()
 	cfg.Database = cfg.Databases[0]
 	dumpErr := d.Dump(ctx, bw, cfg)
 	if dumpErr != nil {
-		fmt.Fprintln(os.Stderr)
+		fmt.Fprintln(safe.Stderr)
 	}
 
 	flushErr := bw.Flush()
@@ -538,7 +554,7 @@ func dumpCombined(ctx context.Context, d dumper.Dumper, cfg *config.Config) erro
 		return fmt.Errorf("finalize output file: %w", closeErr)
 	}
 
-	fmt.Fprintf(os.Stderr, " done in %s\n", time.Since(dbStart).Round(time.Millisecond))
+	fmt.Fprintf(safe.Stderr, " done in %s\n", time.Since(dbStart).Round(time.Millisecond))
 	cfg.Report.AddFile(actualPath)
 	return profileTables(ctx, d, cfg)
 }
@@ -557,7 +573,7 @@ func dumpSplit(ctx context.Context, d dumper.Dumper, cfg *config.Config) error {
 		}
 		bw := bufio.NewWriter(wc)
 
-		fmt.Fprintf(os.Stderr, "dumping database %q -> %s...", dbName, actualPath)
+		fmt.Fprintf(safe.Stderr, "dumping database %q -> %s...", dbName, actualPath)
 		dbStart := time.Now()
 		dumpErr := d.Dump(ctx, bw, cfg)
 		flushErr := bw.Flush()
@@ -565,26 +581,26 @@ func dumpSplit(ctx context.Context, d dumper.Dumper, cfg *config.Config) error {
 		discardOnFailure(actualPath, dumpErr, flushErr, closeErr)
 
 		if dumpErr != nil {
-			fmt.Fprintln(os.Stderr)
+			fmt.Fprintln(safe.Stderr)
 			return fmt.Errorf("database %q: %w", dbName, dumpErr)
 		}
 		if flushErr != nil {
-			fmt.Fprintln(os.Stderr)
+			fmt.Fprintln(safe.Stderr)
 			return fmt.Errorf("flush output file for database %q: %w", dbName, flushErr)
 		}
 		if closeErr != nil {
-			fmt.Fprintln(os.Stderr)
+			fmt.Fprintln(safe.Stderr)
 			return fmt.Errorf("finalize output file for database %q: %w", dbName, closeErr)
 		}
 
-		fmt.Fprintf(os.Stderr, " done in %s\n", time.Since(dbStart).Round(time.Millisecond))
+		fmt.Fprintf(safe.Stderr, " done in %s\n", time.Since(dbStart).Round(time.Millisecond))
 		cfg.Report.AddFile(actualPath)
 		if err := profileTables(ctx, d, cfg); err != nil {
 			return err
 		}
 	}
 
-	fmt.Fprintf(os.Stderr, "done in %s\n", time.Since(overallStart).Round(time.Millisecond))
+	fmt.Fprintf(safe.Stderr, "done in %s\n", time.Since(overallStart).Round(time.Millisecond))
 	return nil
 }
 
@@ -597,7 +613,7 @@ func discardOnFailure(path string, errs ...error) {
 	for _, err := range errs {
 		if err != nil {
 			if rmErr := store.Remove(path); rmErr != nil {
-				fmt.Fprintf(os.Stderr, "warning: could not remove incomplete output %s: %v\n", path, rmErr)
+				fmt.Fprintf(safe.Stderr, "warning: could not remove incomplete output %s: %v\n", path, rmErr)
 			}
 			return
 		}

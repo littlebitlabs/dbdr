@@ -11,21 +11,23 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"os"
 	"reflect"
 	"regexp"
 	"sort"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/ClickHouse/clickhouse-go/v2/lib/driver"
 	"github.com/shopspring/decimal"
 
 	"github.com/littlebitlabs/dbdr/internal/compress"
 	"github.com/littlebitlabs/dbdr/internal/config"
+	"github.com/littlebitlabs/dbdr/internal/exitcode"
 	"github.com/littlebitlabs/dbdr/internal/formatver"
 	"github.com/littlebitlabs/dbdr/internal/portable"
 	"github.com/littlebitlabs/dbdr/internal/resume"
+	"github.com/littlebitlabs/dbdr/internal/safe"
 	"github.com/littlebitlabs/dbdr/internal/schema"
 )
 
@@ -93,14 +95,14 @@ func portableTables(ctx context.Context, d *Dumper, cfg *config.Config) ([]*enti
 				if e.MVTarget != "" {
 					where = "its data is in the table it writes to, " + e.MVTarget
 				}
-				fmt.Fprintf(os.Stderr, "warning: %s.%s (%s) has no portable equivalent, not included -- %s\n", e.Database, e.Name, e.Engine, where)
+				fmt.Fprintf(safe.Stderr, "warning: %s.%s (%s) has no portable equivalent, not included -- %s\n", e.Database, e.Name, e.Engine, where)
 			}
 			continue
 		}
 		tables = append(tables, e)
 	}
 	if !cfg.SchemaOnly {
-		leaveElsewhere(os.Stderr, entities, cfg)
+		leaveElsewhere(safe.Stderr, entities, cfg)
 	}
 	sort.Slice(tables, func(i, j int) bool { return tables[i].Name < tables[j].Name }) // no real inter-table dependencies exist among plain ClickHouse tables (no FKs)
 	return tables, nil
@@ -119,7 +121,7 @@ func toSchemaTables(tables []*entity, columnsByTable map[string][]chColumn) []sc
 		for _, c := range columnsByTable[e.Name] {
 			t, nullable, ok := schema.ParseCHType(c.Type)
 			if !ok {
-				fmt.Fprintf(os.Stderr, "warning: %s.%s: column %q has type %q with no recognized neutral equivalent, mapped to string\n", e.Database, e.Name, c.Name, c.Type)
+				fmt.Fprintf(safe.Stderr, "warning: %s.%s: column %q has type %q with no recognized neutral equivalent, mapped to string\n", e.Database, e.Name, c.Name, c.Type)
 				t, nullable = schema.Type{Kind: schema.KindString}, true
 			}
 			userComment, origin, hasMarker := schema.DecodeComment(c.Comment)
@@ -154,6 +156,23 @@ func toSchemaTables(tables []*entity, columnsByTable map[string][]chColumn) []sc
 	return out
 }
 
+// checkUTF8 refuses names that the portable schema, which is JSON, would
+// change: two of them could become the same one.
+func checkUTF8(tables []schema.Table) error {
+	for _, t := range tables {
+		names := []string{t.Name}
+		for _, c := range t.Columns {
+			names = append(names, c.Name)
+		}
+		for _, n := range names {
+			if !utf8.ValidString(n) {
+				return exitcode.Wrap(exitcode.Refused, fmt.Errorf("table %q: the name %q is not UTF-8, which the portable format cannot hold. Nothing was written. Use --exclude-table, or --format=native or sql", t.Name, n))
+			}
+		}
+	}
+	return nil
+}
+
 // DumpPortableSchema writes cfg.Database's schema as engine-neutral JSON.
 func (d *Dumper) DumpPortableSchema(ctx context.Context, w io.Writer, cfg *config.Config) error {
 	if d.conn == nil {
@@ -169,6 +188,9 @@ func (d *Dumper) DumpPortableSchema(ctx context.Context, w io.Writer, cfg *confi
 	}
 
 	schemaTables := toSchemaTables(tables, columnsByTable)
+	if err := checkUTF8(schemaTables); err != nil {
+		return err
+	}
 	version := portable.VersionFor(schemaTables)
 	cfg.Report.NeedsVersion(version)
 	db := schema.Database{FormatVersion: version, DbdrVersion: formatver.Writer,
@@ -201,6 +223,9 @@ func (d *Dumper) DumpPortableData(ctx context.Context, outputBase string, cfg *c
 		return nil, fmt.Errorf("clickhouse: introspect columns: %w", err)
 	}
 	schemaTables := toSchemaTables(tables, columnsByTable)
+	if err := checkUTF8(schemaTables); err != nil {
+		return nil, err
+	}
 
 	if err := cfg.Resume.CheckTables(cfg.Database, shapes(tables)); err != nil {
 		return nil, err
@@ -236,7 +261,7 @@ func (d *Dumper) DumpPortableData(ctx context.Context, outputBase string, cfg *c
 		if own != "" {
 			own = " -> " + own
 		}
-		fmt.Fprintf(os.Stderr, "  %s.%s: %d row(s)%s\n", e.Database, e.Name, n, own)
+		fmt.Fprintf(safe.Stderr, "  %s.%s: %d row(s)%s\n", e.Database, e.Name, n, own)
 		return nil
 	}
 
@@ -524,11 +549,6 @@ func (d *Dumper) ApplyPortableSchema(ctx context.Context, cfg *config.Config, db
 	return nil
 }
 
-// quoteLiteralCH quotes s as a ClickHouse single-quoted string literal.
-func quoteLiteralCH(s string) string {
-	return "'" + strings.ReplaceAll(s, "'", "\\'") + "'"
-}
-
 func renderCreateTable(database string, t schema.Table) string {
 	nullable := make(map[string]bool, len(t.Columns))
 	var lines []string
@@ -543,7 +563,7 @@ func renderCreateTable(database string, t schema.Table) string {
 			if text, ok := schema.RenderDefault(c.Default); ok {
 				line += " DEFAULT " + text
 			} else {
-				fmt.Fprintf(os.Stderr, "warning: %s.%s: column %q's DEFAULT %q has no portable equivalent, dropped\n", database, t.Name, c.Name, c.Default.Text)
+				fmt.Fprintf(safe.Stderr, "warning: %s.%s: column %q's DEFAULT %q has no portable equivalent, dropped\n", database, t.Name, c.Name, c.Default.Text)
 			}
 		}
 		// Always carries an origin-type marker (see schema.EncodeComment),
@@ -552,7 +572,7 @@ func renderCreateTable(database string, t schema.Table) string {
 		// passed through a lossy destination type, e.g. a UInt64 that
 		// became a Postgres numeric(20,0)) recover the exact original
 		// type instead of re-inferring a possibly different one.
-		line += " COMMENT " + quoteLiteralCH(schema.EncodeComment(c.Type, c.Comment))
+		line += " COMMENT " + quoteString(schema.EncodeComment(c.Type, c.Comment))
 		lines = append(lines, "    "+line)
 	}
 
@@ -583,6 +603,76 @@ func renderCreateTable(database string, t schema.Table) string {
 	return stmt
 }
 
+// plainName matches the names that the driver reads correctly in the text
+// of an INSERT. It looks for the column list with a pattern that knows
+// neither quotes nor escapes: given a column "a(b" it finds no list, and
+// the values go by position.
+var plainName = regexp.MustCompile(`^[A-Za-z0-9_]+$`)
+
+// portableInsert is the statement that a batch of rows is sent with. If
+// a column's name is not a plain one there is no column list in it
+// (byList is false), and the values go in the order of the columns that
+// the server answers with. A table's name that is not plain is written
+// with every other byte as an escape, which leaves the driver nothing to
+// take for a list, or for a VALUES or FORMAT of the statement.
+func portableInsert(database, table string, cols []schema.Column) (query string, byList bool) {
+	query = "INSERT INTO " + driverIdent(database) + "." + driverIdent(table)
+	names := make([]string, len(cols))
+	for i, c := range cols {
+		if !plainName.MatchString(c.Name) {
+			return query, false
+		}
+		names[i] = quoteIdent(c.Name)
+	}
+	return query + " (" + strings.Join(names, ", ") + ")", true
+}
+
+func driverIdent(name string) string {
+	if plainName.MatchString(name) {
+		return quoteIdent(name)
+	}
+	var b strings.Builder
+	for i := 0; i < len(name); i++ {
+		if plainName.MatchString(name[i : i+1]) {
+			b.WriteByte(name[i])
+		} else {
+			fmt.Fprintf(&b, `\x%02x`, name[i])
+		}
+	}
+	return "`" + b.String() + "`"
+}
+
+// matchColumns finds each column of a table among those of the file. The
+// two must be the same: without a column list the server expects a value
+// for every one.
+func matchColumns(there []string, cols []schema.Column) ([]int, error) {
+	at := map[string]int{}
+	for i, c := range cols {
+		at[c.Name] = i
+	}
+	from := make([]int, len(there))
+	var extra []string
+	for i, name := range there {
+		j, ok := at[name]
+		if !ok {
+			extra = append(extra, fmt.Sprintf("%q", name))
+		}
+		from[i] = j
+		delete(at, name)
+	}
+	var missing []string
+	for _, c := range cols {
+		if _, ok := at[c.Name]; ok {
+			missing = append(missing, fmt.Sprintf("%q", c.Name))
+		}
+	}
+	if len(extra)+len(missing) == 0 {
+		return from, nil
+	}
+	return nil, fmt.Errorf("a column's name has other characters than letters, digits and _, and then the table and the file must have the same columns; only the table has [%s], only the file has [%s]",
+		strings.Join(extra, ", "), strings.Join(missing, ", "))
+}
+
 // LoadPortableData reads the neutral binary row format and bulk-loads it
 // via clickhouse-go's native-protocol batch insert (not SQL text).
 func (d *Dumper) LoadPortableData(ctx context.Context, cfg *config.Config, r io.Reader) error {
@@ -608,7 +698,7 @@ func (d *Dumper) LoadPortableData(ctx context.Context, cfg *config.Config, r io.
 			if err := pr.SkipTable(cols); err != nil {
 				return fmt.Errorf("clickhouse: skip table %q: %w", name, err)
 			}
-			fmt.Fprintf(os.Stderr, "  %s: left out by --include-table/--exclude-table\n", name)
+			fmt.Fprintf(safe.Stderr, "  %s: left out by --include-table/--exclude-table\n", name)
 			continue
 		}
 
@@ -625,15 +715,25 @@ func (d *Dumper) LoadPortableData(ctx context.Context, cfg *config.Config, r io.
 			}
 		}
 
-		colNames := make([]string, len(cols))
-		for i, c := range cols {
-			colNames[i] = quoteIdent(c.Name)
-		}
-		insertQuery := fmt.Sprintf("INSERT INTO %s.%s (%s)", quoteIdent(cfg.Database), quoteIdent(name), strings.Join(colNames, ", "))
-
+		insertQuery, byList := portableInsert(cfg.Database, name, cols)
 		batch, err := d.conn.PrepareBatch(ctx, insertQuery)
 		if err != nil {
 			return fmt.Errorf("clickhouse: prepare batch for %s: %w", name, err)
+		}
+		// from[i] is the place in the file of the batch's column i.
+		from := make([]int, len(cols))
+		for i := range cols {
+			from[i] = i
+		}
+		if !byList {
+			var there []string
+			for _, c := range batch.Columns() {
+				there = append(there, c.Name())
+			}
+			if from, err = matchColumns(there, cols); err != nil {
+				_ = batch.Abort()
+				return exitcode.Wrap(exitcode.Refused, fmt.Errorf("clickhouse: load %s: %w. No row of it was loaded", name, err))
+			}
 		}
 
 		// batch.Append buffers every row in memory until Send -- fine for
@@ -655,11 +755,11 @@ func (d *Dumper) LoadPortableData(ctx context.Context, cfg *config.Config, r io.
 				break
 			}
 			converted := make([]any, len(values))
-			for i, v := range values {
-				converted[i], err = chGoValue(v, cols[i].Type)
+			for i, j := range from {
+				converted[i], err = chGoValue(values[j], cols[j].Type)
 				if err != nil {
 					_ = batch.Abort()
-					return fmt.Errorf("clickhouse: convert value for %s.%s: %w", name, cols[i].Name, err)
+					return fmt.Errorf("clickhouse: convert value for %s.%s: %w", name, cols[j].Name, err)
 				}
 			}
 			if err := batch.Append(converted...); err != nil {
@@ -682,7 +782,7 @@ func (d *Dumper) LoadPortableData(ctx context.Context, cfg *config.Config, r io.
 		if err := batch.Send(); err != nil {
 			return fmt.Errorf("clickhouse: send batch for %s: %w", name, err)
 		}
-		fmt.Fprintf(os.Stderr, "  %s.%s: %d row(s)\n", cfg.Database, name, rowCount)
+		fmt.Fprintf(safe.Stderr, "  %s.%s: %d row(s)\n", cfg.Database, name, rowCount)
 		cfg.Report.AddRows(cfg.Database, name, int64(rowCount), true)
 		if cfg.AfterTable != nil {
 			if err := cfg.AfterTable(ctx, name, int64(rowCount)); err != nil {
@@ -811,12 +911,12 @@ func orderKeyColumns(keyExprs []string, columns []string) []string {
 		}
 	}
 	for _, expr := range keyExprs {
-		if name := unquoteIdent(expr); known[name] {
+		if name := UnquoteIdent(expr); known[name] {
 			add(name)
 			continue
 		}
 		for _, ident := range identifierRe.FindAllString(expr, -1) {
-			add(unquoteIdent(ident))
+			add(UnquoteIdent(ident))
 		}
 	}
 	return out
@@ -826,4 +926,4 @@ func orderKeyColumns(keyExprs []string, columns []string) []string {
 // token in an expression that could name a column. Function names and
 // keywords match too, but are discarded by orderKeyColumns because they
 // aren't columns of the table.
-var identifierRe = regexp.MustCompile("`(?:[^`]|``)+`|[A-Za-z_][A-Za-z0-9_]*")
+var identifierRe = regexp.MustCompile(quotedName + "|[A-Za-z_][A-Za-z0-9_]*")

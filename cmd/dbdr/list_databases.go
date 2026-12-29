@@ -4,12 +4,12 @@ import (
 	"context"
 	"flag"
 	"fmt"
-	"os"
 	"strings"
 
 	"github.com/littlebitlabs/dbdr/internal/config"
 	"github.com/littlebitlabs/dbdr/internal/dumper"
 	"github.com/littlebitlabs/dbdr/internal/exitcode"
+	"github.com/littlebitlabs/dbdr/internal/safe"
 )
 
 // listDatabasesArgs holds the parsed flags for the `dbdr list-databases`
@@ -54,7 +54,7 @@ func runListDatabases(args []string) error {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	fmt.Fprintf(os.Stderr, "connecting to %s at %s:%d as %q...\n", la.DatabaseType, la.Hostname, la.Port, la.Username)
+	fmt.Fprintf(safe.Stderr, "connecting to %s at %s:%d as %q...\n", la.DatabaseType, la.Hostname, la.Port, la.Username)
 	if err := d.Connect(ctx, connCfg); err != nil {
 		return exitcode.Wrap(exitcode.Connect, err)
 	}
@@ -123,7 +123,7 @@ func parseListDatabasesArgs(args []string) (*listDatabasesArgs, error) {
 }
 
 func printListDatabasesUsage(fs *flag.FlagSet) {
-	fmt.Fprintf(os.Stderr, `dbdr list-databases - list databases available on a server and exit
+	fmt.Fprintf(safe.Stderr, `dbdr list-databases - list databases available on a server and exit
 (no dump is taken)
 
 Usage:

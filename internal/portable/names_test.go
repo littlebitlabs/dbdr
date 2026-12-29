@@ -11,7 +11,7 @@ import (
 func TestSectionNames(t *testing.T) {
 	const v = formatver.QualifiedNames
 	seen := map[string]schema.Table{}
-	parts := []string{"a", "b", "a_b", "b_c", "c", "a.b", "a%2Eb", "%", "%25", "p/q", `p\q`, ".", "T", "t", "é"}
+	parts := []string{"a", "b", "a_b", "b_c", "c", "a.b", "a%2Eb", "%", "%25", "p/q", `p\q`, ".", "T", "t", "é", "\x00", "%00", "../../x"}
 	for _, s := range append([]string{""}, parts...) {
 		for _, n := range parts {
 			in := schema.Table{Schema: s, Name: n}
@@ -57,6 +57,7 @@ func TestVersionFor(t *testing.T) {
 		{[]schema.Table{{Schema: "public", Name: "a"}, {Schema: "audit", Name: "b"}}, 3},
 		{[]schema.Table{{Schema: "public", Name: "a.b"}}, 3},
 		{[]schema.Table{{Schema: "public", Name: "a/b"}}, 3},
+		{[]schema.Table{{Name: "a\x00"}}, 3},
 		{[]schema.Table{{Name: "a"}, {Name: "a.b"}, {Name: "a%b"}}, 1},
 		{[]schema.Table{{Name: "a/b"}}, 3},
 	} {

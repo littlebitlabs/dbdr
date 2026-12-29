@@ -165,6 +165,14 @@ type Scratch struct { ... } // a temporary file sealed under a key only in memor
 `dumpFiles` (`cmd/dbdr/dumpfile.go`) opens every file of a dump, plain or
 encrypted, and calls `Verify` before it hands one out.
 
+## B.5b internal/safe
+
+```go
+func Line(s string) string        // on one line, for a comment that starts with --
+func FilePart(name string) string // a database's name as part of a file's name
+var Stderr, Stdout io.Writer      // for messages: control characters come out as \x1b
+```
+
 ## B.5b internal/store
 
 Where the files of a dump are kept: a local directory, or a bucket

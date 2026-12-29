@@ -338,7 +338,8 @@ introspected and dumped independently -- dependency ordering, the
 materialized-view handling below, and everything else in this document
 applies per database; nothing is shared or ordered *across* databases.
 Each database gets its own output file, named by inserting `_<database>`
-before the extension of `--output` (or the computed default).
+before the extension of `--output` (or the computed default). A `/` or `\`
+in the database's name is written `%2F` or `%5C` there.
 
 `-db=all` dumps every database on the server, resolved the same way as
 `dbdr list-databases` (so `system`/`information_schema`/`default` are
@@ -1292,7 +1293,7 @@ found and loaded, whether or not `--schema` is also given.
 If a PostgreSQL dump has a table outside `public`, every file name has the
 schema too: `<base>_audit.log.dbdata`, `<base>_public.orders.dbdata`. A
 `%`, `.`, `/` or `\` that is part of a name is written `%25`, `%2E`, `%2F`
-or `%5C`. Such a dump has [format version](#format-versions) 3. (Up to
+or `%5C`, and a NUL `%00`. Such a dump has [format version](#format-versions) 3. (Up to
 v0.21 the schema was left out, and of two large tables with the same name
 in two schemas only one was kept. Take such dumps again.)
 
@@ -1787,6 +1788,14 @@ by hand is 24.8.
   tablespaces, that a table is `UNLOGGED`, column collations,
   subscriptions and security labels, and the roles themselves. `pg_dump` and `pg_dumpall`
   write these.
+- **Names.** Table and column names may have any character, except that
+  these are refused (exit 4) before anything is written: a native dump of
+  a database with a `/` in its name (use another format); a portable dump
+  with a ClickHouse name that is not UTF-8; and a PostgreSQL database with
+  two tables that both read `a.b.c`, one with the dot in its schema's name.
+  If a column has other characters than letters, digits and `_`, a
+  portable restore into an existing ClickHouse table needs the same
+  columns in the table and in the file.
 - **Postgres: row-level security.** dbdr reads with `row_security = off`,
   so a table whose policies would filter the login's rows is refused,
   by name and before anything is written (exit 4), rather than dumped in

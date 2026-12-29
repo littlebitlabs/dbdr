@@ -10,7 +10,6 @@ import (
 	"net"
 	"net/http"
 	"net/url"
-	"os"
 	"reflect"
 	"regexp"
 	"strconv"
@@ -25,6 +24,7 @@ import (
 	"github.com/littlebitlabs/dbdr/internal/increment"
 	"github.com/littlebitlabs/dbdr/internal/report"
 	"github.com/littlebitlabs/dbdr/internal/resume"
+	"github.com/littlebitlabs/dbdr/internal/safe"
 )
 
 // maxNativeRanges bounds how many chunks a single table is split into,
@@ -71,8 +71,8 @@ func (d *Dumper) DumpNative(ctx context.Context, zipPath string, cfg *config.Con
 
 	ordered, _ := topoSort(entities)
 	mvTargets := mvTargetSet(ordered)
-	warnRebuiltByViews(os.Stderr, ordered, cfg.DumpMVData)
-	leaveElsewhere(os.Stderr, ordered, cfg)
+	warnRebuiltByViews(safe.Stderr, ordered, cfg.DumpMVData)
+	leaveElsewhere(safe.Stderr, ordered, cfg)
 
 	if err := cfg.Resume.CheckTables(cfg.Database, shapes(ordered)); err != nil {
 		return nil, err
@@ -258,7 +258,7 @@ func dumpEntityNative(ctx context.Context, d *Dumper, f *nativeFetcher, e *entit
 		return fetchRangeNative(ctx, f, e, filter, dst)
 	}
 
-	fmt.Fprintf(os.Stderr, "\n  %s.%s: computing %d range boundaries on %s...", e.Database, e.Name, numRanges-1, splitExpr)
+	fmt.Fprintf(safe.Stderr, "\n  %s.%s: computing %d range boundaries on %s...", e.Database, e.Name, numRanges-1, splitExpr)
 	start := time.Now()
 	boundaries, err := computeRangeBoundaries(ctx, d.conn, e, splitExpr, filter, numRanges)
 	if err != nil {
@@ -268,23 +268,23 @@ func dumpEntityNative(ctx context.Context, d *Dumper, f *nativeFetcher, e *entit
 			// unchunked fetch is always correct, just not chunked; the
 			// alternative (offset-sampling a huge table one row position
 			// at a time) is what caused the regression this replaced.
-			fmt.Fprintf(os.Stderr, " unsupported key type, falling back to a single unchunked fetch\n")
+			fmt.Fprintf(safe.Stderr, " unsupported key type, falling back to a single unchunked fetch\n")
 			return fetchRangeNative(ctx, f, e, filter, dst)
 		}
-		fmt.Fprintln(os.Stderr)
+		fmt.Fprintln(safe.Stderr)
 		return fmt.Errorf("compute range boundaries: %w", err)
 	}
-	fmt.Fprintf(os.Stderr, " done in %s\n", time.Since(start).Round(time.Millisecond))
+	fmt.Fprintf(safe.Stderr, " done in %s\n", time.Since(start).Round(time.Millisecond))
 
 	predicates := buildRangePredicates(splitExpr, boundaries)
 	for i, predicate := range predicates {
-		fmt.Fprintf(os.Stderr, "  %s.%s: range %d/%d...", e.Database, e.Name, i+1, len(predicates))
+		fmt.Fprintf(safe.Stderr, "  %s.%s: range %d/%d...", e.Database, e.Name, i+1, len(predicates))
 		rangeStart := time.Now()
 		if err := fetchRangeNative(ctx, f, e, both(filter, predicate), dst); err != nil {
-			fmt.Fprintln(os.Stderr)
+			fmt.Fprintln(safe.Stderr)
 			return err
 		}
-		fmt.Fprintf(os.Stderr, " done in %s\n", time.Since(rangeStart).Round(time.Millisecond))
+		fmt.Fprintf(safe.Stderr, " done in %s\n", time.Since(rangeStart).Round(time.Millisecond))
 	}
 	return nil
 }
@@ -519,7 +519,7 @@ func fetchRangeNative(ctx context.Context, f *nativeFetcher, e *entity, predicat
 		if backoff > 30*time.Second {
 			backoff = 30 * time.Second
 		}
-		fmt.Fprintf(os.Stderr, "\n  %s.%s: fetch attempt %d/%d failed (%v), retrying in %s...", e.Database, e.Name, attempt, maxAttempts, err, backoff)
+		fmt.Fprintf(safe.Stderr, "\n  %s.%s: fetch attempt %d/%d failed (%v), retrying in %s...", e.Database, e.Name, attempt, maxAttempts, err, backoff)
 		f.wait(backoff)
 	}
 	return lastErr
@@ -640,7 +640,7 @@ func httpFetchNativeOnce(ctx context.Context, f *nativeFetcher, database, query 
 		// Ask it to finish each query before answering instead: a
 		// failure then arrives as an error status.
 		f.waitEnd = true
-		fmt.Fprintf(os.Stderr, "\n  note: this server does not mark failed responses; using wait_end_of_query=1 for the rest of the dump\n")
+		fmt.Fprintf(safe.Stderr, "\n  note: this server does not mark failed responses; using wait_end_of_query=1 for the rest of the dump\n")
 		return true, nil
 	}
 

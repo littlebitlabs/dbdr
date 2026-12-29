@@ -20,12 +20,14 @@ import (
 
 	"github.com/littlebitlabs/dbdr/internal/config"
 	"github.com/littlebitlabs/dbdr/internal/dumper"
+	"github.com/littlebitlabs/dbdr/internal/dumper/clickhouse"
 	"github.com/littlebitlabs/dbdr/internal/envelope"
 	"github.com/littlebitlabs/dbdr/internal/exitcode"
 	"github.com/littlebitlabs/dbdr/internal/formatver"
 	"github.com/littlebitlabs/dbdr/internal/limit"
 	"github.com/littlebitlabs/dbdr/internal/portable"
 	"github.com/littlebitlabs/dbdr/internal/report"
+	"github.com/littlebitlabs/dbdr/internal/safe"
 	"github.com/littlebitlabs/dbdr/internal/schema"
 	"github.com/littlebitlabs/dbdr/internal/store"
 	"github.com/littlebitlabs/dbdr/internal/tablefilter"
@@ -200,7 +202,7 @@ func runRestore(args []string) (err error) {
 		}
 	}
 
-	fmt.Fprintf(os.Stderr, "connecting to %s at %s:%d as %q...\n", rargs.DatabaseType, rargs.Hostname, rargs.Port, rargs.Username)
+	fmt.Fprintf(safe.Stderr, "connecting to %s at %s:%d as %q...\n", rargs.DatabaseType, rargs.Hostname, rargs.Port, rargs.Username)
 	// Connect only has to prove the server is reachable with these
 	// credentials. The target database may not exist yet -- creating it is
 	// ApplyPortableSchema's (or a schema.sql's) job -- so connect without
@@ -280,12 +282,12 @@ func runRestore(args []string) (err error) {
 			if connCfg.Database == "" {
 				connCfg.Database = db.Name
 			}
-			fmt.Fprintf(os.Stderr, "applying portable schema from %s (database %q, %d table(s)) -> %s...\n", rargs.SchemaPath, db.Name, len(db.Tables), rargs.DatabaseType)
+			fmt.Fprintf(safe.Stderr, "applying portable schema from %s (database %q, %d table(s)) -> %s...\n", rargs.SchemaPath, db.Name, len(db.Tables), rargs.DatabaseType)
 			start := time.Now()
 			if err := d.ApplyPortableSchema(ctx, connCfg, db); err != nil {
 				return err
 			}
-			fmt.Fprintf(os.Stderr, "schema applied in %s\n", time.Since(start).Round(time.Millisecond))
+			fmt.Fprintf(safe.Stderr, "schema applied in %s\n", time.Since(start).Round(time.Millisecond))
 		} else {
 			if err := restoreSchema(ctx, d, connCfg, rargs.SchemaPath, before, len(after)); err != nil {
 				return err
@@ -371,7 +373,7 @@ func rolesError(schemaPath string, missing, notMember []string) error {
 // createDatabaseRE matches the CREATE DATABASE statement a dbdr schema
 // file starts with: the name in backticks (ClickHouse), double quotes
 // (Postgres) or bare.
-var createDatabaseRE = regexp.MustCompile("(?is)^CREATE\\s+DATABASE\\s+(?:IF\\s+NOT\\s+EXISTS\\s+)?(?:`((?:[^`]|``)+)`|\"((?:[^\"]|\"\")+)\"|([^\\s;]+))")
+var createDatabaseRE = regexp.MustCompile("(?is)^CREATE\\s+DATABASE\\s+(?:IF\\s+NOT\\s+EXISTS\\s+)?(?:(`(?:[^`\\\\]|\\\\.|``)+`)|\"((?:[^\"]|\"\")+)\"|([^\\s;]+))")
 
 // schemaDatabase returns the database a same-engine schema file creates.
 func schemaDatabase(stmts []string) (string, bool) {
@@ -382,7 +384,7 @@ func schemaDatabase(stmts []string) (string, bool) {
 		}
 		switch {
 		case m[1] != "":
-			return strings.ReplaceAll(m[1], "``", "`"), true
+			return clickhouse.UnquoteIdent(m[1]), true
 		case m[2] != "":
 			return strings.ReplaceAll(m[2], `""`, `"`), true
 		default:
@@ -413,26 +415,26 @@ func checkSchemaDatabase(database, schemaPath string, stmts []string) error {
 // after the rows.
 func restoreSchema(ctx context.Context, d dumper.Dumper, cfg *config.Config, schemaPath string, stmts []string, later int) error {
 	if later > 0 {
-		fmt.Fprintf(os.Stderr, "applying schema from %s (%d statement(s) now, %d after the rows)...\n", schemaPath, len(stmts), later)
+		fmt.Fprintf(safe.Stderr, "applying schema from %s (%d statement(s) now, %d after the rows)...\n", schemaPath, len(stmts), later)
 	} else {
-		fmt.Fprintf(os.Stderr, "applying schema from %s (%d statement(s))...\n", schemaPath, len(stmts))
+		fmt.Fprintf(safe.Stderr, "applying schema from %s (%d statement(s))...\n", schemaPath, len(stmts))
 	}
 	start := time.Now()
 	if err := execStatements(ctx, d, cfg, "schema before the rows", schemaPath, stmts); err != nil {
 		return err
 	}
-	fmt.Fprintf(os.Stderr, "schema applied in %s\n", time.Since(start).Round(time.Millisecond))
+	fmt.Fprintf(safe.Stderr, "schema applied in %s\n", time.Since(start).Round(time.Millisecond))
 	return nil
 }
 
 // restoreSchemaAfter applies the statements that run after the rows.
 func restoreSchemaAfter(ctx context.Context, d dumper.Dumper, cfg *config.Config, schemaPath string, stmts []string) error {
-	fmt.Fprintf(os.Stderr, "applying the rest of %s (%d statement(s): indexes, foreign keys, triggers, policies, owners, grants)...\n", schemaPath, len(stmts))
+	fmt.Fprintf(safe.Stderr, "applying the rest of %s (%d statement(s): indexes, foreign keys, triggers, policies, owners, grants)...\n", schemaPath, len(stmts))
 	start := time.Now()
 	if err := execStatements(ctx, d, cfg, "schema after the rows", schemaPath, stmts); err != nil {
 		return err
 	}
-	fmt.Fprintf(os.Stderr, "applied in %s\n", time.Since(start).Round(time.Millisecond))
+	fmt.Fprintf(safe.Stderr, "applied in %s\n", time.Since(start).Round(time.Millisecond))
 	return nil
 }
 
@@ -630,9 +632,9 @@ func restoreData(ctx context.Context, d dumper.Dumper, cfg *config.Config, files
 	}
 
 	if n := len(rargs.Increments); n > 0 {
-		fmt.Fprintf(os.Stderr, "loading %d table(s) from %s and %d increment(s), the last one written at %s...\n", len(entries), rargs.DataPath, n, data.moment())
+		fmt.Fprintf(safe.Stderr, "loading %d table(s) from %s and %d increment(s), the last one written at %s...\n", len(entries), rargs.DataPath, n, data.moment())
 	} else {
-		fmt.Fprintf(os.Stderr, "loading %d table(s) from %s...\n", len(entries), zipPath)
+		fmt.Fprintf(safe.Stderr, "loading %d table(s) from %s...\n", len(entries), zipPath)
 	}
 	start := time.Now()
 	for _, e := range entries {
@@ -641,7 +643,7 @@ func restoreData(ctx context.Context, d dumper.Dumper, cfg *config.Config, files
 		} else if skip {
 			continue
 		}
-		fmt.Fprintf(os.Stderr, "loading %s.%s...", e.Database, e.Table)
+		fmt.Fprintf(safe.Stderr, "loading %s.%s...", e.Database, e.Table)
 		fStart := time.Now()
 		cfg.Report.Begin(e.Database, e.Table)
 		for _, s := range e.steps {
@@ -650,18 +652,18 @@ func restoreData(ctx context.Context, d dumper.Dumper, cfg *config.Config, files
 				err = d.RestoreNative(ctx, cfg, e.Database, e.Table, s.file.Open)
 			}
 			if err != nil {
-				fmt.Fprintln(os.Stderr)
+				fmt.Fprintln(safe.Stderr)
 				return err // the backend's error already names the table
 			}
 		}
 		cfg.Report.End(e.Database, e.Table, e.size())
 		if err := endTable(ctx, d, cfg, e.Database, e.Table, -1); err != nil {
-			fmt.Fprintln(os.Stderr)
+			fmt.Fprintln(safe.Stderr)
 			return err
 		}
-		fmt.Fprintf(os.Stderr, " done in %s\n", time.Since(fStart).Round(time.Millisecond))
+		fmt.Fprintf(safe.Stderr, " done in %s\n", time.Since(fStart).Round(time.Millisecond))
 	}
-	fmt.Fprintf(os.Stderr, "done in %s\n", time.Since(start).Round(time.Millisecond))
+	fmt.Fprintf(safe.Stderr, "done in %s\n", time.Since(start).Round(time.Millisecond))
 	return nil
 }
 
@@ -716,7 +718,7 @@ func filterNativeEntries(entries []nativeEntry, f *tablefilter.Filter, engine co
 		return nil, exitcode.Wrap(exitcode.Refused, err)
 	}
 	if len(left) > 0 {
-		fmt.Fprintf(os.Stderr, "left out by --include-table/--exclude-table (%d): %s\n", len(left), strings.Join(left, ", "))
+		fmt.Fprintf(safe.Stderr, "left out by --include-table/--exclude-table (%d): %s\n", len(left), strings.Join(left, ", "))
 	}
 	if len(kept) == 0 {
 		return nil, fmt.Errorf("--exclude-table leaves nothing of %s to load", zipPath)
@@ -748,7 +750,7 @@ func filterPortableSchema(db *schema.Database, f *tablefilter.Filter, path strin
 		return exitcode.Wrap(exitcode.Refused, err)
 	}
 	if len(left) > 0 {
-		fmt.Fprintf(os.Stderr, "left out by --include-table/--exclude-table (%d): %s\n", len(left), strings.Join(left, ", "))
+		fmt.Fprintf(safe.Stderr, "left out by --include-table/--exclude-table (%d): %s\n", len(left), strings.Join(left, ", "))
 	}
 	db.Tables = kept
 	return nil
@@ -839,14 +841,14 @@ func (fs *dumpFiles) loadPortableSchema(path string) (*schema.Database, error) {
 // file --data itself names, so a single dbdr.DumpPortableData
 // invocation can produce several files that all need loading here.
 func restorePortableData(ctx context.Context, d dumper.Dumper, cfg *config.Config, fs *dumpFiles) error {
-	fmt.Fprintf(os.Stderr, "loading portable data (%d file(s)) for database %q...\n", len(fs.rows), cfg.Database)
+	fmt.Fprintf(safe.Stderr, "loading portable data (%d file(s)) for database %q...\n", len(fs.rows), cfg.Database)
 	start := time.Now()
 	for _, path := range fs.rows {
 		if err := loadOnePortableDataFile(ctx, d, cfg, fs, path); err != nil {
 			return err
 		}
 	}
-	fmt.Fprintf(os.Stderr, "done in %s\n", time.Since(start).Round(time.Millisecond))
+	fmt.Fprintf(safe.Stderr, "done in %s\n", time.Since(start).Round(time.Millisecond))
 	return nil
 }
 
@@ -856,7 +858,7 @@ func loadOnePortableDataFile(ctx context.Context, d dumper.Dumper, cfg *config.C
 		return err
 	}
 
-	fmt.Fprintf(os.Stderr, "  %s...\n", path)
+	fmt.Fprintf(safe.Stderr, "  %s...\n", path)
 	if err := d.LoadPortableData(ctx, cfg, f.reader()); err != nil {
 		return fmt.Errorf("load %s: %w", path, err)
 	}
@@ -1172,7 +1174,7 @@ func firstNonEmptyString(vals ...string) string {
 }
 
 func printRestoreUsage(fs *flag.FlagSet) {
-	fmt.Fprintf(os.Stderr, `dbdr restore - load a schema and/or data dump back into a database.
+	fmt.Fprintf(safe.Stderr, `dbdr restore - load a schema and/or data dump back into a database.
 Accepts either a same-engine dump (schema.sql + .zip, from -fmt=native) or
 an engine-neutral portable dump (.dbschema + .dbdata, from -fmt=portable) --
 --engine/-e chooses the destination for a portable restore, and doesn't

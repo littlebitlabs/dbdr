@@ -55,7 +55,10 @@ func (d *Dumper) ProfileTable(ctx context.Context, cfg *config.Config, database,
 	if err := rowSecurityOff(ctx, conn); err != nil {
 		return 0, "", err
 	}
-	schema, name := splitTableName(table)
+	schema, name, err := tableOf(ctx, conn, table)
+	if err != nil {
+		return 0, "", err
+	}
 	target := quoteIdent(schema) + "." + quoteIdent(name)
 
 	// A table's own rows, without those of tables that inherit from it,

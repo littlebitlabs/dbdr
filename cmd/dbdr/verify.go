@@ -5,7 +5,6 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"os"
 	"strings"
 
 	"github.com/littlebitlabs/dbdr/internal/config"
@@ -14,6 +13,7 @@ import (
 	"github.com/littlebitlabs/dbdr/internal/exitcode"
 	"github.com/littlebitlabs/dbdr/internal/limit"
 	"github.com/littlebitlabs/dbdr/internal/report"
+	"github.com/littlebitlabs/dbdr/internal/safe"
 	"github.com/littlebitlabs/dbdr/internal/store"
 )
 
@@ -69,9 +69,9 @@ func runVerify(args []string) error {
 	}
 	outcome.rep, outcome.manifest = run, va.Manifest
 	// With the JSON result on stdout, the lines for people go to stderr.
-	out := io.Writer(os.Stdout)
+	out := safe.Stdout
 	if va.ResultJSON == "-" {
-		out = os.Stderr
+		out = safe.Stderr
 	}
 
 	fmt.Fprintf(out, "manifest %s: dbdr %s, %s %s, format %s, taken %s\n", va.Manifest,
@@ -178,7 +178,7 @@ func verifyDatabase(out io.Writer, va *verifyArgs, run *report.Run) (int, error)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	fmt.Fprintf(os.Stderr, "connecting to %s at %s:%d as %q...\n", engine, cfg.Hostname, cfg.Port, cfg.Username)
+	fmt.Fprintf(safe.Stderr, "connecting to %s at %s:%d as %q...\n", engine, cfg.Hostname, cfg.Port, cfg.Username)
 	if err := d.Connect(ctx, cfg); err != nil {
 		return 0, exitcode.Wrap(exitcode.Connect, err)
 	}
@@ -320,7 +320,7 @@ func parseVerifyArgs(args []string) (*verifyArgs, error) {
 }
 
 func printVerifyUsage() {
-	fmt.Fprintf(os.Stderr, `dbdr verify - check a dump against its manifest
+	fmt.Fprintf(safe.Stderr, `dbdr verify - check a dump against its manifest
 
 Usage:
   dbdr verify <manifest>                      check the dump's files

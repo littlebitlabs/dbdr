@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io"
 	"net"
-	"os"
 	"strconv"
 	"time"
 
@@ -19,6 +18,7 @@ import (
 	"github.com/littlebitlabs/dbdr/internal/config"
 	"github.com/littlebitlabs/dbdr/internal/dumper"
 	"github.com/littlebitlabs/dbdr/internal/limit"
+	"github.com/littlebitlabs/dbdr/internal/safe"
 )
 
 func init() {
@@ -260,7 +260,7 @@ func (d *Dumper) Dump(ctx context.Context, w io.Writer, cfg *config.Config) (err
 		fmt.Fprintf(w, "-- already exists at the destination)\n")
 	}
 	if len(cyclic) > 0 {
-		fmt.Fprintf(w, "-- warning: dependency cycle detected among: %v (order falls back to alphabetical for these)\n", cyclic)
+		fmt.Fprintf(w, "-- warning: dependency cycle detected among: %v (order falls back to alphabetical for these)\n", safe.Line(fmt.Sprint(cyclic)))
 	}
 	if !cfg.DumpMVData && !cfg.SchemaOnly && !cfg.DataOnly {
 		fmt.Fprintf(w, "-- mode: --rebuild-mv-data. Materialized view data is repopulated live via\n")
@@ -308,8 +308,8 @@ func (d *Dumper) Dump(ctx context.Context, w io.Writer, cfg *config.Config) (err
 	}()
 
 	mvTargets := mvTargetSet(ordered)
-	warnRebuiltByViews(os.Stderr, ordered, cfg.DumpMVData)
-	leaveElsewhere(os.Stderr, ordered, cfg)
+	warnRebuiltByViews(safe.Stderr, ordered, cfg.DumpMVData)
+	leaveElsewhere(safe.Stderr, ordered, cfg)
 
 	if cfg.DataOnly {
 		// No schema at all -- just the data, in the same dependency

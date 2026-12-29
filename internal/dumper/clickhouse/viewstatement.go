@@ -1,6 +1,7 @@
 package clickhouse
 
 import (
+	"encoding/hex"
 	"strings"
 
 	"github.com/littlebitlabs/dbdr/internal/dumper"
@@ -143,12 +144,9 @@ func (r *clauseReader) quoted(quote byte) (string, bool) {
 		c := r.rest[i]
 		switch {
 		case c == '\\' && i+1 < len(r.rest):
-			i++
-			if e := strings.IndexByte("bfnrt0", r.rest[i]); e >= 0 {
-				b.WriteByte("\b\f\n\r\t\x00"[e])
-			} else {
-				b.WriteByte(r.rest[i])
-			}
+			s, n := unescape(r.rest[i+1:])
+			b.WriteString(s)
+			i += n
 		case c != quote:
 			b.WriteByte(c)
 		case i+1 < len(r.rest) && r.rest[i+1] == quote:
@@ -160,6 +158,28 @@ func (r *clauseReader) quoted(quote byte) (string, bool) {
 		}
 	}
 	return "", false
+}
+
+// unescape reads what follows a backslash, as the server does (compared on
+// 26.10 and 24.8 for every byte), and says how many bytes that is. The
+// server writes few of these, but a file made by hand or by an older dbdr
+// can have any.
+func unescape(s string) (string, int) {
+	c := s[0]
+	if e := strings.IndexByte(escapes+"aev", c); e >= 0 {
+		return (escaped + "\a\x1b\v")[e : e+1], 1
+	}
+	switch {
+	case c == 'x' && len(s) > 2:
+		if b, err := hex.DecodeString(s[1:3]); err == nil {
+			return string(b), 3
+		}
+	case c == 'N':
+		return "", 1
+	case c < ' ', strings.IndexByte("\\'\"`/=", c) >= 0:
+		return s[:1], 1
+	}
+	return `\` + s[:1], 1
 }
 
 func (r *clauseReader) str() bool {

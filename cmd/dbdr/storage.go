@@ -9,6 +9,7 @@ import (
 
 	"github.com/littlebitlabs/dbdr/internal/config"
 	"github.com/littlebitlabs/dbdr/internal/dumper"
+	"github.com/littlebitlabs/dbdr/internal/safe"
 	"github.com/littlebitlabs/dbdr/internal/store"
 )
 
@@ -54,14 +55,14 @@ func setPartSize(ctx context.Context, s *store.S3, d dumper.Dumper, cfg *config.
 	n := store.PartSizeFor(largest * 4)
 	s.SetPartSize(n)
 	if n > store.DefaultPartSize {
-		fmt.Fprintf(os.Stderr, "uploading in parts of %s (two are held in memory; --s3-part-size sets another size)\n", human(n))
+		fmt.Fprintf(safe.Stderr, "uploading in parts of %s (two are held in memory; --s3-part-size sets another size)\n", human(n))
 	}
 }
 
 // rollback gives up the objects of a run that failed.
 func rollback() {
 	for _, l := range store.Rollback() {
-		fmt.Fprintf(os.Stderr, "warning: left behind: %s\n", l)
+		fmt.Fprintf(safe.Stderr, "warning: left behind: %s\n", l)
 	}
 }
 

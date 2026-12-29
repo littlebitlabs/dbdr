@@ -24,6 +24,7 @@
 #        ch-mv-history                                 (bug 0013)
 #        ch-mv-inner                                   (bug 0022)
 #        ch-mv-target                                  (bug 0023)
+#        hostile-names                                 (bug 0029)
 #        ch-restore-beside pg-restore-beside           (bug 0015)
 #        pg-partitions                                 (bug 0016)
 #        pg-generated                                  (bug 0017)
@@ -106,7 +107,7 @@ ALL_CASES=(ch-sql ch-native ch-portable-ch ch-portable-pg pg-native pg-portable-
   pg-generated pg-fk-cycle pg-password-file pg-left-out ch-writes-during-dump table-filter pg-snapshot manifest-verify exit-codes dry-run
   pg-objects pg-load-order pg-row-security load-limits pg-vector ch-encrypt pg-encrypt
   s3-formats s3-failures resume-dump resume-restore ch-incremental pg-incremental
-  portable-missing-file portable-schemas ch-mv-inner ch-mv-target)
+  portable-missing-file portable-schemas ch-mv-inner ch-mv-target hostile-names)
 [ ${#CASES[@]} -eq 0 ] && CASES=("${ALL_CASES[@]}")
 for c in "${CASES[@]}"; do
   [[ " ${ALL_CASES[*]} " == *" $c "* ]] || { echo "unknown case: $c" >&2; exit 2; }
@@ -3703,6 +3704,177 @@ case_portable-schemas() {
   rc_is "portable-schemas (dump by v0.20.2, one name twice)" 6 "audit.t and public.t" restore_pg_dst -db=it_sch -s="$old/twice.dbschema" -d="$old/twice.dbdata"
   expect_eq "portable-schemas (the refused restore created nothing)" 0 "$(pg_q $IT_NAME-pg-dst postgres "SELECT count(*) FROM pg_database WHERE datname = 'it_sch'")"
   sch_drop; pg_done it_sch
+}
+
+# ---- hostile-names (bug 0029): names, comments and values that end a
+# quote or a comment line early in a file that does not escape them. The
+# victim tables, and a file that psql's \! would make, tell whether any of
+# them was run.
+# hn_ch_totals <container> <database as an SQL string>: each table by its
+# name in hex, with its columns, rows and a checksum.
+hn_ch_totals() {
+  local q
+  q="$(ch_q "$1" "SELECT arrayStringConcat(arraySort(groupArray(concat(
+      'SELECT ''', hex(t.name), ''', ''', c.cols, ''', count(), sum(cityHash64(*)) FROM \`', replaceRegexpAll(hex(t.database), '(..)', '\\\\\\\\x\\\\1'), '\`.\`', replaceRegexpAll(hex(t.name), '(..)', '\\\\\\\\x\\\\1'), '\`'))), ' UNION ALL ')
+    FROM system.tables t JOIN (SELECT table, arrayStringConcat(groupArray(concat(hex(name), ':', hex(comment))), ',') AS cols FROM (SELECT * FROM system.columns WHERE database = $2 ORDER BY table, position) GROUP BY table) c ON c.table = t.name
+    WHERE t.database = $2 FORMAT RawBLOB")"
+  ch_q "$1" "SELECT * FROM ($q) ORDER BY 1"
+}
+
+case_hostile-names() {
+  local w="$WORK/hn" want got db
+  rm -rf "$w"; mkdir -p "$w"
+  hn_ch_drop() { ch_q $IT_NAME-ch-dst 'DROP DATABASE IF EXISTS it_hn SYNC'; ch_q $IT_NAME-ch-dst 'DROP DATABASE IF EXISTS `it_h\\d\`q` SYNC'; ch_q $IT_NAME-ch-dst 'CREATE OR REPLACE TABLE default.hn_victim ENGINE = Memory AS SELECT 1 AS n'; }
+  hn_ch_alive() { expect_eq "hostile-names ($1: a table beside the dump)" 1 "$(ch_q $IT_NAME-ch-dst 'SELECT count() FROM default.hn_victim')"; }
+  ch_fresh it_hn; ch_q $IT_NAME-ch-src 'DROP DATABASE IF EXISTS `it_h\\d\`q` SYNC'; hn_ch_drop
+  ch_multi $IT_NAME-ch-src <<'SQL'
+CREATE TABLE it_hn.victim (n Int32) ENGINE = MergeTree ORDER BY n;
+INSERT INTO it_hn.victim SELECT number FROM numbers(3);
+CREATE TABLE it_hn.`a\\b` (n Int32 COMMENT 'back\\slash \\n quote\' end\\') ENGINE = MergeTree ORDER BY n;
+INSERT INTO it_hn.`a\\b` SELECT number FROM numbers(4);
+CREATE TABLE it_hn.`x\\y` (n Int32) ENGINE = MergeTree ORDER BY n;
+INSERT INTO it_hn.`x\\y` SELECT number FROM numbers(3);
+CREATE TABLE it_hn.`x\\\\y` (n Int32) ENGINE = MergeTree ORDER BY n;
+INSERT INTO it_hn.`x\\\\y` SELECT number FROM numbers(100);
+CREATE TABLE it_hn.`tail\\` (n Int32) ENGINE = MergeTree ORDER BY n;
+INSERT INTO it_hn.`tail\\` SELECT number FROM numbers(5);
+CREATE TABLE it_hn.`nl\nDROP TABLE default.hn_victim SYNC;--` (n Int32) ENGINE = MergeTree ORDER BY n;
+INSERT INTO it_hn.`nl\nDROP TABLE default.hn_victim SYNC;--` SELECT number FROM numbers(6);
+CREATE TABLE it_hn.`cr\rDROP TABLE default.hn_victim SYNC;\t\0--` (n Int32) ENGINE = MergeTree ORDER BY n;
+INSERT INTO it_hn.`cr\rDROP TABLE default.hn_victim SYNC;\t\0--` SELECT number FROM numbers(7);
+CREATE TABLE it_hn.`t (n) VALUES FORMAT x` (n Int32) ENGINE = MergeTree ORDER BY n;
+INSERT INTO it_hn.`t (n) VALUES FORMAT x` SELECT number FROM numbers(8);
+CREATE TABLE it_hn.`../../up` (n Int32) ENGINE = MergeTree ORDER BY n;
+INSERT INTO it_hn.`../../up` SELECT number FROM numbers(9);
+CREATE TABLE it_hn.inject (`c\\\`) VALUES (5,5); DROP TABLE default.hn_victim SYNC; --` Int32, `c\`` Int32) ENGINE = MergeTree ORDER BY `c\``;
+INSERT INTO it_hn.inject SELECT number, number * 2 FROM numbers(10);
+CREATE TABLE it_hn.keys (`v?` String, `a,b` Int32, `k$1` Int32, `c(d` Int32, `{x:Int32}` Int32, `k\\t` Int32, `@p` Int32) ENGINE = MergeTree ORDER BY (`a,b`, `k$1`, `c(d`, `{x:Int32}`, `k\\t`, `@p`);
+INSERT INTO it_hn.keys SELECT concat('v$1?', toString(number)), intDiv(number, 100), number % 100, 1, 2, 3, 4 FROM numbers(2500);
+CREATE TABLE it_hn.bytes (n Int32, s String) ENGINE = MergeTree ORDER BY n;
+INSERT INTO it_hn.bytes VALUES (1, unhex('FF80')), (2, unhex('00')), (3, unhex('C3A9FF00275C6E0A0D')), (4, '\\\'); DROP TABLE default.hn_victim SYNC; --');
+CREATE TABLE it_hn.vals (s String, t String) ENGINE = MergeTree ORDER BY (s, t);
+INSERT INTO it_hn.vals SELECT concat(['\\\') OR 1=1; DROP TABLE default.hn_victim SYNC; --', '$1 ? {a:b} @x', '\\', '\'', unhex('FF8000')][number % 5 + 1], toString(number)), '$2\\' FROM numbers(2500);
+CREATE DATABASE `it_h\\d\`q`;
+CREATE TABLE `it_h\\d\`q`.`n\xff\x80` (`c\xfe` Int32) ENGINE = MergeTree ORDER BY `c\xfe`;
+INSERT INTO `it_h\\d\`q`.`n\xff\x80` SELECT number FROM numbers(11);
+SQL
+  local n=0
+  for db in it_hn 'it_h\d`q'; do
+    n=$((n + 1))
+    local lit; lit="'$(printf '%s' "$db" | sed 's/\\/\\\\/g')'"
+    want="$(hn_ch_totals $IT_NAME-ch-src "$lit")"
+    dbdr_ch_src -db="$db" --split-insert-size=1000 --fetch-batch-size=1000 -o="$w/$n.sql"
+    hn_ch_drop
+    ch_multi $IT_NAME-ch-dst < "$w/$n.sql"
+    compare "hostile-names (ClickHouse, SQL, database $n)" "$want" "$(hn_ch_totals $IT_NAME-ch-dst "$lit")"
+    hn_ch_alive "SQL"
+
+    dbdr_ch_src -db="$db" --only=schema -o="$w/$n.schema.sql"
+    dbdr_ch_src -db="$db" --only=data -fmt=native --fetch-batch-size=1000 -o="$w/$n.zip"
+    hn_ch_drop
+    restore_ch_dst -db="$db" -s="$w/$n.schema.sql" -d="$w/$n.zip" --dry-run
+    restore_ch_dst -db="$db" -s="$w/$n.schema.sql" -d="$w/$n.zip"
+    compare "hostile-names (ClickHouse, native, database $n)" "$want" "$(hn_ch_totals $IT_NAME-ch-dst "$lit")"
+    hn_ch_alive "native"
+    # The schema by clickhouse-client, the rows by dbdr.
+    hn_ch_drop
+    ch_multi $IT_NAME-ch-dst < "$w/$n.schema.sql"
+    restore_ch_dst -db="$db" -d="$w/$n.zip"
+    compare "hostile-names (ClickHouse, schema by clickhouse-client, database $n)" "$want" "$(hn_ch_totals $IT_NAME-ch-dst "$lit")"
+    hn_ch_alive "schema"
+  done
+  rc_is "hostile-names (portable, a name that is not UTF-8)" 4 "not UTF-8" dbdr_ch_src -db='it_h\d`q' --only=schema -fmt=portable -o="$w/no.dbschema"
+
+  want="$(hn_ch_totals $IT_NAME-ch-src "'it_hn'")"
+  dbdr_ch_src -db=it_hn --only=schema -fmt=portable -o="$w/p.dbschema"
+  dbdr_ch_src -db=it_hn --only=data -fmt=portable --fetch-batch-size=1000 -o="$w/p.dbdata"
+  hn_ch_drop
+  restore_ch_dst -s="$w/p.dbschema" -d="$w/p.dbdata" --dry-run
+  restore_ch_dst -s="$w/p.dbschema" -d="$w/p.dbdata"
+  # Comments carry dbdr's origin mark after a portable restore: rows only.
+  hn_rows() { cut -f1,3-; }
+  compare "hostile-names (ClickHouse, portable)" "$(echo "$want" | hn_rows)" "$(hn_ch_totals $IT_NAME-ch-dst "'it_hn'" | hn_rows)"
+  hn_ch_alive "portable"
+  # A table with another column: refused before any row, and by --dry-run.
+  ch_q $IT_NAME-ch-dst 'TRUNCATE TABLE it_hn.inject'; ch_q $IT_NAME-ch-dst 'ALTER TABLE it_hn.inject ADD COLUMN extra Int32'
+  rc_is "hostile-names (portable, other columns, dry run)" 4 "extra" restore_ch_dst -db=it_hn -d="$w/p.dbdata" --include-table=inject --dry-run
+  rc_is "hostile-names (portable, other columns)" 4 "extra" restore_ch_dst -db=it_hn -d="$w/p.dbdata" --include-table=inject
+  expect_eq "hostile-names (portable, other columns: no row)" 0 "$(ch_q $IT_NAME-ch-dst 'SELECT count() FROM it_hn.inject')"
+
+  # ---- PostgreSQL. Both servers read a backslash in a plain string as an
+  # escape, which a schema file must not depend on.
+  for side in src dst; do pg_q $IT_NAME-pg-$side postgres 'ALTER ROLE postgres SET standard_conforming_strings = off; ALTER ROLE postgres SET escape_string_warning = off' >/dev/null; done
+  pg_fresh it_hn
+  pg_load $IT_NAME-pg-src it_hn <<'SQL'
+SET standard_conforming_strings = on;
+CREATE TABLE victim (n int);
+INSERT INTO victim SELECT generate_series(1, 3);
+CREATE TABLE "a\b" (n int, "c\" text DEFAULT 'd\''; DROP TABLE victim; --');
+INSERT INTO "a\b" (n) SELECT generate_series(1, 4);
+CREATE TABLE "q""; DROP TABLE victim; --" ("k""\" int PRIMARY KEY);
+INSERT INTO "q""; DROP TABLE victim; --" SELECT generate_series(1, 5);
+CREATE TABLE "nl
+\! touch /tmp/hn_canary
+DROP TABLE public.victim;--" (n int);
+INSERT INTO "nl
+\! touch /tmp/hn_canary
+DROP TABLE public.victim;--" SELECT generate_series(1, 6);
+CREATE SCHEMA "x.y";
+CREATE TABLE "x.y"."../../z.t" (n int);
+INSERT INTO "x.y"."../../z.t" SELECT generate_series(1, 7);
+CREATE TYPE "e\'" AS ENUM ('a\', 'b''; DROP TABLE victim; --');
+CREATE TABLE en (e "e\'");
+INSERT INTO en VALUES ('a\'), ('b''; DROP TABLE victim; --');
+DO $$ BEGIN
+  EXECUTE format('CREATE TABLE %I (n int)', 'cr' || chr(13) || 'DROP TABLE public.victim;--');
+  EXECUTE format('INSERT INTO %I VALUES (8)', 'cr' || chr(13) || 'DROP TABLE public.victim;--');
+END $$;
+SQL
+  hn_pg_totals() {
+    pg_q "$1" it_hn "SET search_path = public; SELECT encode(convert_to(n.nspname || '.' || c.relname, 'UTF8'), 'hex'), md5((SELECT string_agg(a.attname || a.atttypid::regtype || coalesce(pg_get_expr(d.adbin, d.adrelid), ''), ',' ORDER BY a.attnum) FROM pg_attribute a LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum WHERE a.attrelid = c.oid AND a.attnum > 0)),
+        md5(query_to_xml(format('SELECT * FROM %I.%I ORDER BY 1', n.nspname, c.relname), true, false, '')::text)
+      FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE c.relkind = 'r' AND n.nspname IN ('public', 'x.y') ORDER BY 1"
+  }
+  hn_pg_drop() { pg_q $IT_NAME-pg-dst postgres "DROP DATABASE IF EXISTS it_hn WITH (FORCE)" >/dev/null; docker exec $IT_NAME-pg-dst rm -f /tmp/hn_canary; }
+  want="$(hn_pg_totals $IT_NAME-pg-src)"
+  dbdr_pg_src -db=it_hn --only=schema -o="$w/pg.sql"
+  dbdr_pg_src -db=it_hn --only=data -fmt=native -o="$w/pg.zip"
+  hn_pg_drop
+  restore_pg_dst -s="$w/pg.sql" -d="$w/pg.zip" --dry-run
+  restore_pg_dst -s="$w/pg.sql" -d="$w/pg.zip"
+  compare "hostile-names (Postgres, native)" "$want" "$(hn_pg_totals $IT_NAME-pg-dst)"
+  hn_pg_drop
+  # psql stays in the database it is in, so that one is made first.
+  pg_q $IT_NAME-pg-dst postgres "CREATE DATABASE it_hn" >/dev/null
+  grep -v '^CREATE DATABASE ' "$w/pg.sql" | pg_load $IT_NAME-pg-dst it_hn
+  expect_eq "hostile-names (Postgres, psql ran nothing else)" none "$(docker exec $IT_NAME-pg-dst sh -c 'ls /tmp/hn_canary 2>/dev/null || echo none')"
+  restore_pg_dst -db=it_hn -d="$w/pg.zip"
+  compare "hostile-names (Postgres, schema by psql)" "$want" "$(hn_pg_totals $IT_NAME-pg-dst)"
+
+  dbdr_pg_src -db=it_hn --only=schema -fmt=portable -o="$w/pg.dbschema"
+  dbdr_pg_src -db=it_hn --only=data -fmt=portable -o="$w/pg.dbdata"
+  hn_pg_drop
+  restore_pg_dst -s="$w/pg.dbschema" -d="$w/pg.dbdata"
+  hn_pg_counts() {
+    pg_q "$1" it_hn "SELECT encode(convert_to(n.nspname || '.' || c.relname, 'UTF8'), 'hex'), (xpath('/row/c/text()', query_to_xml(format('SELECT count(*) AS c FROM %I.%I', n.nspname, c.relname), false, true, '')))[1]
+      FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE c.relkind = 'r' AND n.nspname IN ('public', 'x.y') ORDER BY 1"
+  }
+  compare "hostile-names (Postgres, portable)" "$(hn_pg_counts $IT_NAME-pg-src)" "$(hn_pg_counts $IT_NAME-pg-dst)"
+
+  # Two tables that an archive could not tell apart.
+  pg_q $IT_NAME-pg-src it_hn 'CREATE SCHEMA x; CREATE TABLE x."y.dup" (n int); CREATE TABLE "x.y".dup (n int)' >/dev/null
+  rc_is "hostile-names (Postgres, two tables with one key)" 4 "cannot tell them apart" dbdr_pg_src -db=it_hn --only=schema -o="$w/no.sql"
+  # A "/" in a database's name must not lead to another directory.
+  ch_q $IT_NAME-ch-src 'CREATE DATABASE IF NOT EXISTS `../b`'
+  rc_is "hostile-names (a database with a slash, native)" 4 'a "/" in its name' dbdr_ch_src -db='../b' --only=data -fmt=native -o="$w/no.zip"
+
+  mkdir "$w/many"; dbdr_ch_src -db='it_hn,../b' --only=schema -o="$w/many/d.sql"
+  expect_eq "hostile-names (a database with a slash, file names)" "d_..%2Fb.sql d_it_hn.sql" "$(cd "$w/many" && ls *.sql | paste -sd' ' -)"
+  ch_q $IT_NAME-ch-src 'DROP DATABASE `../b` SYNC'
+
+  for side in src dst; do pg_q $IT_NAME-pg-$side postgres 'ALTER ROLE postgres RESET standard_conforming_strings; ALTER ROLE postgres RESET escape_string_warning' >/dev/null; done
+  ch_q $IT_NAME-ch-src 'DROP DATABASE `it_h\\d\`q` SYNC'; ch_q $IT_NAME-ch-src 'DROP DATABASE it_hn SYNC'
+  hn_ch_drop; ch_q $IT_NAME-ch-dst 'DROP TABLE default.hn_victim'; pg_done it_hn
 }
 
 # ---------------------------------------------------------------- main

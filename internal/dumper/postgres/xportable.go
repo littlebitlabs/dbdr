@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -21,6 +20,7 @@ import (
 	"github.com/littlebitlabs/dbdr/internal/formatver"
 	"github.com/littlebitlabs/dbdr/internal/portable"
 	"github.com/littlebitlabs/dbdr/internal/resume"
+	"github.com/littlebitlabs/dbdr/internal/safe"
 	"github.com/littlebitlabs/dbdr/internal/schema"
 )
 
@@ -52,7 +52,7 @@ func portableTables(ctx context.Context, conn *pgx.Conn, cfg *config.Config) ([]
 			}
 			tables = append(tables, e)
 		case kindView, kindMatview:
-			fmt.Fprintf(os.Stderr, "warning: %s has no portable equivalent, not included (skipped)\n", e.qualifiedName())
+			fmt.Fprintf(safe.Stderr, "warning: %s has no portable equivalent, not included (skipped)\n", e.qualifiedName())
 		case kindSequence:
 			// No sequence concept in every destination; the owning
 			// column's already-generated values still transfer as plain data.
@@ -68,7 +68,7 @@ func toSchemaTables(tables []*entity) []schema.Table {
 		for _, c := range e.Columns {
 			t, ok := schema.ParsePGType(c.Type)
 			if !ok {
-				fmt.Fprintf(os.Stderr, "warning: %s.%s: column %q has type %q with no recognized neutral equivalent, mapped to string\n", e.Schema, e.Name, c.Name, c.Type)
+				fmt.Fprintf(safe.Stderr, "warning: %s.%s: column %q has type %q with no recognized neutral equivalent, mapped to string\n", e.Schema, e.Name, c.Name, c.Type)
 				t = schema.Type{Kind: schema.KindString}
 			}
 			userComment, origin, hasMarker := schema.DecodeComment(c.Comment)
@@ -89,7 +89,7 @@ func toSchemaTables(tables []*entity) []schema.Table {
 				// column is carried as an ordinary one with its values,
 				// and that is said, not done silently (bug 0017). Its
 				// expression is not a default and is not carried as one.
-				fmt.Fprintf(os.Stderr, "%s.%s.%s: generated column, carried as plain values\n", e.Schema, e.Name, c.Name)
+				fmt.Fprintf(safe.Stderr, "%s.%s.%s: generated column, carried as plain values\n", e.Schema, e.Name, c.Name)
 			case c.Default != "":
 				col.Default = &schema.Expr{SourceDialect: string(config.Postgres), Text: c.Default}
 			}
@@ -177,7 +177,7 @@ func (d *Dumper) DumpPortableData(ctx context.Context, outputBase string, cfg *c
 		if own != "" {
 			own = " -> " + own
 		}
-		fmt.Fprintf(os.Stderr, "  %s: %d row(s)%s\n", e.qualifiedName(), n, own)
+		fmt.Fprintf(safe.Stderr, "  %s: %d row(s)%s\n", e.qualifiedName(), n, own)
 		return nil
 	}
 
@@ -302,27 +302,27 @@ func streamTableRowsChunked(ctx context.Context, conn *pgx.Conn, pw *portable.Wr
 		return fetchRangePortable(ctx, conn, cfg, e, "", pw, cols)
 	}
 
-	fmt.Fprintf(os.Stderr, "\n  %s: computing %d range boundaries on %s...", e.qualifiedName(), numRanges-1, splitCol)
+	fmt.Fprintf(safe.Stderr, "\n  %s: computing %d range boundaries on %s...", e.qualifiedName(), numRanges-1, splitCol)
 	start := time.Now()
 	boundaries, err := computeRangeBoundaries(ctx, conn, e, splitColRaw, splitCol, numRanges)
 	if err != nil {
-		fmt.Fprintln(os.Stderr)
+		fmt.Fprintln(safe.Stderr)
 		return 0, fmt.Errorf("compute range boundaries: %w", err)
 	}
-	fmt.Fprintf(os.Stderr, " done in %s\n", time.Since(start).Round(time.Millisecond))
+	fmt.Fprintf(safe.Stderr, " done in %s\n", time.Since(start).Round(time.Millisecond))
 
 	predicates := buildRangePredicates(splitCol, boundaries)
 	totalRows := 0
 	for i, predicate := range predicates {
-		fmt.Fprintf(os.Stderr, "  %s: range %d/%d...", e.qualifiedName(), i+1, len(predicates))
+		fmt.Fprintf(safe.Stderr, "  %s: range %d/%d...", e.qualifiedName(), i+1, len(predicates))
 		rangeStart := time.Now()
 		n, err := fetchRangePortable(ctx, conn, cfg, e, predicate, pw, cols)
 		totalRows += n
 		if err != nil {
-			fmt.Fprintln(os.Stderr)
+			fmt.Fprintln(safe.Stderr)
 			return totalRows, err
 		}
-		fmt.Fprintf(os.Stderr, " done in %s\n", time.Since(rangeStart).Round(time.Millisecond))
+		fmt.Fprintf(safe.Stderr, " done in %s\n", time.Since(rangeStart).Round(time.Millisecond))
 	}
 	return totalRows, nil
 }
@@ -437,7 +437,7 @@ func renderCreateTable(pgSchema string, t schema.Table) string {
 			if text, ok := schema.RenderDefault(c.Default); ok {
 				line += " DEFAULT " + text
 			} else {
-				fmt.Fprintf(os.Stderr, "warning: %s.%s: column %q's DEFAULT %q has no portable equivalent, dropped (column becomes nullable with no default)\n", pgSchema, t.Name, c.Name, c.Default.Text)
+				fmt.Fprintf(safe.Stderr, "warning: %s.%s: column %q's DEFAULT %q has no portable equivalent, dropped (column becomes nullable with no default)\n", pgSchema, t.Name, c.Name, c.Default.Text)
 				c.Nullable = true
 			}
 		}
@@ -510,7 +510,7 @@ func (d *Dumper) LoadPortableData(ctx context.Context, cfg *config.Config, r io.
 			if err := pr.SkipTable(cols); err != nil {
 				return fmt.Errorf("postgres: skip table %q: %w", name, err)
 			}
-			fmt.Fprintf(os.Stderr, "  %s: left out by --include-table/--exclude-table\n", name)
+			fmt.Fprintf(safe.Stderr, "  %s: left out by --include-table/--exclude-table\n", name)
 			continue
 		}
 		if cfg.BeforeTable != nil {
@@ -567,7 +567,7 @@ func (d *Dumper) LoadPortableData(ctx context.Context, cfg *config.Config, r io.
 			}
 			return fmt.Errorf("postgres: load %s: %w", name, err)
 		}
-		fmt.Fprintf(os.Stderr, "  %s: %d row(s)\n", name, rowCount)
+		fmt.Fprintf(safe.Stderr, "  %s: %d row(s)\n", name, rowCount)
 		cfg.Report.AddRows(cfg.Database, name, int64(rowCount), true)
 		if cfg.AfterTable != nil {
 			if err := cfg.AfterTable(ctx, schemaName+"."+tableName, int64(rowCount)); err != nil {

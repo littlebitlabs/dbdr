@@ -5,7 +5,6 @@ import (
 	"context"
 	"flag"
 	"fmt"
-	"os"
 	"strings"
 	"time"
 
@@ -14,6 +13,7 @@ import (
 	"github.com/littlebitlabs/dbdr/internal/limit"
 	"github.com/littlebitlabs/dbdr/internal/report"
 	"github.com/littlebitlabs/dbdr/internal/resume"
+	"github.com/littlebitlabs/dbdr/internal/safe"
 	"github.com/littlebitlabs/dbdr/internal/store"
 	"github.com/littlebitlabs/dbdr/internal/tablefilter"
 )
@@ -567,7 +567,7 @@ func (c *Config) applyDefaultsAndValidate() error {
 			// <base>_<table>.dbdata alongside it; see DumpPortableData.
 			c.Output = fmt.Sprintf("dbdr_portable_%s.dbdata", ts)
 		case len(c.Databases) == 1:
-			c.Output = fmt.Sprintf("%s_%s.sql", c.Databases[0], ts)
+			c.Output = fmt.Sprintf("%s_%s.sql", safe.FilePart(c.Databases[0]), ts)
 		default:
 			// Multiple databases always split one file per database (see
 			// cmd/dbdr's perDatabasePath), so this base deliberately
@@ -633,7 +633,7 @@ func firstNonZeroInt(vals ...int) int {
 // grouped summary below too -- fs.PrintDefaults() alone won't show its
 // grouping or the -X/--X alias relationship.
 func printUsage(fs *flag.FlagSet) {
-	fmt.Fprintf(os.Stderr, `dbdr - dump database schema and data to a .sql file
+	fmt.Fprintf(safe.Stderr, `dbdr - dump database schema and data to a .sql file
 
 Usage:
   dbdr -db=<database> -un=<username> [options]
@@ -807,7 +807,7 @@ need to touch them):
 All flags:
 `)
 	fs.PrintDefaults()
-	fmt.Fprintf(os.Stderr, `
+	fmt.Fprintf(safe.Stderr, `
 Examples:
   # List databases on a server before deciding what to dump
   dbdr list-databases -un=default -hn=10.0.0.5

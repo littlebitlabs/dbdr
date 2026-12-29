@@ -4,14 +4,13 @@ import (
 	"context"
 	"fmt"
 	"io"
-	"os"
 	"sort"
-	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
 
 	"github.com/littlebitlabs/dbdr/internal/config"
+	"github.com/littlebitlabs/dbdr/internal/safe"
 )
 
 // The sections of a schema file. `dbdr restore` runs pre-data, loads
@@ -251,7 +250,7 @@ func (c *schemaContents) roles() map[string][]string {
 func banner(w io.Writer, lines ...string) {
 	fmt.Fprintf(w, "-- ----------------------------\n")
 	for _, l := range lines {
-		fmt.Fprintf(w, "-- %s\n", l)
+		fmt.Fprintf(w, "-- %s\n", safe.Line(l))
 	}
 	fmt.Fprintf(w, "-- ----------------------------\n")
 }
@@ -297,13 +296,13 @@ func (d *Dumper) dumpSchema(ctx context.Context, w io.Writer, cfg *config.Config
 	fmt.Fprintf(w, "-- generated: %s\n", time.Now().Format(time.RFC3339))
 	fmt.Fprintf(w, "-- entities: %d\n", len(c.entities))
 	if len(c.missing) > 0 {
-		fmt.Fprintf(os.Stderr, "note: database %q has objects this schema dump does not write (--strict-schema makes this an error):\n", cfg.Database)
+		fmt.Fprintf(safe.Stderr, "note: database %q has objects this schema dump does not write (--strict-schema makes this an error):\n", cfg.Database)
 		fmt.Fprintf(w, "--\n-- NOT IN THIS FILE: the source database has these objects, and dbdr does\n")
 		fmt.Fprintf(w, "-- not dump them. Recreate them yourself (pg_dump --schema-only writes them).\n")
 		for _, line := range leftOutLines(c.missing) {
 			cfg.Report.AddLeftOut(cfg.Database, line)
-			fmt.Fprintf(os.Stderr, "  %s\n", line)
-			fmt.Fprintf(w, "--   %s\n", strings.ReplaceAll(line, "\n", " "))
+			fmt.Fprintf(safe.Stderr, "  %s\n", line)
+			fmt.Fprintf(w, "--   %s\n", safe.Line(line))
 		}
 		fmt.Fprintf(w, "--\n")
 	}
@@ -314,7 +313,7 @@ func (d *Dumper) dumpSchema(ctx context.Context, w io.Writer, cfg *config.Config
 	roles := c.roles()
 	for _, section := range []string{sectionPostData, sectionOwners, sectionGrants} {
 		for _, r := range roles[section] {
-			fmt.Fprintf(w, "-- dbdr:role %s %s\n", section, quoteIdent(strings.ReplaceAll(r, "\n", " ")))
+			fmt.Fprintf(w, "-- dbdr:role %s %s\n", section, quoteIdent(safe.Line(r)))
 		}
 	}
 
@@ -338,6 +337,7 @@ func (d *Dumper) dumpSchema(ctx context.Context, w io.Writer, cfg *config.Config
 	// not checked when the function is created; a body may mention a
 	// table that is created further down.
 	fmt.Fprintf(w, "SELECT pg_catalog.set_config('search_path', '', false);\n")
+	fmt.Fprintf(w, "SET standard_conforming_strings = on;\n")
 	fmt.Fprintf(w, "SET check_function_bodies = false;\n\n")
 
 	var schemaStmts []string
@@ -364,13 +364,13 @@ func (d *Dumper) dumpSchema(ctx context.Context, w io.Writer, cfg *config.Config
 		// data-only load into a database that already has them is
 		// checked against them row by row, and can be refused.
 		note := fmt.Sprintf("foreign-key cycle among: %v (restore the schema and the data in one run: the foreign keys are added after the rows. A data-only load into tables that already have them can be refused by those foreign keys)", c.fkCycle)
-		fmt.Fprintf(w, "-- note: %s\n\n", note)
-		fmt.Fprintf(os.Stderr, "note: %s\n", note)
+		fmt.Fprintf(w, "-- note: %s\n\n", safe.Line(note))
+		fmt.Fprintf(safe.Stderr, "note: %s\n", note)
 	}
 	if len(c.itemCycle) > 0 {
 		note := fmt.Sprintf("these objects need each other to exist first, and are written in name order: %v. If the file does not apply, create them by hand", c.itemCycle)
-		fmt.Fprintf(w, "-- note: %s\n\n", note)
-		fmt.Fprintf(os.Stderr, "note: %s\n", note)
+		fmt.Fprintf(w, "-- note: %s\n\n", safe.Line(note))
+		fmt.Fprintf(safe.Stderr, "note: %s\n", note)
 	}
 
 	fmt.Fprintf(w, "-- note: materialized views are created WITH NO DATA and populated by\n")
@@ -426,6 +426,7 @@ func (d *Dumper) dumpSchema(ctx context.Context, w io.Writer, cfg *config.Config
 
 	// ---- post-data: what is better, or only possible, once the rows are in ----
 	fmt.Fprintf(w, "-- dbdr:section %s\n", sectionPostData)
+	fmt.Fprintf(w, "SET standard_conforming_strings = on;\n")
 	fmt.Fprintf(w, "SELECT pg_catalog.set_config('search_path', '', false);\n\n")
 
 	block(w, "Indexes (built once, after the rows are loaded)", indexStatements(ordered))

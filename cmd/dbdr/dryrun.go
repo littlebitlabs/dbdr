@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -16,6 +17,7 @@ import (
 	"github.com/littlebitlabs/dbdr/internal/exitcode"
 	"github.com/littlebitlabs/dbdr/internal/portable"
 	"github.com/littlebitlabs/dbdr/internal/report"
+	"github.com/littlebitlabs/dbdr/internal/safe"
 	"github.com/littlebitlabs/dbdr/internal/schema"
 	"github.com/littlebitlabs/dbdr/internal/store"
 )
@@ -48,11 +50,11 @@ func printChecks(scope string, checks []dumper.Check) int {
 }
 
 // dryRunOut is stdout, unless the JSON result is going there.
-func dryRunOut() *os.File {
+func dryRunOut() io.Writer {
 	if outcome.resultToStdout {
-		return os.Stderr
+		return safe.Stderr
 	}
-	return os.Stdout
+	return safe.Stdout
 }
 
 func dryRunVerdict(failed int, what string) error {
@@ -137,6 +139,12 @@ func dryRunDump(ctx context.Context, d dumper.Dumper, cfg *config.Config, s3 *st
 	if cfg.Base != nil {
 		failed += printChecks("", []dumper.Check{{Name: "base", Status: dumper.CheckOK,
 			Detail: "an increment on top of " + cfg.BaseFile + "; the sizes below are of a full dump, which is the most it can be"}})
+	}
+
+	if cfg.Format == config.FormatNative && !cfg.SchemaOnly {
+		if err := checkEntryNames(cfg); err != nil {
+			failed += printChecks("", []dumper.Check{{Name: "names", Status: dumper.CheckFail, Detail: err.Error()}})
+		}
 	}
 
 	var total dumper.DumpEstimate
@@ -249,9 +257,15 @@ func restorePlans(rargs *restoreArgs, files *dumpFiles, schemaStmts []string, po
 			return nil, usageError(fmt.Errorf("--database (or -db) is required to load %s without a paired --schema", rargs.DataPath))
 		}
 		p := plan(name)
-		for _, t := range tables {
-			p.Tables = append(p.Tables, portableTableName(t, rargs.DatabaseType))
+		p.Columns = map[string][]schema.Column{}
+		add := func(tables []schema.Table) {
+			for _, t := range tables {
+				name := portableTableName(t, rargs.DatabaseType)
+				p.Tables = append(p.Tables, name)
+				p.Columns[name] = t.Columns
+			}
 		}
+		add(tables)
 		if portableDB == nil {
 			// No schema file says which tables the data is for; the
 			// data files name them.
@@ -259,9 +273,7 @@ func restorePlans(rargs *restoreArgs, files *dumpFiles, schemaStmts []string, po
 			if err != nil {
 				return nil, err
 			}
-			for _, t := range keptTables(rargs.Tables, in) {
-				p.Tables = append(p.Tables, portableTableName(t, rargs.DatabaseType))
-			}
+			add(keptTables(rargs.Tables, in))
 		}
 		for _, path := range files.rows {
 			if f, err := files.get(path); err == nil {

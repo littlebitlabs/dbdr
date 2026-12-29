@@ -41,8 +41,8 @@ import (
 	"fmt"
 	"github.com/littlebitlabs/dbdr/internal/exitcode"
 	"github.com/littlebitlabs/dbdr/internal/formatver"
+	"github.com/littlebitlabs/dbdr/internal/safe"
 	"io"
-	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -223,7 +223,7 @@ func (d *Dumper) layerOf(ctx context.Context, cfg *config.Config, e *entity) (in
 		t.Whole = false
 		cfg.Report.AddRows(cfg.Database, e.key(), rows, true)
 		cfg.Report.SetHeld(cfg.Database, e.key(), report.HeldNone)
-		fmt.Fprintf(os.Stderr, "\n  %s: unchanged", e.qualifiedName())
+		fmt.Fprintf(safe.Stderr, "\n  %s: unchanged", e.qualifiedName())
 	}
 	return t, nil
 }
@@ -291,24 +291,24 @@ func dumpEntityNative(ctx context.Context, conn *pgx.Conn, spool *compress.Spool
 		return err
 	}
 
-	fmt.Fprintf(os.Stderr, "\n  %s: computing %d range boundaries on %s...", e.qualifiedName(), numRanges-1, splitCol)
+	fmt.Fprintf(safe.Stderr, "\n  %s: computing %d range boundaries on %s...", e.qualifiedName(), numRanges-1, splitCol)
 	start := time.Now()
 	boundaries, err := computeRangeBoundaries(ctx, conn, e, splitColRaw, splitCol, numRanges)
 	if err != nil {
-		fmt.Fprintln(os.Stderr)
+		fmt.Fprintln(safe.Stderr)
 		return fmt.Errorf("compute range boundaries: %w", err)
 	}
-	fmt.Fprintf(os.Stderr, " done in %s\n", time.Since(start).Round(time.Millisecond))
+	fmt.Fprintf(safe.Stderr, " done in %s\n", time.Since(start).Round(time.Millisecond))
 
 	predicates := buildRangePredicates(splitCol, boundaries)
 	for i, predicate := range predicates {
-		fmt.Fprintf(os.Stderr, "  %s: range %d/%d...", e.qualifiedName(), i+1, len(predicates))
+		fmt.Fprintf(safe.Stderr, "  %s: range %d/%d...", e.qualifiedName(), i+1, len(predicates))
 		rangeStart := time.Now()
 		if err := fetchRangeNative(ctx, conn, spool, cfg, e, predicate, dst); err != nil {
-			fmt.Fprintln(os.Stderr)
+			fmt.Fprintln(safe.Stderr)
 			return err
 		}
-		fmt.Fprintf(os.Stderr, " done in %s\n", time.Since(rangeStart).Round(time.Millisecond))
+		fmt.Fprintf(safe.Stderr, " done in %s\n", time.Since(rangeStart).Round(time.Millisecond))
 	}
 
 	_, err = dst.Write(pgCopyTrailer)
@@ -585,10 +585,44 @@ func spoolRange(ctx context.Context, copyOut copyOuter, spool *compress.Spool, r
 		if backoff > 30*time.Second {
 			backoff = 30 * time.Second
 		}
-		fmt.Fprintf(os.Stderr, "\n  fetch attempt %d/%d failed (%v), retrying in %s...", attempt, maxAttempts, err, backoff)
+		fmt.Fprintf(safe.Stderr, "\n  fetch attempt %d/%d failed (%v), retrying in %s...", attempt, maxAttempts, err, backoff)
 		sleep(backoff)
 	}
 	return lastErr
+}
+
+// tableOf finds the table that an archive names "<schema>.<table>". With
+// more than one dot in it the server is asked, because either part can
+// have dots of its own.
+func tableOf(ctx context.Context, conn *pgx.Conn, table string) (schema, name string, err error) {
+	schema, name = splitTableName(table)
+	if !strings.Contains(name, ".") {
+		return schema, name, nil
+	}
+	rows, err := conn.Query(ctx, `SELECT n.nspname, c.relname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+		WHERE n.nspname || '.' || c.relname = $1 AND c.relkind IN ('r', 'p', 'f', 'v', 'm')`, table)
+	if err != nil {
+		return "", "", fmt.Errorf("look up %s: %w", table, err)
+	}
+	defer rows.Close()
+	found := 0
+	for ; rows.Next(); found++ {
+		if err := rows.Scan(&schema, &name); err != nil {
+			return "", "", fmt.Errorf("look up %s: %w", table, err)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return "", "", fmt.Errorf("look up %s: %w", table, err)
+	}
+	if found > 1 {
+		return "", "", exitcode.Wrap(exitcode.Refused, sameKeyError(table))
+	}
+	return schema, name, nil
+}
+
+// sameKeyError is about "a.b"."c" and "a"."b.c".
+func sameKeyError(key string) error {
+	return fmt.Errorf("the database has two tables that both read %q, one with a dot in the name of its schema and one with a dot in its own: dbdr cannot tell them apart. Rename one", key)
 }
 
 // splitTableName splits an archive entry's "<schema>.<table>" name; a
@@ -607,7 +641,10 @@ func (d *Dumper) HasRows(ctx context.Context, cfg *config.Config, database, tabl
 	if err != nil {
 		return false, err
 	}
-	schema, name := splitTableName(table)
+	schema, name, err := tableOf(ctx, conn, table)
+	if err != nil {
+		return false, err
+	}
 	return hasRows(ctx, conn, quoteIdent(schema)+"."+quoteIdent(name))
 }
 
@@ -645,7 +682,10 @@ func (d *Dumper) RestoreNative(ctx context.Context, cfg *config.Config, database
 		return err
 	}
 
-	schema, name := splitTableName(table)
+	schema, name, err := tableOf(ctx, conn, table)
+	if err != nil {
+		return err
+	}
 	target := quoteIdent(schema) + "." + quoteIdent(name)
 	cols, err := destColumns(ctx, conn, schema, name)
 	if err != nil {
@@ -656,7 +696,7 @@ func (d *Dumper) RestoreNative(ctx context.Context, cfg *config.Config, database
 		return err
 	}
 	if len(extra) > 0 {
-		fmt.Fprintf(os.Stderr, " (the dump has no value for %s: left to the column default)", strings.Join(extra, ", "))
+		fmt.Fprintf(safe.Stderr, " (the dump has no value for %s: left to the column default)", strings.Join(extra, ", "))
 	}
 
 	hadRows, err := hasRows(ctx, conn, target)
@@ -708,7 +748,7 @@ func (d *Dumper) RestoreNative(ctx context.Context, cfg *config.Config, database
 		if _, terr := conn.Exec(ctx, "TRUNCATE TABLE "+target); terr != nil {
 			return fail(fmt.Sprintf("not retried, because the table could not be emptied first (%v); %s", terr, unknown))
 		}
-		fmt.Fprintf(os.Stderr, "\n  retrying %s (attempt %d/%d) after: %v; table emptied...", target, attempt+1, maxAttempts, err)
+		fmt.Fprintf(safe.Stderr, "\n  retrying %s (attempt %d/%d) after: %v; table emptied...", target, attempt+1, maxAttempts, err)
 	}
 }
 

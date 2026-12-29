@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"os"
 	"strings"
+
+	"github.com/littlebitlabs/dbdr/internal/safe"
 )
 
 // TLSMode says whether, and how strictly, connections to the database are
@@ -99,7 +101,7 @@ func RegisterTLSFlags(fs *flag.FlagSet) func() (TLS, error) {
 			return TLS{}, err
 		}
 		if m == TLSDisable {
-			fmt.Fprintln(os.Stderr, DisableWarning)
+			fmt.Fprintln(safe.Stderr, DisableWarning)
 		}
 		return t, nil
 	}

@@ -10,6 +10,7 @@ import (
 	"github.com/littlebitlabs/dbdr/internal/envelope"
 	"github.com/littlebitlabs/dbdr/internal/exitcode"
 	"github.com/littlebitlabs/dbdr/internal/portable"
+	"github.com/littlebitlabs/dbdr/internal/safe"
 	"github.com/littlebitlabs/dbdr/internal/schema"
 	"github.com/littlebitlabs/dbdr/internal/store"
 )
@@ -97,7 +98,7 @@ func (fs *dumpFiles) read(path string, f store.File) (*dumpFile, error) {
 	if err != nil {
 		return nil, err
 	}
-	fmt.Fprintf(os.Stderr, "checking encrypted file %s (%s)...\n", path, human(f.Size()))
+	fmt.Fprintf(safe.Stderr, "checking encrypted file %s (%s)...\n", path, human(f.Size()))
 	if err := r.Verify(); err != nil {
 		return nil, err
 	}

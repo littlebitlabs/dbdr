@@ -12,6 +12,7 @@ import (
 	"github.com/littlebitlabs/dbdr/internal/config"
 	"github.com/littlebitlabs/dbdr/internal/envelope"
 	"github.com/littlebitlabs/dbdr/internal/exitcode"
+	"github.com/littlebitlabs/dbdr/internal/safe"
 	"github.com/littlebitlabs/dbdr/internal/store"
 )
 
@@ -98,7 +99,7 @@ func parseDecryptArgs(args []string) (path, output string, key *envelope.Private
 }
 
 func printDecryptUsage() {
-	fmt.Fprint(os.Stderr, `dbdr decrypt - write the plain content of an encrypted dump file
+	fmt.Fprint(safe.Stderr, `dbdr decrypt - write the plain content of an encrypted dump file
 
 Usage:
   dbdr decrypt --decrypt-key=<file> <file.enc>             to stdout

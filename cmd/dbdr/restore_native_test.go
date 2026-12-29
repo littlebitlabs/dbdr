@@ -148,6 +148,9 @@ func TestSchemaDatabase(t *testing.T) {
 		`CREATE DATABASE "My ""DB"""`:            `My "DB"`,
 		"create database plain":                  "plain",
 		"CREATE DATABASE IF NOT EXISTS `a.b`":    "a.b",
+		"CREATE DATABASE IF NOT EXISTS `h\\\\d`": `h\d`,
+		"CREATE DATABASE IF NOT EXISTS `h\\d`":   `h\d`, // written by v0.23.1, read so by the server
+		"CREATE DATABASE IF NOT EXISTS `a\\`b`;": "a`b",
 	}
 	for stmt, want := range cases {
 		if got, ok := schemaDatabase([]string{"CREATE TABLE x (a Int8)", stmt}); !ok || got != want {

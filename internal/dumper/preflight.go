@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/littlebitlabs/dbdr/internal/config"
+	"github.com/littlebitlabs/dbdr/internal/schema"
 )
 
 // Check statuses.
@@ -44,6 +45,8 @@ type RestorePlan struct {
 	// Tables are the tables data would be loaded into, spelled as the
 	// destination engine names them.
 	Tables []string
+	// Columns are those of each table in the files of a portable dump.
+	Columns map[string][]schema.Column
 	// AppliesSchema is true when the run would create the database's
 	// objects (a --schema file is given).
 	AppliesSchema bool

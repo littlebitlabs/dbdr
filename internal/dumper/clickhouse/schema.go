@@ -5,6 +5,8 @@ import (
 	"io"
 	"sort"
 	"strings"
+
+	"github.com/littlebitlabs/dbdr/internal/safe"
 )
 
 // writeDropViewsPreamble drops every View and MaterializedView in entities
@@ -50,7 +52,7 @@ func writeDropViewsPreamble(w io.Writer, database string, entities []*entity) {
 // again right before the CREATE would just be a no-op duplicate.
 func writeSchema(w io.Writer, e *entity, addDrop bool) error {
 	fmt.Fprintf(w, "-- ----------------------------\n")
-	fmt.Fprintf(w, "-- %s: %s.%s (%s)\n", entityLabel(e), e.Database, e.Name, e.Engine)
+	fmt.Fprintf(w, "-- %s\n", safe.Line(fmt.Sprintf("%s: %s.%s (%s)", entityLabel(e), e.Database, e.Name, e.Engine)))
 	fmt.Fprintf(w, "-- ----------------------------\n")
 
 	isViewOrMV := e.Engine == "View" || e.Engine == "MaterializedView"
@@ -84,6 +86,36 @@ func entityLabel(e *entity) string {
 	}
 }
 
-func quoteIdent(name string) string {
-	return "`" + strings.ReplaceAll(name, "`", "``") + "`"
+// quoteIdent writes a name for SQL as the server itself does in
+// create_table_query. A backslash is an escape between backticks too, so
+// that a name with one that is not escaped is another name, and can end
+// the quotes early (bug 0029).
+func quoteIdent(name string) string { return quote(name, '`') }
+
+// quote puts s between two quote characters: a name between backticks, a
+// string between single quotes. It goes byte by byte, because a name or a
+// String need not be UTF-8.
+func quote(s string, q byte) string {
+	var b strings.Builder
+	b.Grow(len(s) + 2)
+	b.WriteByte(q)
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if e := strings.IndexByte(escaped, c); e >= 0 {
+			b.WriteByte('\\')
+			c = escapes[e]
+		} else if c == '\\' || c == q {
+			b.WriteByte('\\')
+		}
+		b.WriteByte(c)
+	}
+	b.WriteByte(q)
+	return b.String()
 }
+
+// The characters that the server writes, and reads, as a backslash and a
+// letter. clauseReader.quoted undoes them.
+const (
+	escaped = "\b\f\n\r\t\x00"
+	escapes = "bfnrt0"
+)

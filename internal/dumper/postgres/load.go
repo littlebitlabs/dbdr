@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
 	"sort"
 	"strings"
 
@@ -13,6 +12,7 @@ import (
 
 	"github.com/littlebitlabs/dbdr/internal/config"
 	"github.com/littlebitlabs/dbdr/internal/exitcode"
+	"github.com/littlebitlabs/dbdr/internal/safe"
 )
 
 // dumpColumns is the columns a native dump of e holds, in the order it
@@ -188,7 +188,7 @@ func withTriggersOff(ctx context.Context, conn *pgx.Conn, cfg *config.Config, sc
 			return fmt.Errorf("load %s: switch off trigger %s: %w", target, t.Name, err)
 		}
 	}
-	fmt.Fprintf(os.Stderr, " (%d trigger(s) switched off for the load)", len(trigs))
+	fmt.Fprintf(safe.Stderr, " (%d trigger(s) switched off for the load)", len(trigs))
 	if err := load(); err != nil {
 		rollback()
 		return err

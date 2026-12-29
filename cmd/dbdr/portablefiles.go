@@ -4,7 +4,6 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
-	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -16,6 +15,7 @@ import (
 	"github.com/littlebitlabs/dbdr/internal/formatver"
 	"github.com/littlebitlabs/dbdr/internal/portable"
 	"github.com/littlebitlabs/dbdr/internal/report"
+	"github.com/littlebitlabs/dbdr/internal/safe"
 	"github.com/littlebitlabs/dbdr/internal/schema"
 	"github.com/littlebitlabs/dbdr/internal/store"
 	"github.com/littlebitlabs/dbdr/internal/tablefilter"
@@ -83,7 +83,7 @@ func (df *dumpFiles) locatePortableData(dataPath string, db *schema.Database, f 
 	case db == nil && df.version >= formatver.QualifiedNames && oldest < formatver.QualifiedNames:
 		return nil, exitcode.Wrap(exitcode.Archive, fmt.Errorf("the files named after %s are of two dumps: some name their tables with the schema, and some without. Nothing was changed. Move those of the other dump away, or put the manifest beside the files", dataPath))
 	case db == nil && len(found) > 0:
-		fmt.Fprintf(os.Stderr, "note: no manifest and no --schema: cannot tell whether every file of this dump is here\n")
+		fmt.Fprintf(safe.Stderr, "note: no manifest and no --schema: cannot tell whether every file of this dump is here\n")
 	}
 	if len(found) == 0 {
 		return nil, exitcode.Wrap(exitcode.Archive, fmt.Errorf("no portable data file found at or named after %s. Nothing was changed", dataPath))
@@ -437,7 +437,7 @@ func (m *portableManifest) check(dataPath string, found []string, db *schema.Dat
 		case ok && listed[name]:
 			// Of another database of the same dump.
 		default:
-			fmt.Fprintf(os.Stderr, "not loaded: %s is not part of this dump (%s does not list it)\n", p, m.path)
+			fmt.Fprintf(safe.Stderr, "not loaded: %s is not part of this dump (%s does not list it)\n", p, m.path)
 		}
 	}
 	for _, name := range order {

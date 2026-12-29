@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"os"
 	"slices"
 	"strconv"
 	"strings"
@@ -19,6 +18,7 @@ import (
 	"github.com/littlebitlabs/dbdr/internal/exitcode"
 	"github.com/littlebitlabs/dbdr/internal/report"
 	"github.com/littlebitlabs/dbdr/internal/resume"
+	"github.com/littlebitlabs/dbdr/internal/safe"
 )
 
 // This file is --resume, for a dump and for a restore (issue #36;
@@ -82,7 +82,7 @@ func resumeDump(ctx context.Context, cfg *config.Config, d dumper.Dumper, rep *r
 		for _, p := range st.Files() {
 			rep.AddFile(p)
 		}
-		fmt.Fprintf(os.Stderr, "resuming the dump begun %s: %d table(s) are finished\n",
+		fmt.Fprintf(safe.Stderr, "resuming the dump begun %s: %d table(s) are finished\n",
 			runs[0].Format("2006-01-02 15:04:05 MST"), st.FinishedTables())
 		if cfg.DatabaseType == config.Postgres {
 			for _, db := range cfg.Databases {
@@ -90,7 +90,7 @@ func resumeDump(ctx context.Context, cfg *config.Config, d dumper.Dumper, rep *r
 					rep.SetNotOneMoment(db)
 				}
 			}
-			warnNotOneMoment(os.Stderr, rep)
+			warnNotOneMoment(safe.Stderr, rep)
 		}
 	}
 	rep.SealEach()
@@ -121,7 +121,7 @@ func skipFinished(cfg *config.Config, database string) bool {
 	if !cfg.Resume.DatabaseFinished(database) {
 		return false
 	}
-	fmt.Fprintf(os.Stderr, "database %q: finished before the dump was interrupted\n", database)
+	fmt.Fprintf(safe.Stderr, "database %q: finished before the dump was interrupted\n", database)
 	return true
 }
 
@@ -230,7 +230,7 @@ func resumeRestore(ctx context.Context, d dumper.Dumper, cfg *config.Config, rar
 		return err
 	}
 	if r.Continues() {
-		fmt.Fprintf(os.Stderr, "resuming the restore: %d table(s) are loaded\n", r.FinishedTables())
+		fmt.Fprintf(safe.Stderr, "resuming the restore: %d table(s) are loaded\n", r.FinishedTables())
 	}
 	r.Expect = expectedRows(rargs)
 	cfg.Loaded = r
@@ -298,7 +298,7 @@ func beginTable(ctx context.Context, d dumper.Dumper, cfg *config.Config, databa
 	}
 	name := database + "." + table
 	if r.InProgress(database, table) {
-		fmt.Fprintf(os.Stderr, "%s: emptied, to be loaded again\n", name)
+		fmt.Fprintf(safe.Stderr, "%s: emptied, to be loaded again\n", name)
 		if err := d.(dumper.Resumer).EmptyTable(ctx, cfg, database, table); err != nil {
 			return false, err
 		}

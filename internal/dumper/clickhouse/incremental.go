@@ -6,7 +6,6 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"os"
 	"strings"
 
 	"github.com/ClickHouse/clickhouse-go/v2"
@@ -16,6 +15,7 @@ import (
 	"github.com/littlebitlabs/dbdr/internal/exitcode"
 	"github.com/littlebitlabs/dbdr/internal/increment"
 	"github.com/littlebitlabs/dbdr/internal/report"
+	"github.com/littlebitlabs/dbdr/internal/safe"
 )
 
 // This file finds what changed since an earlier dump (issue #35;
@@ -179,9 +179,9 @@ func (d *Dumper) sayUseless(cfg *config.Config) {
 	switch {
 	case !cfg.Base.Has(cfg.Database):
 	case d.partsDenied:
-		fmt.Fprintf(os.Stderr, "\nwarning: this login may not read system.parts, so nothing tells what changed: every table of %q was dumped whole, and the next increment will be too. Grant it: GRANT SELECT ON system.parts TO %s\n", cfg.Database, quoteIdent(cfg.Username))
+		fmt.Fprintf(safe.Stderr, "\nwarning: this login may not read system.parts, so nothing tells what changed: every table of %q was dumped whole, and the next increment will be too. Grant it: GRANT SELECT ON system.parts TO %s\n", cfg.Database, quoteIdent(cfg.Username))
 	case !cfg.Base.Records(cfg.Database):
-		fmt.Fprintf(os.Stderr, "\nwarning: the base does not say what the partitions of %q held (its login could not read system.parts, or no table is a MergeTree table in a database with UUIDs), so every table was dumped whole\n", cfg.Database)
+		fmt.Fprintf(safe.Stderr, "\nwarning: the base does not say what the partitions of %q held (its login could not read system.parts, or no table is a MergeTree table in a database with UUIDs), so every table was dumped whole\n", cfg.Database)
 	}
 }
 
@@ -189,9 +189,9 @@ func sayLayer(e *entity, t increment.Table, of int) {
 	switch {
 	case t.Whole:
 	case t.Unchanged():
-		fmt.Fprintf(os.Stderr, "\n  %s.%s: unchanged", e.Database, e.Name)
+		fmt.Fprintf(safe.Stderr, "\n  %s.%s: unchanged", e.Database, e.Name)
 	default:
-		fmt.Fprintf(os.Stderr, "\n  %s.%s: %d of %d partition(s) changed, %d gone", e.Database, e.Name, len(t.Replaced), of, len(t.Gone))
+		fmt.Fprintf(safe.Stderr, "\n  %s.%s: %d of %d partition(s) changed, %d gone", e.Database, e.Name, len(t.Replaced), of, len(t.Gone))
 	}
 }
 

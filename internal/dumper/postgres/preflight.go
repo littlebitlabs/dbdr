@@ -239,9 +239,12 @@ func (d *Dumper) PreflightRestore(ctx context.Context, cfg *config.Config, plan 
 		}
 	}
 	for _, t := range plan.Tables {
-		schema, name := splitTableName(t)
+		schema, name, err := tableOf(ctx, conn, t)
+		if err != nil {
+			return nil, err
+		}
 		var mayInsert, schemaExists, mayCreateIn bool
-		err := conn.QueryRow(ctx, `SELECT has_table_privilege(c.oid, 'INSERT') FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+		err = conn.QueryRow(ctx, `SELECT has_table_privilege(c.oid, 'INSERT') FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
 			WHERE n.nspname = $1 AND c.relname = $2`, schema, name).Scan(&mayInsert)
 		if errors.Is(err, pgx.ErrNoRows) {
 			// The table is not there. With a schema file the run creates it.

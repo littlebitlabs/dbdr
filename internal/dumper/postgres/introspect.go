@@ -5,6 +5,8 @@ import (
 	"fmt"
 
 	"github.com/jackc/pgx/v5"
+
+	"github.com/littlebitlabs/dbdr/internal/exitcode"
 )
 
 // systemSchemas are never meaningful dump targets.
@@ -111,6 +113,9 @@ func introspectRelations(ctx context.Context, conn *pgx.Conn) ([]*entity, map[st
 		}
 
 		e := &entity{Schema: schema, Name: name, Kind: kind, PartitionKey: partKey, Options: options}
+		if _, twice := oidByKey[e.key()]; twice {
+			return nil, nil, exitcode.Wrap(exitcode.Refused, sameKeyError(e.key()))
+		}
 		if isPartition {
 			e.PartitionBound = partBound
 			partitions[e.key()] = true

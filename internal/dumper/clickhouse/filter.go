@@ -2,12 +2,12 @@ package clickhouse
 
 import (
 	"fmt"
-	"os"
 	"sort"
 	"strings"
 
 	"github.com/littlebitlabs/dbdr/internal/config"
 	"github.com/littlebitlabs/dbdr/internal/exitcode"
+	"github.com/littlebitlabs/dbdr/internal/safe"
 )
 
 // applyTableFilter returns the entities --include-table and
@@ -111,7 +111,7 @@ func filterTables(entities []*entity, cfg *config.Config, writesSchema bool) ([]
 			names = append(names, cfg.Database+"."+n)
 		}
 		sort.Strings(names)
-		fmt.Fprintf(os.Stderr, "left out by --include-table/--exclude-table (%d): %s\n", len(names), strings.Join(names, ", "))
+		fmt.Fprintf(safe.Stderr, "left out by --include-table/--exclude-table (%d): %s\n", len(names), strings.Join(names, ", "))
 		for n := range left {
 			cfg.Report.AddLeftOut(cfg.Database, n+" (table filter)")
 		}

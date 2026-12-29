@@ -168,7 +168,7 @@ func (d *Dumper) PreflightRestore(ctx context.Context, cfg *config.Config, plan 
 	}
 	checks = append(checks, g)
 
-	var nonEmpty, absent []string
+	var nonEmpty, absent, unlike []string
 	for _, t := range plan.Tables {
 		var exists uint64
 		if err := d.conn.QueryRow(ctx, "SELECT count() FROM system.tables WHERE database = ? AND name = ?", plan.Database, t).Scan(&exists); err != nil {
@@ -177,6 +177,17 @@ func (d *Dumper) PreflightRestore(ctx context.Context, cfg *config.Config, plan 
 		if exists == 0 {
 			absent = append(absent, t)
 			continue
+		}
+		if cols := plan.Columns[t]; len(cols) > 0 {
+			if _, byList := portableInsert(plan.Database, t, cols); !byList {
+				there, err := d.insertColumns(ctx, plan.Database, t)
+				if err != nil {
+					return nil, fmt.Errorf("read the columns of %s.%s: %w", plan.Database, t, err)
+				}
+				if _, err := matchColumns(there, cols); err != nil {
+					unlike = append(unlike, fmt.Sprintf("%s: %v", t, err))
+				}
+			}
 		}
 		var n uint64
 		if err := d.conn.QueryRow(ctx, fmt.Sprintf("SELECT count() FROM %s.%s", quoteIdent(plan.Database), quoteIdent(t))).Scan(&n); err != nil {
@@ -199,6 +210,9 @@ func (d *Dumper) PreflightRestore(ctx context.Context, cfg *config.Config, plan 
 		e.Detail = fmt.Sprintf("%d destination table(s) already hold rows: %s", len(nonEmpty), strings.Join(nonEmpty, ", "))
 	}
 	checks = append(checks, e)
+	if len(unlike) > 0 {
+		checks = append(checks, dumper.Check{Name: "columns", Status: dumper.CheckFail, Detail: strings.Join(unlike, "; ")})
+	}
 
 	disk := dumper.Check{Name: "disk", Status: dumper.CheckOK}
 	var free uint64
@@ -212,6 +226,25 @@ func (d *Dumper) PreflightRestore(ctx context.Context, cfg *config.Config, plan 
 		disk.Detail = fmt.Sprintf("%s of data to load (uncompressed; it takes less once stored), and the server's default disk has %s free", humanBytes(plan.DataBytes), humanBytes(int64(free)))
 	}
 	return append(checks, disk), nil
+}
+
+// insertColumns are the columns that an INSERT without a column list has a
+// value for.
+func (d *Dumper) insertColumns(ctx context.Context, database, table string) ([]string, error) {
+	rows, err := d.conn.Query(ctx, "SELECT name FROM system.columns WHERE database = ? AND table = ? AND default_kind NOT IN ('MATERIALIZED', 'ALIAS', 'EPHEMERAL') ORDER BY position", database, table)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var names []string
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return nil, err
+		}
+		names = append(names, name)
+	}
+	return names, rows.Err()
 }
 
 func firstLine(err error) string {

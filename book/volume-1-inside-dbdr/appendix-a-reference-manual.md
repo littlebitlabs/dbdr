@@ -386,7 +386,7 @@ The `name` of a table is, by format version:
 | `format_version` | `name` | Written for |
 |---|---|---|
 | none, 1 | the table's name, as it is | ClickHouse, and PostgreSQL if every table is in `public` |
-| 3 | `schema.table`, or `table` from ClickHouse, with `%` `.` `/` `\` inside a part written `%25` `%2E` `%2F` `%5C` | PostgreSQL if a table is elsewhere or its name has one of the four; ClickHouse if a table's name has a `/` or `\` |
+| 3 | `schema.table`, or `table` from ClickHouse, with `%` `.` `/` `\` and NUL inside a part written `%25` `%2E` `%2F` `%5C` `%00` | PostgreSQL if a table is elsewhere or its name has one of these; ClickHouse if a table's name has a `/`, `\` or NUL |
 
 Version 2 is the native archive of an increment, never a `.dbdata` file.
 

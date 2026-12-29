@@ -18,7 +18,6 @@ import (
 	"io"
 	"net"
 	"net/url"
-	"os"
 	"sort"
 	"strconv"
 	"strings"
@@ -29,6 +28,7 @@ import (
 	"github.com/littlebitlabs/dbdr/internal/config"
 	"github.com/littlebitlabs/dbdr/internal/dumper"
 	"github.com/littlebitlabs/dbdr/internal/limit"
+	"github.com/littlebitlabs/dbdr/internal/safe"
 )
 
 func init() {
@@ -198,6 +198,9 @@ func (d *Dumper) connConfig(database string) (*pgx.ConnConfig, error) {
 		return nil, fmt.Errorf("postgres: %w", err)
 	}
 	cc.TLSConfig = tlsCfg
+	// A server may have it off, and then reads a backslash in a string as an
+	// escape, whatever a schema file or a statement of dbdr meant by it.
+	cc.RuntimeParams["standard_conforming_strings"] = "on"
 	if rate := d.limits.Rate; rate != nil {
 		cc.DialFunc = pgconn.DialFunc(rate.Dial(cc.DialFunc))
 	}
@@ -316,7 +319,9 @@ func parseCreateDatabase(statement string) (name string, ok bool) {
 		return "", false
 	}
 	rest := strings.TrimSpace(s[len(prefix):])
-	rest = strings.Trim(rest, `"`)
+	if len(rest) >= 2 && rest[0] == '"' && rest[len(rest)-1] == '"' {
+		rest = strings.ReplaceAll(rest[1:len(rest)-1], `""`, `"`)
+	}
 	if rest == "" {
 		return "", false
 	}
@@ -364,12 +369,12 @@ func (d *Dumper) Finalize(ctx context.Context, cfg *config.Config) error {
 
 		for _, mv := range pending {
 			target := quoteIdent(mv.schema) + "." + quoteIdent(mv.name)
-			fmt.Fprintf(os.Stderr, "refreshing materialized view %s.%s...", dbName, target)
+			fmt.Fprintf(safe.Stderr, "refreshing materialized view %s.%s...", dbName, target)
 			if _, err := conn.Exec(ctx, fmt.Sprintf("REFRESH MATERIALIZED VIEW %s", target)); err != nil {
-				fmt.Fprintln(os.Stderr)
+				fmt.Fprintln(safe.Stderr)
 				return fmt.Errorf("postgres: refresh materialized view %s.%s: %w", dbName, target, err)
 			}
-			fmt.Fprintln(os.Stderr, " done")
+			fmt.Fprintln(safe.Stderr, " done")
 		}
 	}
 	return nil

@@ -255,7 +255,7 @@ func splitSQL(src string, d sqlDialect) *sqlFile {
 			prevWord = ""
 
 		case c == '"':
-			i = quoted(i, '"', false)
+			i = quoted(i, '"', d.backslashEscapes)
 			prevWord = ""
 
 		case c == '`' && d.backticks:

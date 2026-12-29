@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io"
 	"net"
-	"os"
 	"reflect"
 	"strings"
 	"time"
@@ -18,6 +17,7 @@ import (
 	"github.com/littlebitlabs/dbdr/internal/compress"
 	"github.com/littlebitlabs/dbdr/internal/config"
 	"github.com/littlebitlabs/dbdr/internal/report"
+	"github.com/littlebitlabs/dbdr/internal/safe"
 )
 
 // defaultFetchBatchSize is the row count per extraction chunk when
@@ -178,8 +178,19 @@ func splitTopLevelExpressions(s string) []string {
 	var result []string
 	depth := 0
 	start := 0
+	var quote rune // set inside a quoted name or string
+	escaped := false
 	for i, r := range s {
+		if quote != 0 {
+			if !escaped && r == quote {
+				quote = 0
+			}
+			escaped = !escaped && r == '\\'
+			continue
+		}
 		switch r {
+		case '`', '\'':
+			quote = r
 		case '(', '[':
 			depth++
 		case ')', ']':
@@ -323,7 +334,7 @@ func singleRowInsertWarning(database, table string, rows int, splitInsert bool) 
 
 func warnSingleRowInserts(e *entity, cfg *config.Config, rows int) {
 	if msg := singleRowInsertWarning(e.Database, e.Name, rows, cfg.SplitInsert); msg != "" {
-		fmt.Fprintln(os.Stderr, msg)
+		fmt.Fprintln(safe.Stderr, msg)
 	}
 }
 

@@ -10,7 +10,6 @@ import (
 	"io"
 	"net/http"
 	"net/url"
-	"os"
 	"slices"
 	"sort"
 	"strings"
@@ -21,6 +20,7 @@ import (
 	"github.com/littlebitlabs/dbdr/internal/config"
 	"github.com/littlebitlabs/dbdr/internal/dumper"
 	"github.com/littlebitlabs/dbdr/internal/exitcode"
+	"github.com/littlebitlabs/dbdr/internal/safe"
 )
 
 // This file is the ClickHouse side of `dbdr restore` for a native
@@ -233,7 +233,7 @@ func (l *nativeLoader) load(ctx context.Context, database, table string, open fu
 		if _, terr := l.query(ctx, "TRUNCATE TABLE "+l.tableName(database, table)); terr != nil {
 			return fail(fmt.Sprintf("not retried, because the table could not be emptied first (%v); %s", terr, partial))
 		}
-		fmt.Fprintf(os.Stderr, "\n  retrying %s (attempt %d/%d) after: %v; table emptied...", name, attempt+1, maxAttempts, err)
+		fmt.Fprintf(safe.Stderr, "\n  retrying %s (attempt %d/%d) after: %v; table emptied...", name, attempt+1, maxAttempts, err)
 	}
 }
 
@@ -594,7 +594,7 @@ func (l *nativeLoader) findHidden(ctx context.Context, views []viewInfo, load na
 			return nil, exitcode.Wrap(exitcode.Refused, fmt.Errorf("materialized view %s.%s refreshes itself and appends (REFRESH ... APPEND): attached again after the load, it would add rows to the restored ones. Nothing was loaded. Restore with --exclude-table=%s, and then load its rows by hand: SYSTEM STOP VIEW %s; TRUNCATE TABLE %s; insert %s.native from the archive (INSERT INTO %s FORMAT Native); SYSTEM START VIEW %s",
 				v.Database, v.Name, v.Name, name, name, v.Name, name, name))
 		case refreshReplaces:
-			fmt.Fprintf(os.Stderr, "%s.%s refreshes itself: its rows are replaced at its next refresh\n", v.Database, v.Name)
+			fmt.Fprintf(safe.Stderr, "%s.%s refreshes itself: its rows are replaced at its next refresh\n", v.Database, v.Name)
 		}
 		hidden[dumper.TableRef{Database: v.Database, Table: v.Name}] = table
 	}
@@ -762,7 +762,7 @@ func (l *nativeLoader) detachViews(ctx context.Context, tables []dumper.TableRef
 	}
 	for _, v := range on.views {
 		if v.ownsRows() && load.holdsDatabase(v.Database) && !load.holds(v.ref()) {
-			fmt.Fprintf(os.Stderr, "%s.%s: its rows are not in the dump; it holds what its source gives\n", v.Database, v.Name)
+			fmt.Fprintf(safe.Stderr, "%s.%s: its rows are not in the dump; it holds what its source gives\n", v.Database, v.Name)
 		}
 	}
 	if len(detach) == 0 {
@@ -781,7 +781,7 @@ func (l *nativeLoader) detachViews(ctx context.Context, tables []dumper.TableRef
 				failed = append(failed, fmt.Sprintf("  ATTACH TABLE %s;   -- %v", name, err))
 				continue
 			}
-			fmt.Fprintf(os.Stderr, "attached materialized view %s.%s again\n", v.Database, v.Name)
+			fmt.Fprintf(safe.Stderr, "attached materialized view %s.%s again\n", v.Database, v.Name)
 		}
 		if len(failed) == 0 {
 			if err := l.cfg.Loaded.SetDetached(nil); err != nil {
@@ -819,7 +819,7 @@ func (l *nativeLoader) detachViews(ctx context.Context, tables []dumper.TableRef
 			if errors.As(err, &se) && se.Code != 0 { // the server's word, not a proxy's
 				detached = detached[:len(detached)-1] // it is on
 			} else if werr := l.waitForStatement(actx, statement); werr != nil {
-				fmt.Fprintf(os.Stderr, "%v\n", werr)
+				fmt.Fprintf(safe.Stderr, "%v\n", werr)
 			}
 			if denied(err) {
 				err = mayNotDetach(v, err)
@@ -831,7 +831,7 @@ func (l *nativeLoader) detachViews(ctx context.Context, tables []dumper.TableRef
 			}
 			return nil, err
 		}
-		fmt.Fprintf(os.Stderr, "detached materialized view %s.%s %s\n", v.Database, v.Name, whyOff(v, load))
+		fmt.Fprintf(safe.Stderr, "detached materialized view %s.%s %s\n", v.Database, v.Name, whyOff(v, load))
 	}
 	return attach, nil
 }

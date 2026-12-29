@@ -18,8 +18,8 @@ import (
 // engine without schemas, with the characters in nameEscapes escaped: the
 // dot between the two parts is then the only one.
 
-var nameEscapes = strings.NewReplacer("%", "%25", ".", "%2E", "/", "%2F", `\`, "%5C")
-var nameUnescapes = strings.NewReplacer("%25", "%", "%2E", ".", "%2F", "/", "%5C", `\`)
+var nameEscapes = strings.NewReplacer("%", "%25", ".", "%2E", "/", "%2F", `\`, "%5C", "\x00", "%00")
+var nameUnescapes = strings.NewReplacer("%25", "%", "%2E", ".", "%2F", "/", "%5C", `\`, "%00", "\x00")
 
 // Resolver says which table a section is of; see config.PortableTable.
 type Resolver = func(version int, section string) (schemaName, table string, err error)
@@ -45,9 +45,9 @@ func (r *Reader) NextNamed(resolve Resolver) (t schema.Table, ok bool, err error
 // one, which every dbdr reads, unless a name would be lost or misread.
 func VersionFor(tables []schema.Table) int {
 	for _, t := range tables {
-		special := `/\`
+		special := "/\\\x00"
 		if t.Schema != "" {
-			special = `%./\`
+			special = "%./\\\x00"
 		}
 		if t.Schema != "" && t.Schema != "public" || strings.ContainsAny(t.Name, special) {
 			return formatver.QualifiedNames

@@ -9,6 +9,8 @@ import (
 	"strings"
 
 	"golang.org/x/term"
+
+	"github.com/littlebitlabs/dbdr/internal/safe"
 )
 
 // passwordEnvVar is checked before ever prompting -- lets automation
@@ -38,9 +40,9 @@ func ResolvePassword(passwordFile string) (string, error) {
 	}
 
 	if term.IsTerminal(int(os.Stdin.Fd())) {
-		fmt.Fprint(os.Stderr, "Password: ")
+		fmt.Fprint(safe.Stderr, "Password: ")
 		pw, err := term.ReadPassword(int(os.Stdin.Fd()))
-		fmt.Fprintln(os.Stderr)
+		fmt.Fprintln(safe.Stderr)
 		if err != nil {
 			return "", fmt.Errorf("read password: %w", err)
 		}

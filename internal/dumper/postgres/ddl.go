@@ -244,7 +244,13 @@ func dropForeignKeyStatements(ordered []*entity) []string {
 	return out
 }
 
+// quoteLiteral writes s as a string. One with a backslash is an E string,
+// as quote_literal writes it: a plain one would mean something else, and
+// could end early, in a session with standard_conforming_strings off.
 func quoteLiteral(s string) string {
+	if strings.Contains(s, `\`) {
+		return "E'" + strings.ReplaceAll(strings.ReplaceAll(s, `\`, `\\`), "'", "''") + "'"
+	}
 	return "'" + strings.ReplaceAll(s, "'", "''") + "'"
 }
 

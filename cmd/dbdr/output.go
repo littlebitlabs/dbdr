@@ -6,6 +6,7 @@ import (
 	"github.com/littlebitlabs/dbdr/internal/compress"
 	"github.com/littlebitlabs/dbdr/internal/config"
 	"github.com/littlebitlabs/dbdr/internal/envelope"
+	"github.com/littlebitlabs/dbdr/internal/safe"
 )
 
 // openOutput creates the dump's output file at path, streaming through a
@@ -24,5 +25,5 @@ func ensureExt(path, ext string) string {
 // per-database output files derived from either a user-supplied --output
 // or the computed default both get a distinct, self-describing name.
 func perDatabasePath(base, database string) string {
-	return compress.InsertSuffix(base, database)
+	return compress.InsertSuffix(base, safe.FilePart(database))
 }
