@@ -81,8 +81,9 @@ mappings reveal the judgment calls behind them:
 |---|---|---|
 | CH `Nullable(T)`, `LowCardinality(T)` | `T`, with `Nullable` set or ignored | wrappers, not types |
 | CH `Enum8(...)` | `string` | labels survive, codes don't; no portable enum |
-| CH `UInt128`, `Int256` | 64-bit | no engine here has wider integers |
-| PG `numeric` with no precision | `float` 64 | there's no exact neutral form for unlimited precision |
+| CH `UInt128`, `Int256` | `string`, with a warning | no Kind holds them, and 64 bits would cut them |
+| CH `DateTime` | `datetime` of width 32 | whole seconds from 1970 to 2106; `DateTime64(p)` and `timestamp` have width 64 and a precision |
+| PG `numeric` with no precision | `decimal` with no precision | `numeric` again in Postgres, `String` in ClickHouse, which has no `Decimal` for it |
 | `uint` 8 → PG | `smallint` | 0..255 fits |
 | `uint` 16 → PG | `integer` | 0..65535 doesn't fit `smallint` |
 | `uint` 32 → PG | `bigint` | doesn't fit `integer` |
@@ -90,8 +91,15 @@ mappings reveal the judgment calls behind them:
 | `json`, `inet` → CH | `String` | the value survives, the type doesn't |
 
 A type that neither parser recognizes becomes `string` with a warning
-on standard error. The dump goes on. Losing a type is better than
-losing a column.
+on standard error, and its values are the server's own text. The dump goes
+on. Losing a type is better than losing a column.
+
+Some types cannot be read off the column. Postgres calls an array of
+arrays `integer[]` too. So the query that counts a table's rows
+(`portableFacts` in `xvalues.go`) also asks for the fewest and most
+dimensions of each array column, whether an element is NULL, and the first
+and last date. The answers decide the type, and the format version of the
+dump.
 
 ## Defaults and keys
 
@@ -190,10 +198,10 @@ The payload depends on the column's kind:
 | `int`, `uint` | 8 bytes, big-endian |
 | `float` | 8 bytes, the IEEE 754 bits |
 | `bool` | 1 byte |
-| `datetime` | 8 bytes, nanoseconds since the Unix epoch (an instant) |
-| `date` | 8 bytes, the same encoding, always at midnight UTC of the calendar date as the source saw it (`toDateUnixNano`) |
+| `datetime` | 8 bytes, nanoseconds since the Unix epoch (an instant); in format version 6, 8 bytes of seconds and 4 of nanoseconds |
+| `date` | the same encoding, always at midnight UTC of the calendar date as the source saw it (`toDate`) |
 | `string`, `bytes`, `uuid`, `inet`, `json`, `decimal` | uvarint length, then bytes |
-| `array` | uvarint count, then each element's payload, with no NULL flag (array elements can't be NULL) |
+| `array` | uvarint count, then each element's payload; in format version 6, each with the NULL marker of a value |
 
 Two choices are worth noting. Every table header carries its own column
 types, so a `.dbdata` file can be decoded without its `.dbschema`. And
@@ -208,6 +216,11 @@ source saw it, then stores midnight UTC of that date. Versions before
 v0.5.1 stored the instant instead, and every date from a server east of
 UTC came back a day early (issue #5). The test for it is in
 `date_test.go`.
+
+Nanoseconds in 64 bits reach from 1677 to 2262. Go's `UnixNano` wraps
+around outside of that and does not say so, and `9999-12-31` was restored
+as `1816-03-29` (bug 0027). `encodeMoment` now compares what it is about to
+write with what it was given. A dump that needs more gets format version 6.
 
 Decimals are stored as text, which is the only representation both
 `shopspring/decimal` and `pgtype.Numeric` read back without loss.
@@ -224,15 +237,17 @@ before encoding it. The helpers are in `convert.go`.
 |---|---|
 | any integer | `int64` |
 | any float | `float64` |
-| `date`, `datetime` | `time.Time` |
+| `date`, `datetime` | `time.Time`, or `pgtype.InfinityModifier` |
 | text-like and decimal | `string` |
 | `bool` | `bool` |
-| `array` | `[]any` |
+| `array` | `[]any`, with `nil` for an element that is NULL |
 
 The load side does the reverse, for the destination's column type as
-*rendered*, not as dumped. `pgGoValue` turns an `int64` into an `int16`
-for a column that `RenderPG` made `smallint`. `chGoValue` does the same
-for `batch.Append`. Values go straight into the destination's bulk
+*rendered*, not as dumped. `pgColumn.value` turns a list of lists into
+Postgres's one list with dimensions. `chColumnLoad.value` turns an `int64`
+into the `int16` that `batch.Append` wants, and compares every date and
+time with the type the destination's column has: the ClickHouse driver cuts
+or wraps what does not fit, without an error. Values go straight into the destination's bulk
 API, `CopyFrom` or a native batch, without any SQL text. That is why
 the portable format is nearly as fast as the native one.
 
@@ -242,10 +257,10 @@ the portable format is nearly as fast as the native one.
 2. Map it in `ParseCHType`, `ParsePGType`, `RenderCH` and `RenderPG`.
 3. Add its encode and decode cases to `portable.go`, and its
    canonical conversion to `convert.go`.
-4. Handle it in `chGoValue` and `pgGoValue`.
+4. Handle it in `chColumnLoad.value` and `pgColumn.value`.
 5. Test each step: parse and render cases in `schema_test.go`, a value
    round trip in `portable_test.go`, and a load conversion in each
-   backend's `xportable_test.go`.
+   backend's `xvalues_test.go`.
 
 Never change an existing kind's payload. Every `.dbdata` file already
 written depends on it. If you must, add a new version to `formatver`: the

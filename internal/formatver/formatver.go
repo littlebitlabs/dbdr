@@ -37,8 +37,16 @@ const QualifiedNames = 3
 // leave the view on during the load, and so load its rows twice.
 const OwnTableViews = 4
 
+// WideValues is the format version of a portable dump with a value that
+// no earlier one holds (bugs 0027 and 0028): a date or time outside 1677
+// to 2262, an array of arrays from PostgreSQL, a NULL inside an array, or
+// a numeric without a precision. Dates and times are seconds and
+// nanoseconds in it, and each element of an array has a NULL mark. Tables
+// are named as in QualifiedNames. 5 is for native archives.
+const WideValues = 6
+
 // newest is the highest version this dbdr reads.
-const newest = OwnTableViews
+const newest = WideValues
 
 // Writer is the dbdr version recorded beside the format version. main
 // sets it at startup; it is information for a person, never checked.

@@ -12,6 +12,7 @@ import (
 
 	"github.com/littlebitlabs/dbdr/internal/envelope"
 	"github.com/littlebitlabs/dbdr/internal/exitcode"
+	"github.com/littlebitlabs/dbdr/internal/formatver"
 	"github.com/littlebitlabs/dbdr/internal/increment"
 	"github.com/littlebitlabs/dbdr/internal/report"
 	"github.com/littlebitlabs/dbdr/internal/store"
@@ -166,18 +167,29 @@ func (d *Dump) CheckTables(database string, shapes map[string]string) error {
 }
 
 // CheckNames refuses to go on with a portable dump of database whose
-// finished tables are named by the rules of another format version than
-// the rest would be: a table was added or removed that decides which.
-func (d *Dump) CheckNames(database string, version int) error {
+// finished tables are of another format version than the rest needs: a
+// table was added or removed that decides how they are named, or a value
+// that only formatver.WideValues holds. It returns the version to go on
+// with, which is that one if the dump began with it.
+func (d *Dump) CheckNames(database string, version int) (int, error) {
 	if d == nil {
-		return nil
+		return version, nil
 	}
 	for k, t := range d.state.Tables {
-		if strings.HasPrefix(k, database+"/") && t.Names != version {
-			return refuse("--resume=%s cannot be continued: since it was interrupted, a table that decides how the dump names its tables was created or dropped in %s (one outside the schema public, or with a special character in its name). Delete the file to start from the beginning", d.f.path, database)
+		if strings.HasPrefix(k, database+"/") && t.Names == formatver.WideValues {
+			version = t.Names
 		}
 	}
-	return nil
+	for k, t := range d.state.Tables {
+		if !strings.HasPrefix(k, database+"/") || t.Names == version {
+			continue
+		}
+		if version == formatver.WideValues {
+			return 0, refuse("--resume=%s cannot be continued: a table of %s now needs format version %d, for a date before 1677 or after 2262, an array of arrays, a NULL inside an array, or a numeric column without a precision, and the finished ones are of version %d. Delete the file to start from the beginning", d.f.path, database, version, t.Names)
+		}
+		return 0, refuse("--resume=%s cannot be continued: since it was interrupted, a table that decides how the dump names its tables was created or dropped in %s (one outside the schema public, or with a special character in its name). Delete the file to start from the beginning", d.f.path, database)
+	}
+	return version, nil
 }
 
 // Finished returns what is recorded of a table, or nil if it is still to

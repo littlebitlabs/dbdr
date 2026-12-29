@@ -17,7 +17,7 @@ const (
 	KindInt      Kind = "int"     // signed integer, Width bits (8/16/32/64)
 	KindUint     Kind = "uint"    // unsigned integer, Width bits (8/16/32/64)
 	KindFloat    Kind = "float"   // Width bits (32/64)
-	KindDecimal  Kind = "decimal" // Precision, Scale
+	KindDecimal  Kind = "decimal" // Precision, Scale; no Precision is no limit, as in a plain numeric of PostgreSQL
 	KindString   Kind = "string"
 	KindBytes    Kind = "bytes"
 	KindBool     Kind = "bool"
@@ -30,13 +30,41 @@ const (
 )
 
 // Type is one column's engine-neutral type.
+//
+// A date, datetime or inet has a Width too, since bug 0027: how much its
+// source could hold. 0 is a file by an older dbdr, which does not say.
 type Type struct {
-	Kind      Kind
-	Width     int   `json:",omitempty"` // bit width for Int/Uint/Float
-	Precision int   `json:",omitempty"` // Decimal
+	Kind Kind
+	// Width is the bit width for Int/Uint/Float. Date: 16 (Date of
+	// ClickHouse) or 32. DateTime: 32 (DateTime of ClickHouse, whole
+	// seconds) or 64. INet: 32 (IPv4) or 128 (IPv6), from ClickHouse only.
+	Width     int   `json:",omitempty"`
+	Precision int   `json:",omitempty"` // Decimal; digits of a second for a DateTime of Width 64
 	Scale     int   `json:",omitempty"` // Decimal
 	Elem      *Type `json:",omitempty"` // Array element type
+	Nullable  bool  `json:",omitempty"` // of an Elem: it may be NULL
 }
+
+// Innermost is what an array, or an array of arrays, is of; t itself if it
+// is no array.
+func (t Type) Innermost() Type {
+	for t.Kind == KindArray && t.Elem != nil {
+		t = *t.Elem
+	}
+	return t
+}
+
+// Depth is how many arrays are inside each other in t.
+func (t Type) Depth() int {
+	n := 0
+	for ; t.Kind == KindArray && t.Elem != nil; t = *t.Elem {
+		n++
+	}
+	return n
+}
+
+// Unlimited reports whether t is a decimal of any number of digits.
+func (t Type) Unlimited() bool { return t.Kind == KindDecimal && t.Precision == 0 }
 
 // Expr holds a literal SQL fragment (a DEFAULT, most commonly) that can't
 // be neutralized the way typed values and column shapes can -- SQL syntax

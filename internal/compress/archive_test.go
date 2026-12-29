@@ -173,7 +173,7 @@ func TestRowFilesResumed(t *testing.T) {
 	run := func(limit int) (files []string, whole bool) {
 		cfg := &config.Config{Resume: openState(t, state)}
 		defer func() { resume.Forget(cfg.Resume); store.Suspend() }()
-		r := NewRowFiles(base, cfg, nil)
+		r := NewRowFiles(base, cfg, formatver.Current)
 		n := 0
 		one := func(name string, pw *portable.Writer) bool {
 			if n == limit {
@@ -301,7 +301,7 @@ func TestRowFilesOverwrite(t *testing.T) {
 				cfg.Resume = openState(t, filepath.Join(dir, "state"))
 				defer func() { resume.Forget(cfg.Resume); store.Suspend() }()
 			}
-			r := NewRowFiles(filepath.Join(dir, "d.dbdata"), cfg, c.tables)
+			r := NewRowFiles(filepath.Join(dir, "d.dbdata"), cfg, portable.VersionFor(c.tables))
 			var err error
 			for _, tab := range c.tables {
 				var pw *portable.Writer
@@ -341,7 +341,7 @@ func TestRowFilesGroupOfAnotherDatabase(t *testing.T) {
 	dir := t.TempDir()
 	eu := filepath.Join(dir, "d_shop_eu.dbdata")
 	cfg := &config.Config{PortableGroups: []string{filepath.Join(dir, "d_shop.dbdata"), eu}}
-	r := NewRowFiles(filepath.Join(dir, "d_shop"), cfg, nil)
+	r := NewRowFiles(filepath.Join(dir, "d_shop"), cfg, formatver.Current)
 	if _, err := r.Large(schema.Table{Name: "eu"}); err == nil || !strings.Contains(err.Error(), "one database at a time") {
 		t.Errorf("got %v", err)
 	}
@@ -363,7 +363,7 @@ func TestRowFilesResumedWithOtherNames(t *testing.T) {
 	for i, c := range [][2][]schema.Table{{public, both}, {both, public}} {
 		state := fmt.Sprint(state, i)
 		cfg := &config.Config{Resume: openState(t, state)}
-		r := NewRowFiles(filepath.Join(dir, "d"+fmt.Sprint(i)), cfg, c[0])
+		r := NewRowFiles(filepath.Join(dir, "d"+fmt.Sprint(i)), cfg, portable.VersionFor(c[0]))
 		pw, err := r.Small()
 		if err != nil {
 			t.Fatal(err)
@@ -378,13 +378,55 @@ func TestRowFilesResumedWithOtherNames(t *testing.T) {
 		store.Suspend()
 
 		again := openState(t, state)
-		if err := again.CheckNames("db", portable.VersionFor(c[0])); err != nil {
+		if _, err := again.CheckNames("db", portable.VersionFor(c[0])); err != nil {
 			t.Errorf("%d: %v", i, err)
 		}
-		if err := again.CheckNames("db", portable.VersionFor(c[1])); exitcode.Of(err) != exitcode.Refused {
+		if _, err := again.CheckNames("db", portable.VersionFor(c[1])); exitcode.Of(err) != exitcode.Refused {
+			t.Errorf("%d: got %v", i, err)
+		}
+		// A value was added that needs version 6 (bug 0027).
+		if _, err := again.CheckNames("db", formatver.WideValues); exitcode.Of(err) != exitcode.Refused || !strings.Contains(err.Error(), "needs format version 6") {
 			t.Errorf("%d: got %v", i, err)
 		}
 		resume.Forget(again)
 		store.Suspend()
 	}
+}
+
+// A dump that began with version 6 goes on with it: the values that need
+// it may all be in the finished tables.
+func TestResumedWithWideValues(t *testing.T) {
+	dir := t.TempDir()
+	state := filepath.Join(dir, "state")
+	cfg := &config.Config{Resume: openState(t, state)}
+	r := NewRowFiles(filepath.Join(dir, "d"), cfg, formatver.WideValues)
+	far := time.Date(9999, 12, 31, 0, 0, 0, 0, time.UTC)
+	cols := []schema.Column{{Name: "d", Type: schema.Type{Kind: schema.KindDate, Width: 32}}}
+	write := func(r *RowFiles, cfg *config.Config, name string) {
+		t.Helper()
+		pw, err := r.Small()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := errors.Join(pw.WriteTable(name, cols), pw.WriteRow(cols, []any{far}), pw.EndTable()); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := r.TableDone(context.Background(), "db", name, resume.Finished{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(r, cfg, "a")
+	resume.Forget(cfg.Resume)
+	store.Suspend()
+
+	cfg = &config.Config{Resume: openState(t, state)}
+	defer func() { resume.Forget(cfg.Resume); store.Suspend() }()
+	version, err := cfg.Resume.CheckNames("db", formatver.Current)
+	if err != nil || version != formatver.WideValues {
+		t.Fatalf("version %d, %v", version, err)
+	}
+	r = NewRowFiles(filepath.Join(dir, "d"), cfg, version)
+	r.Skip(cfg.Resume.Finished("db", "a"))
+	write(r, cfg, "b") // was written as version 1, and refused
+	r.Abort()
 }

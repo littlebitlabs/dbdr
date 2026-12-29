@@ -31,6 +31,7 @@
 #        pg-fk-cycle                                   (bug 0018)
 #        portable-missing-file                         (bug 0020)
 #        portable-schemas                              (bug 0021)
+#        portable-values                               (bugs 0027, 0028)
 #   and one per feature:
 #        pg-password-file                              (issue #26)
 #        pg-left-out                                   (issue #39)
@@ -58,6 +59,8 @@
 #   IT_PORT_BASE  first of 8 host ports to use (default 19000); the 7th is
 #                 the fault proxy's (scripts/faultproxy), used by two cases,
 #                 the 8th the S3 server's
+#   IT_OLD_DBDR   a dbdr v0.23.1, for the checks that an older one loads or
+#                 refuses new dumps; without it they are skipped
 #   MINIO_BIN     the MinIO program the s3 cases run (default: built from
 #                 its source, version MINIO_VERSION below, which takes a
 #                 minute or two the first time; its publisher no longer
@@ -97,7 +100,7 @@ CASES=()
 for arg in "$@"; do
   case "$arg" in
     --keep) KEEP=1 ;;
-    -h|--help) sed -n '2,70p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,73p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) CASES+=("$arg") ;;
   esac
 done
@@ -107,7 +110,8 @@ ALL_CASES=(ch-sql ch-native ch-portable-ch ch-portable-pg pg-native pg-portable-
   pg-generated pg-fk-cycle pg-password-file pg-left-out ch-writes-during-dump table-filter pg-snapshot manifest-verify exit-codes dry-run
   pg-objects pg-load-order pg-row-security load-limits pg-vector ch-encrypt pg-encrypt
   s3-formats s3-failures resume-dump resume-restore ch-incremental pg-incremental
-  portable-missing-file portable-schemas ch-mv-inner ch-mv-target hostile-names)
+  portable-missing-file portable-schemas ch-mv-inner ch-mv-target hostile-names
+  portable-values)
 [ ${#CASES[@]} -eq 0 ] && CASES=("${ALL_CASES[@]}")
 for c in "${CASES[@]}"; do
   [[ " ${ALL_CASES[*]} " == *" $c "* ]] || { echo "unknown case: $c" >&2; exit 2; }
@@ -639,8 +643,8 @@ SQL
     ch_q $IT_NAME-ch-dst "DROP DATABASE it_dup SYNC"
     dbdr_ch_src -db=it_dup --only=data -fmt=$fmt --fetch-batch-size=250 --schema-output="$WORK/dup-$fmt.$schema" -o="$WORK/dup.$ext"
     restore_ch_dst -s="$WORK/dup-$fmt.$schema" -d="$WORK/dup.$ext"
-    if [ "$fmt" = portable ]; then # it cuts fractions of a second: rows only
-      q="${q//cityHash64(toString(k), v)/v}"
+    if [ "$fmt" = portable ]; then # it leaves out the time zone, which k is written in
+      q="${q//cityHash64(toString(k), v)) FROM it_dup.dst/v) FROM it_dup.dst}"
       want="$(ch_q $IT_NAME-ch-src "$q")"
     fi
     compare "ch-duplicate-keys ($fmt)" "$want" "$(ch_q $IT_NAME-ch-dst "$q")"
@@ -3875,6 +3879,189 @@ SQL
   for side in src dst; do pg_q $IT_NAME-pg-$side postgres 'ALTER ROLE postgres RESET standard_conforming_strings; ALTER ROLE postgres RESET escape_string_warning' >/dev/null; done
   ch_q $IT_NAME-ch-src 'DROP DATABASE `it_h\\d\`q` SYNC'; ch_q $IT_NAME-ch-src 'DROP DATABASE it_hn SYNC'
   hn_ch_drop; ch_q $IT_NAME-ch-dst 'DROP TABLE default.hn_victim'; pg_done it_hn
+}
+
+# The columns of a table of it_val as JSON, one row a line: PostgreSQL and
+# ClickHouse write the same, so a line is compared as it is.
+val_pg() { # val_pg <container> <database> <table> <column>...
+  local c="$1" db="$2" t="$3" q="" x; shift 3
+  for x in "$@"; do q="$q${q:+ || ' ' || }coalesce(to_json($x)::text, 'null')"; done
+  docker exec -i -e PGOPTIONS="-c DateStyle=ISO -c IntervalStyle=postgres" "$c" psql -X -v ON_ERROR_STOP=1 -U postgres -d "$db" -Atc "SELECT $q FROM $t ORDER BY id"
+}
+val_ch() { # val_ch <container> <database> <table> <column>...
+  local c="$1" db="$2" t="$3" q="" x; shift 3
+  for x in "$@"; do q="$q${q:+, ' ', }ifNull(replaceAll(toJSONString($x), '\\\\/', '/'), 'null')"; done
+  ch_q "$c" "SELECT concat($q, '') FROM $db.$t ORDER BY id FORMAT TSVRaw"
+}
+val_version() { python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["format_version"])' "$1.manifest.json"; }
+
+# Values that a portable dump changed without a word, or could not load:
+# dates outside 1970 to 2106, fractions of a second, arrays of arrays, NULL
+# in an array, bytea, numeric, types without a counterpart (bugs 0027 and
+# 0028). From each engine into both, in one run and in two.
+case_portable-values() {
+  local w="$WORK/val" want st="$WORK/val.state" l cmd t
+  rm -rf "$w" "$st"*; mkdir -p "$w"
+  pg_fresh it_val; ch_fresh it_val it_valc
+  pg_load $IT_NAME-pg-src it_val <<'SQL'
+SET TimeZone = 'UTC';
+CREATE DOMAIN padded AS character(5);
+CREATE TYPE mood AS ENUM ('ok', 'bad');
+CREATE TABLE near (id int PRIMARY KEY, d date, ts timestamp, tz timestamptz, t3 timestamp(3), dd date[]);
+INSERT INTO near VALUES
+  (1, '2026-01-02', '2026-01-02 03:04:05.678901', '2026-01-02 03:04:05.678901+05:30', '2026-01-02 03:04:05.678', '{2026-01-01,1960-01-01}'),
+  (2, '2200-01-01', '2200-01-01', '2200-01-01', '1960-05-06 01:02:03', '{}'),
+  (3, '1700-05-06', '1700-05-06 01:02:03.5', NULL, NULL, '{2200-02-28}');
+CREATE TABLE far (id int PRIMARY KEY, d date, dd date[]);
+INSERT INTO far VALUES (1, '9999-12-31', '{0001-01-01}'), (2, '1600-05-06', '{}'), (3, '0001-01-01', NULL);
+CREATE TABLE arr (id int PRIMARY KEY, i int[], t text[], m2 int[], m3 text[], n int[], bb bytea[], u uuid[], nn numeric[], jj jsonb[], bo bool[], f real[], i8 bigint[], iv interval[]);
+INSERT INTO arr VALUES
+  (1, '{1,2}', '{a,"b,c",""}', '{{1,2},{3,4}}', '{{{a},{b}}}', '{1,NULL}', '{"\\x41ff","\\x"}', '{11111111-1111-1111-1111-111111111111}', '{1.50,NULL}', '{"\"x\"","{\"a\": 1.0}"}', '{t,f}', '{1.5}', '{9223372036854775807}', '{"1 day"}'),
+  (2, '{}', '{}', '{}', '{}', '{}', '{}', '{}', '{}', '{}', '{}', '{}', '{}', '{}');
+CREATE TABLE nul (id int PRIMARY KEY, i int[], t text[]);
+INSERT INTO nul VALUES (1, NULL, '{}'), (2, '{1}', NULL), (3, NULL, NULL);
+CREATE TABLE oth (id int PRIMARY KEY, b bytea, n numeric, neg numeric(5,-2), tm time, iv interval, r int4range, p point, bi bit(3), pd padded, mo mood, u uuid, ip inet, c5 char(5), n20 numeric(20,0));
+INSERT INTO oth VALUES (1, '\x00ff10', 1.50, 12300, '03:04:05.5', '1 day 02:00', '[1,5)', '(1,2)', '101', 'ab', 'ok', '11111111-1111-1111-1111-111111111111', '10.1.0.0/16', 'ab', 18446744073709551615),
+  (2, '', 123456789012345678901234567890.123456789, -100, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL);
+CREATE TABLE only_pg (id int PRIMARY KEY, d date, ts timestamp, tz timestamptz, n numeric, da date[]);
+INSERT INTO only_pg VALUES (1, 'infinity', '-infinity', 'infinity', 'NaN', '{infinity}'), (2, '4713-01-01 BC', '294276-12-31 23:59:59.999999', '0044-03-15 BC', 'Infinity', NULL);
+-- For the run that is killed: something to do after the values above.
+CREATE TABLE yy AS SELECT g AS id, (SELECT string_agg(md5(g::text || i::text), '') FROM generate_series(1, 30) i) AS v FROM generate_series(1, 2000) g;
+ALTER TABLE yy ADD PRIMARY KEY (id);
+CREATE TABLE zz AS TABLE yy; ALTER TABLE zz ADD PRIMARY KEY (id);
+ANALYZE;
+-- The dump must not go by any of these.
+ALTER DATABASE it_val SET DateStyle = 'German'; ALTER DATABASE it_val SET IntervalStyle = 'iso_8601';
+ALTER DATABASE it_val SET TimeZone = 'America/New_York'; ALTER DATABASE it_val SET bytea_output = 'escape';
+SQL
+  local pg_all="SELECT string_agg(t.x, E'\n' ORDER BY t.x) FROM ("
+  for t in near far arr nul oth only_pg; do pg_all="$pg_all SELECT '$t' || replace(x::text, '+00', '') AS x FROM $t x UNION ALL"; done # a timestamptz comes back as timestamp, in UTC
+  pg_all="$pg_all SELECT 'zz' || count(*) || md5(string_agg(v, '' ORDER BY id)) FROM zz) t"
+  pg_all="SET TimeZone = 'UTC'; SET DateStyle = 'ISO'; SET IntervalStyle = 'postgres'; SET bytea_output = 'hex'; $pg_all"
+  # As ClickHouse has the values. Its driver's text for an inet, the text
+  # of a character(n) and the scale of a numeric are PostgreSQL's own.
+  local near=("to_char(d, 'YYYY-MM-DD')" "to_char(ts, 'YYYY-MM-DD HH24:MI:SS.US')" "to_char(tz AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS.US')" "to_char(t3, 'YYYY-MM-DD HH24:MI:SS.MS')" "dd::text[]")
+  local arr=(i t m2 m3 n u "nn::text[]" "jj::text[]" bo f i8) oth=("n::text" "neg::int" "tm::text" "iv::text" "r::text" "p::text" "bi::text" "CASE WHEN pd IS NOT NULL THEN format('%s', pd) END" "mo::text" u "ip::text" "n20::text")
+  want="$(pg_q $IT_NAME-pg-src it_val "$pg_all")"
+
+  dbdr_pg_src -db=it_val --only=data -fmt=portable --schema-output="$w/d.dbschema" -o="$w/d.dbdata"
+  cmd=("$WORK/dbdr" -e=postgres -un=postgres -pn="$PG_SRC" --tls=disable -db=it_val --only=data -fmt=portable --fetch-batch-size=1000 --schema-output="$w/r.dbschema" -o="$w/r.dbdata" --resume="$st")
+  res_kill "portable-values (dump resumed)" KILL "$st" "'it_val/public.yy' in s['finished_tables']" "${cmd[@]}" --max-rate=1MB
+  "${cmd[@]}"
+  for l in d r; do
+    expect_eq "portable-values ($l, format version)" 6 "$(val_version "$w/$l.dbdata")"
+    pg_q $IT_NAME-pg-dst postgres "DROP DATABASE IF EXISTS it_val WITH (FORCE)"
+    restore_pg_dst -s="$w/$l.dbschema" -d="$w/$l.dbdata"
+    compare "portable-values (PostgreSQL to PostgreSQL, $l)" "$want" "$(pg_q $IT_NAME-pg-dst it_val "$pg_all")"
+    ch_q $IT_NAME-ch-dst "DROP DATABASE IF EXISTS it_val SYNC"
+    rc_is "portable-values (PostgreSQL to ClickHouse, $l)" 0 'column "i": 2 row(s) had NULL' \
+      restore_ch_dst -s="$w/$l.dbschema" -d="$w/$l.dbdata" --exclude-table=public.only_pg
+    compare "portable-values (PostgreSQL to ClickHouse, $l, dates)" "$(val_pg $IT_NAME-pg-src it_val near "${near[@]}")" \
+      "$(val_ch $IT_NAME-ch-dst it_val near "toString(d)" "toString(ts)" "toString(tz)" "toString(t3)" dd)"
+    compare "portable-values (PostgreSQL to ClickHouse, $l, far dates)" "$(val_pg $IT_NAME-pg-src it_val far "to_char(d, 'YYYY-MM-DD')" "coalesce(dd, '{}')")" \
+      "$(val_ch $IT_NAME-ch-dst it_val far d dd)"
+    compare "portable-values (PostgreSQL to ClickHouse, $l, arrays)" "$(val_pg $IT_NAME-pg-src it_val arr "${arr[@]}")" "$(val_ch $IT_NAME-ch-dst it_val arr i t m2 m3 n u nn jj bo f i8)"
+    compare "portable-values (PostgreSQL to ClickHouse, $l, others)" "$(val_pg $IT_NAME-pg-src it_val oth "${oth[@]}")" \
+      "$(val_ch $IT_NAME-ch-dst it_val oth n neg tm iv r p bi pd mo u ip "toString(n20)")"
+    expect_eq "portable-values (bytea in ClickHouse, $l)" "00FF10  41FF,  |" "$(ch_q $IT_NAME-ch-dst "SELECT arrayStringConcat(groupArray(x), ' ') FROM (SELECT hex(b) AS x FROM it_val.oth ORDER BY id)") $(ch_q $IT_NAME-ch-dst "SELECT arrayStringConcat(arrayMap(x -> hex(x), bb), ',') || '  |' FROM it_val.arr WHERE id = 1")"
+    expect_eq "portable-values (NULL arrays are empty in ClickHouse, $l)" "3 0 2" "$(ch_q $IT_NAME-ch-dst "SELECT count(), sum(length(t)), countIf(empty(i)) FROM it_val.nul" | tr '\t' ' ')"
+  done
+
+  # What ClickHouse has no value for, and the way out the message names.
+  ch_q $IT_NAME-ch-dst "DROP DATABASE it_val SYNC"
+  local only=(-s="$w/d.dbschema" --include-table=public.only_pg)
+  rc_is "portable-values (infinity into ClickHouse)" 1 'MODIFY COLUMN `d` Nullable(String)' restore_ch_dst "${only[@]}" -d="$w/d.dbdata"
+  ch_q $IT_NAME-ch-dst "DROP DATABASE it_val SYNC"
+  restore_ch_dst "${only[@]}"
+  ch_q $IT_NAME-ch-dst "ALTER TABLE it_val.only_pg MODIFY COLUMN d Nullable(String), MODIFY COLUMN ts Nullable(String), MODIFY COLUMN tz Nullable(String), MODIFY COLUMN da Array(String)"
+  restore_ch_dst -db=it_val -d="$w/d.dbdata" --include-table=public.only_pg
+  expect_eq "portable-values (as text)" "infinity -infinity infinity NaN ['infinity'] 4713-01-01 BC 294276-12-31 23:59:59.999999 0044-03-15 00:00:00 BC Infinity []" \
+    "$(ch_q $IT_NAME-ch-dst "SELECT d, ts, tz, n, da FROM it_val.only_pg ORDER BY id" | tr '\t\n' '  ' | sed 's/ $//')"
+
+  # Into a table that is there: a fraction is cut with a warning, a value
+  # that would become another one is refused.
+  ch_q $IT_NAME-ch-dst "DROP DATABASE it_val SYNC"; ch_q $IT_NAME-ch-dst "CREATE DATABASE it_val"
+  ch_q $IT_NAME-ch-dst "CREATE TABLE it_val.near (id Int32, d Date32, ts DateTime, tz Nullable(DateTime64(6)), t3 Nullable(DateTime64(3)), dd Array(Date32)) ENGINE = MergeTree ORDER BY id"
+  rc_is "portable-values (2200 into DateTime)" 1 'holds 2200-01-01 00:00:00, which cannot be loaded as DateTime' restore_ch_dst -db=it_val -d="$w/d.dbdata" --include-table=public.near --append
+  pg_q $IT_NAME-pg-src it_val "DELETE FROM near WHERE id > 1; ALTER TABLE near DROP COLUMN dd" >/dev/null
+  dbdr_pg_src -db=it_val --only=data -fmt=portable --include-table=public.near --schema-output="$w/n.dbschema" -o="$w/n.dbdata"
+  expect_eq "portable-values (no such value, format version)" 1 "$(val_version "$w/n.dbdata")"
+  ch_q $IT_NAME-ch-dst "TRUNCATE TABLE it_val.near"
+  rc_is "portable-values (a fraction into DateTime)" 0 'column "ts": 1 value(s) had a fraction of a second that DateTime does not hold' restore_ch_dst -db=it_val -d="$w/n.dbdata"
+  expect_eq "portable-values (a fraction into DateTime, value)" "2026-01-02 03:04:05" "$(ch_q $IT_NAME-ch-dst "SELECT ts FROM it_val.near")"
+
+  # Arrays that no one type holds.
+  pg_q $IT_NAME-pg-src it_val "UPDATE arr SET i = '{{1}}' WHERE id = 2" >/dev/null
+  rc_is "portable-values (arrays of 1 and 2 dimensions)" 4 'column "i" has arrays of 1 and of 2 dimensions' dbdr_pg_src -db=it_val --only=data -fmt=portable --schema-output="$w/x.dbschema" -o="$w/x.dbdata"
+
+  # ---- from ClickHouse
+  ch_multi $IT_NAME-ch-src <<'SQL'
+CREATE TABLE it_valc.t (id UInt32, d Date, d32 Date32, dt DateTime, dz DateTime('Asia/Kolkata'), d3 DateTime64(3), d6 Nullable(DateTime64(6, 'UTC')), ad Array(DateTime64(6)), an Array(Nullable(DateTime64(3))), a2 Array(Array(Int32)), ans Array(Nullable(String)), ad32 Array(Date32), e Array(Int32)) ENGINE = MergeTree ORDER BY id;
+INSERT INTO it_valc.t VALUES
+  (1, '2026-01-02', '1960-05-06', '2026-01-02 03:04:05', '2026-01-02 03:04:05', '2026-01-02 03:04:05.678', '2026-01-02 03:04:05.678901', ['2026-01-02 03:04:05.678901'], ['2026-01-02 03:04:05.678', NULL], [[1, 2], [3, 4]], ['a', NULL], ['1960-01-01'], [7]),
+  (2, '2149-06-06', '2299-12-31', '2106-02-07 06:28:15', '2026-01-02 03:04:05', '1910-01-02 03:04:05.678', NULL, ['1910-01-02 03:04:05.678901', '2261-01-02 03:04:05.678901'], [], [], [], [], []);
+CREATE TABLE it_valc.nano (id UInt32, d7 DateTime64(7), d8 Array(DateTime64(8)), d9 DateTime64(9)) ENGINE = MergeTree ORDER BY id;
+INSERT INTO it_valc.nano VALUES (1, '1910-01-02 03:04:05.1234567', ['2261-01-02 03:04:05.12345678'], '2026-01-02 03:04:05.123456789');
+CREATE TABLE it_valc.oth (id UInt32, i6 IPv6, i128 Int128, u256 UInt256, tu Tuple(a Int32, b String), m Map(String, Int32), e Enum8('x' = 1), dec Decimal(40, 10), fs FixedString(3), lc Array(LowCardinality(Nullable(String)))) ENGINE = MergeTree ORDER BY id;
+INSERT INTO it_valc.oth VALUES (1, '::ffff:1.2.3.4', -170141183460469231731687303715884105728, 115792089237316195423570985008687907853269984665640564039457584007913129639935, (1, 'z'), {'k': 1}, 'x', 123.4567890123, 'abc', ['q', NULL]);
+CREATE TABLE it_valc.late (id UInt32, d DateTime64(3, 'UTC'), d8 DateTime64(8, 'UTC')) ENGINE = MergeTree ORDER BY id;
+INSERT INTO it_valc.late SELECT 1, fromUnixTimestamp64Milli(toInt64(253402300799999), 'UTC'), toDateTime64('2299-12-31 23:59:59.12345678', 8, 'UTC');
+CREATE TABLE it_valc.zz (id UInt32, v String) ENGINE = MergeTree ORDER BY id;
+INSERT INTO it_valc.zz SELECT number, randomPrintableASCII(900) FROM numbers(2000);
+CREATE TABLE it_valc.yy ENGINE = MergeTree ORDER BY id AS SELECT * FROM it_valc.zz;
+SQL
+  val_rows() { # the time zone of dz is not carried, and what has no counterpart is text
+    ch_q "$1" "SELECT * REPLACE (toUnixTimestamp(dz) AS dz) FROM it_valc.t ORDER BY id FORMAT JSONEachRow"; ch_q "$1" "SELECT * FROM it_valc.nano FORMAT JSONEachRow"
+    ch_q "$1" "SELECT * REPLACE (toString(i128) AS i128, toString(u256) AS u256, toString(tu) AS tu, toString(m) AS m) FROM it_valc.oth FORMAT JSONEachRow"
+    ch_q "$1" "SELECT count(), sum(cityHash64(*)) FROM it_valc.zz"
+  }
+  want="$(val_rows $IT_NAME-ch-src)"
+  dbdr_ch_src -db=it_valc --only=data -fmt=portable --schema-output="$w/c.dbschema" -o="$w/c.dbdata"
+  cmd=("$WORK/dbdr" -un=default -pn="$CH_SRC_TCP" --http-port="$CH_SRC_HTTP" --tls=disable -db=it_valc --only=data -fmt=portable --fetch-batch-size=1000 --schema-output="$w/cr.dbschema" -o="$w/cr.dbdata" --resume="$st")
+  res_kill "portable-values (ClickHouse dump resumed)" KILL "$st" "'it_valc/yy' in s['finished_tables']" "${cmd[@]}" --max-rate=1MB
+  "${cmd[@]}"
+  for l in c cr; do
+    expect_eq "portable-values ($l, format version)" 6 "$(val_version "$w/$l.dbdata")"
+    ch_q $IT_NAME-ch-dst "DROP DATABASE IF EXISTS it_valc SYNC"
+    restore_ch_dst -s="$w/$l.dbschema" -d="$w/$l.dbdata" --exclude-table=late
+    compare "portable-values (ClickHouse to ClickHouse, $l)" "$want" "$(val_rows $IT_NAME-ch-dst)"
+    pg_q $IT_NAME-pg-dst postgres "DROP DATABASE IF EXISTS it_valc WITH (FORCE)"
+    rc_is "portable-values (ClickHouse to PostgreSQL, $l)" 0 'column "d9": 1 value(s) had more than the 6 digits' restore_pg_dst -db=it_valc -s="$w/$l.dbschema" -d="$w/$l.dbdata"
+    compare "portable-values (ClickHouse to PostgreSQL, $l, dates)" \
+      "$(val_ch $IT_NAME-ch-src it_valc t "toString(d)" "toString(d32)" "toString(dt)" "toString(toTimeZone(dz, 'UTC'))" "toString(d3)" "toString(d6)" "arrayMap(x -> toString(x), ad)" "arrayMap(x -> toString(x), an)" a2 ans ad32 e)" \
+      "$(val_pg $IT_NAME-pg-dst it_valc t "d::text" "d32::text" "dt::text" "dz::text" "to_char(d3, 'YYYY-MM-DD HH24:MI:SS.MS')" "to_char(d6, 'YYYY-MM-DD HH24:MI:SS.US')" "ad::text[]" "an::text[]" a2 ans "ad32::text[]" e)"
+    compare "portable-values (ClickHouse to PostgreSQL, $l, others)" "$(val_ch $IT_NAME-ch-src it_valc oth "toString(i6)" "toString(i128)" "toString(u256)" "toString(tu)" "toString(m)" e "toString(dec)" lc)" \
+      "$(val_pg $IT_NAME-pg-dst it_valc oth i6 i128 u256 tu m e "dec::text" lc)"
+    expect_eq "portable-values (ClickHouse to PostgreSQL, $l, late)" "9999-12-31 23:59:59.999|2299-12-31 23:59:59.123457|1910-01-02 03:04:05.123456" \
+      "$(pg_q $IT_NAME-pg-dst it_valc "SELECT d, (SELECT d8 + '1 microsecond' FROM late), (SELECT d7 FROM nano) FROM late")"
+  done
+  # Past 2262 dbdr cannot send a DateTime64: it says so, and text holds it.
+  rc_is "portable-values (9999 into DateTime64)" 1 'MODIFY COLUMN `d` String' restore_ch_dst -s="$w/c.dbschema" -d="$w/c.dbdata" --include-table=late
+  ch_q $IT_NAME-ch-src "INSERT INTO it_valc.t (id, a2) VALUES (3, [[1, 2], [3]])"
+  dbdr_ch_src -db=it_valc --only=data -fmt=portable --include-table=t --schema-output="$w/g.dbschema" -o="$w/g.dbdata"
+  pg_q $IT_NAME-pg-dst postgres "DROP DATABASE it_valc WITH (FORCE)"
+  rc_is "portable-values (arrays of unequal length into PostgreSQL)" 1 'column "a2" holds arrays of unequal length' restore_pg_dst -db=it_valc -s="$w/g.dbschema" -d="$w/g.dbdata"
+
+  # A dump by v0.23.1: all it holds is loaded, and the
+  # date that it wrote as 1816-03-29 is 9999-12-31 again.
+  local old="$ROOT/cmd/dbdr/testdata/v0.23.1"
+  pg_q $IT_NAME-pg-dst postgres "DROP DATABASE IF EXISTS it_val WITH (FORCE)"; ch_q $IT_NAME-ch-dst "DROP DATABASE it_val SYNC"
+  restore_pg_dst -db=it_val -s="$old/shop.dbschema" -d="$old/shop.dbdata"
+  expect_eq "portable-values (dump by v0.23.1 into PostgreSQL)" "1960-05-06|1960-05-06 01:02:03.456789|{2026-01-02}|9999-12-31" "$(pg_q $IT_NAME-pg-dst it_val "SELECT d, ts, a, (SELECT d FROM m WHERE id = 2) FROM m WHERE id = 1")"
+  restore_ch_dst -db=it_val -s="$old/shop.dbschema" -d="$old/shop.dbdata"
+  expect_eq "portable-values (dump by v0.23.1 into ClickHouse)" "1960-05-06 1960-05-06 01:02:03.456789 ['2026-01-02'] 9999-12-31 2200-01-01 00:00:00.000000" \
+    "$(ch_q $IT_NAME-ch-dst "SELECT d, ts, a, (SELECT d FROM it_val.m WHERE id = 2), (SELECT ts FROM it_val.m WHERE id = 2) FROM it_val.m WHERE id = 1" | tr '\t' ' ')"
+
+  if [ -n "${IT_OLD_DBDR:-}" ]; then
+    pg_q $IT_NAME-pg-dst postgres "DROP DATABASE it_val WITH (FORCE)"
+    local prev=("$IT_OLD_DBDR" restore -e=postgres -un=postgres -pn="$PG_DST" --tls=disable)
+    rc_is "portable-values (version 6 with the older dbdr)" 6 "reads versions up to" "${prev[@]}" -s="$w/d.dbschema" -d="$w/d.dbdata"
+    expect_eq "portable-values (the refused restore created nothing)" 0 "$(pg_q $IT_NAME-pg-dst postgres "SELECT count(*) FROM pg_database WHERE datname = 'it_val'")"
+    "${prev[@]}" -s="$w/n.dbschema" -d="$w/n.dbdata"
+    expect_eq "portable-values (version 1 with the older dbdr)" "2026-01-02|2026-01-02 03:04:05.678901" "$(pg_q $IT_NAME-pg-dst it_val "SELECT d, ts FROM near")"
+  else echo "skip portable-values (an older dbdr, IT_OLD_DBDR): not given"; fi
+  pg_done it_val; pg_done it_valc
+  ch_q $IT_NAME-ch-src "DROP DATABASE it_val SYNC"; ch_q $IT_NAME-ch-src "DROP DATABASE it_valc SYNC"
 }
 
 # ---------------------------------------------------------------- main

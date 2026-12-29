@@ -87,28 +87,23 @@ func toFloat64(v any) (float64, error) {
 	return 0, fmt.Errorf("expected a float, got %T", v)
 }
 
-func toUnixNano(v any) (int64, error) {
-	if t, ok := v.(time.Time); ok {
-		return t.UnixNano(), nil
-	}
-	return 0, fmt.Errorf("expected time.Time, got %T", v)
-}
-
-// toDateUnixNano encodes a date-only value as midnight UTC of its
+// toDate turns a date-only value into midnight UTC of its
 // calendar date, read in the value's own location. Drivers disagree about
 // which location a date comes back in: clickhouse-go uses the server's
 // timezone (2026-01-01 00:00 +05:30 for a server in Asia/Kolkata), pgx
-// uses UTC. Storing the instant, as toUnixNano does for datetimes, turned
+// uses UTC. Storing the instant, as is done for datetimes, turned
 // the first into 2025-12-31 18:30 UTC, and so the wrong day on read
 // (bug 0005). Taking the date in its own location first makes the stored
 // value independent of the driver's choice.
-func toDateUnixNano(v any) (int64, error) {
-	t, ok := v.(time.Time)
-	if !ok {
-		return 0, fmt.Errorf("expected time.Time, got %T", v)
+func toDate(v any) (any, error) {
+	switch v := v.(type) {
+	case time.Time:
+		y, m, d := v.Date()
+		return time.Date(y, m, d, 0, 0, 0, 0, time.UTC), nil
+	case pgtype.InfinityModifier:
+		return v, nil
 	}
-	y, m, d := t.Date()
-	return time.Date(y, m, d, 0, 0, 0, 0, time.UTC).UnixNano(), nil
+	return nil, fmt.Errorf("expected time.Time, got %T", v)
 }
 
 func unixNanoToTime(nanos int64) time.Time {

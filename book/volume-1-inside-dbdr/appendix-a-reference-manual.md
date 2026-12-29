@@ -290,6 +290,7 @@ file.
 | Partitioned tables (PG) | n/a | parent with `PARTITION BY`, partitions attached | rows under the partitions only | one table, every row; partitions omitted |
 | Sequences, owned and standalone | n/a | `CREATE` + `setval` | n/a | omitted |
 | Constraints, indexes | in DDL | yes | n/a | `OrderKey` only, as a plain index |
+| `ALIAS`, `EPHEMERAL` columns (CH) | in DDL | n/a | no data | omitted, with a note |
 | Column comments | in DDL | not written | n/a | yes, plus origin marker |
 | Extensions, functions, triggers, enum/domain/range/composite types, row-level policies, grants, owners (PG) | n/a | yes; roles themselves are not | n/a | **omitted** |
 | Rules, casts, operators, collations, statistics, event triggers, publications, foreign tables, default privileges, indexes on materialized views (PG) | n/a | **not written**; listed by name at dump time and in the file's header; `--strict-schema` fails instead | n/a | **omitted** |
@@ -356,15 +357,15 @@ str    := uvarint:len byte{len}
 | `int`, `uint` | 8 bytes, big-endian |
 | `float` | 8 bytes, big-endian IEEE 754 |
 | `bool` | 1 byte |
-| `datetime` | 8 bytes, big-endian Unix nanoseconds |
-| `date` | 8 bytes, big-endian Unix nanoseconds of midnight UTC of the calendar date |
+| `datetime` | 8 bytes, big-endian Unix nanoseconds. Version 6: 8 bytes, big-endian Unix seconds, then 4 bytes, nanoseconds; the largest and smallest number of seconds are `infinity` and `-infinity` |
+| `date` | the same, of midnight UTC of the calendar date |
 | `string`, `bytes`, `uuid`, `inet`, `json`, `decimal` | `str` |
-| `array` | `uvarint:count`, then `count` payloads of the element kind (no NULL flags) |
+| `array` | `uvarint:count`, then `count` payloads of the element kind. Version 6: `count` values, each with its NULL flag |
 
 A stream written by v0.12 or earlier has no header and starts with a
 table's `0x01` or the final `0x00`; neither is `D`, so one byte tells a
 reader which it has. `dbdr restore` refuses a `format_version` greater
-than the newest it knows (4) before it connects to the server. The native
+than the newest it knows (6) before it connects to the server. The native
 archive carries the same two values as its zip comment, and the
 `.dbschema` as two JSON fields.
 
@@ -374,6 +375,7 @@ archive carries the same two values as its zip comment, and the
 | 2 | a native archive that is an increment (A.3b) |
 | 3 | a portable dump with names as in the next table |
 | 4 | a native ClickHouse archive, also an increment, with the rows of a materialized view that has no `TO` table |
+| 6 | a portable dump with a date or time outside 1677-09-22 to 2262-04-11, an array of arrays from PostgreSQL, a NULL inside an array, or a `numeric` without a precision |
 
 A file has the highest version it needs. The manifest has the highest of
 the run; one of several archives beside it can have a lower one.
@@ -386,7 +388,7 @@ The `name` of a table is, by format version:
 | `format_version` | `name` | Written for |
 |---|---|---|
 | none, 1 | the table's name, as it is | ClickHouse, and PostgreSQL if every table is in `public` |
-| 3 | `schema.table`, or `table` from ClickHouse, with `%` `.` `/` `\` and NUL inside a part written `%25` `%2E` `%2F` `%5C` `%00` | PostgreSQL if a table is elsewhere or its name has one of these; ClickHouse if a table's name has a `/`, `\` or NUL |
+| 3, 6 | `schema.table`, or `table` from ClickHouse, with `%` `.` `/` `\` and NUL inside a part written `%25` `%2E` `%2F` `%5C` `%00` | PostgreSQL if a table is elsewhere or its name has one of these; ClickHouse if a table's name has a `/`, `\` or NUL; every dump of version 6 |
 
 Version 2 is the native archive of an increment, never a `.dbdata` file.
 
@@ -394,22 +396,28 @@ Version 2 is the native archive of an increment, never a `.dbdata` file.
 
 | Kind | from ClickHouse | to ClickHouse | from Postgres | to Postgres |
 |---|---|---|---|---|
-| `int` 8/16/32/64 | `Int8`…`Int64`, `Int128`/`Int256` → 64 | `Int<w>` | `smallint`, `integer`, `bigint` | `smallint`, `integer`, `bigint` |
-| `uint` 8/16/32/64 | `UInt8`…`UInt64`, `UInt128`/`UInt256` → 64 | `UInt<w>` | (only via origin marker) | `smallint`, `integer`, `bigint`, `numeric(20,0)` |
-| `float` 32/64 | `Float32`, `Float64` | `Float<w>` | `real`, `double precision`, bare `numeric` | `real`, `double precision` |
-| `decimal` | `Decimal(p,s)` | `Decimal(p,s)` | `numeric(p,s)` | `numeric(p,s)` |
+| `int` 8/16/32/64 | `Int8`…`Int64` | `Int<w>` | `smallint`, `integer`, `bigint` | `smallint`, `integer`, `bigint` |
+| `uint` 8/16/32/64 | `UInt8`…`UInt64` | `UInt<w>` | (only via origin marker) | `smallint`, `integer`, `bigint`, `numeric(20,0)` |
+| `float` 32/64 | `Float32`, `Float64` | `Float<w>` | `real`, `double precision` | `real`, `double precision` |
+| `decimal` | `Decimal(p,s)` | `Decimal(p,s)`; `Decimal(p-s,0)` for a negative scale; `String` without a precision | `numeric(p,s)`, `numeric` | `numeric(p,s)`, `numeric` |
 | `string` | `String`, `Enum8/16` | `String` | `text`, `character varying`, `character` | `text` |
 | `bytes` | `FixedString(n)` | `String` | `bytea` | `bytea` |
 | `bool` | `Bool` | `Bool` | `boolean` | `boolean` |
-| `date` | `Date`, `Date32` | `Date` | `date` | `date` |
-| `datetime` | `DateTime`, `DateTime64(..)` | `DateTime` | `timestamp…` (with or without zone) | `timestamp` |
+| `date` | `Date`, `Date32` | the same; `Date32` from Postgres | `date` | `date` |
+| `datetime` | `DateTime`, `DateTime64(p)` | the same; `DateTime64(p, 'UTC')` from Postgres, where `p` is 6 if the column has none | `timestamp…` (with or without zone) | `timestamp` |
 | `uuid` | `UUID` | `UUID` | `uuid` | `uuid` |
 | `inet` | `IPv4`, `IPv6` | `String` | `inet`, `cidr` | `inet` |
 | `json` | — | `String` | `json`, `jsonb` | `jsonb` |
-| `array` | `Array(T)` | `Array(T)` | `T[]` | `T[]` |
+| `array` | `Array(T)` | `Array(T)`, `Array(Nullable(T))`, `Array(Array(T))`; never `Nullable(Array(T))` | `T[]` | `T[]` |
 
 `Nullable(T)` and `LowCardinality(T)` are unwrapped. Anything not
-listed becomes `string`, with a warning.
+listed becomes `string`, with a warning, and its values are the server's
+own text. In the `.dbschema`, `Width` of a `date` is 16 or 32, of a
+`datetime` 32 (`DateTime`) or 64, with `Precision` its digits of a second,
+and of an `inet` 32 or 128. `Nullable` of an `Elem` says that it may be
+NULL. A file by v0.23.1 or earlier has none of these; if it is from
+Postgres, its dates and times become `Date32` and `DateTime64(6, 'UTC')`,
+and if not, `Date` and `DateTime`.
 
 ## A.12 Portable defaults
 

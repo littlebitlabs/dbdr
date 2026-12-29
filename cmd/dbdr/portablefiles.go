@@ -407,6 +407,11 @@ func (m *portableManifest) check(dataPath string, found []string, db *schema.Dat
 		version := min(m.run.FormatVersion, portable.VersionFor(m.tables(i, db)))
 		for _, t := range d.Tables {
 			file := m.ownFile(i, version, t.Name, listed)
+			if file == "" && m.run.FormatVersion >= formatver.WideValues {
+				// Its values, which the manifest does not tell, may have
+				// needed that version, and with it the schema in the name.
+				file = m.ownFile(i, formatver.WideValues, t.Name, listed)
+			}
 			if file == "" {
 				file = m.group[i]
 			}

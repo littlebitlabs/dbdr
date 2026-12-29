@@ -1,6 +1,9 @@
 package schema
 
-import "strings"
+import (
+	"strconv"
+	"strings"
+)
 
 // ParsePGType parses a Postgres column type string (as reported by
 // format_type(), e.g. "character varying(100)", "integer[]") into the
@@ -27,8 +30,17 @@ func ParsePGType(pgType string) (t Type, ok bool) {
 	if strings.HasPrefix(s, "character varying") || strings.HasPrefix(s, "character(") || s == "character" {
 		return Type{Kind: KindString}, true
 	}
-	if strings.HasPrefix(s, "timestamp") { // timestamp, timestamp with/without time zone
-		return Type{Kind: KindDateTime}, true
+	if strings.HasPrefix(s, "timestamp") { // timestamp, timestamp(3), with/without time zone
+		t := Type{Kind: KindDateTime, Width: 64, Precision: 6}
+		if rest, ok := strings.CutPrefix(s, "timestamp("); ok {
+			digits, _, _ := strings.Cut(rest, ")")
+			p, err := strconv.Atoi(digits)
+			if err != nil {
+				return Type{}, false
+			}
+			t.Precision = p
+		}
+		return t, true
 	}
 
 	switch s {
@@ -39,7 +51,7 @@ func ParsePGType(pgType string) (t Type, ok bool) {
 	case "bigint":
 		return Type{Kind: KindInt, Width: 64}, true
 	case "numeric":
-		return Type{Kind: KindFloat, Width: 64}, true // unbounded precision/scale -- no exact neutral equivalent
+		return Type{Kind: KindDecimal}, true // no limit
 	case "real":
 		return Type{Kind: KindFloat, Width: 32}, true
 	case "double precision":
@@ -51,7 +63,7 @@ func ParsePGType(pgType string) (t Type, ok bool) {
 	case "boolean":
 		return Type{Kind: KindBool}, true
 	case "date":
-		return Type{Kind: KindDate}, true
+		return Type{Kind: KindDate, Width: 32}, true
 	case "uuid":
 		return Type{Kind: KindUUID}, true
 	case "inet", "cidr":
@@ -92,6 +104,9 @@ func (t Type) RenderPG() string {
 		}
 		return "double precision"
 	case KindDecimal:
+		if t.Precision == 0 {
+			return "numeric"
+		}
 		return "numeric(" + itoa(t.Precision) + "," + itoa(t.Scale) + ")"
 	case KindString:
 		return "text"

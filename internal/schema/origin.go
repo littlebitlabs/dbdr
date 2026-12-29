@@ -56,3 +56,24 @@ func DecodeComment(raw string) (userComment string, origin *Type, ok bool) {
 	}
 	return strings.TrimSuffix(raw[:idx], "\n"), &t, true
 }
+
+// Recover is the type of a column whose comment says origin, and which the
+// engine has as native. The origin is the better one, but for dates and
+// times: a marker by an older dbdr does not say what the source held, and
+// the column may have been made wider since, or into text, to hold what
+// did not fit (bug 0027). exact says that the engine has a type for each
+// Width, so that native tells more than any marker.
+func Recover(native, origin Type, exact bool) Type {
+	switch {
+	case origin.Kind == KindArray && native.Kind == KindArray && origin.Elem != nil && native.Elem != nil:
+		elem := Recover(*native.Elem, *origin.Elem, exact)
+		elem.Nullable = native.Elem.Nullable
+		origin.Elem = &elem
+	case native.Unlimited():
+		return native // it is read as text, which only a decimal takes
+	case origin.Kind != KindDate && origin.Kind != KindDateTime:
+	case native.Kind == origin.Kind && (exact || origin.Width == 0), native.Kind == KindString:
+		return native
+	}
+	return origin
+}

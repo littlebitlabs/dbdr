@@ -42,8 +42,17 @@ func (r *Reader) NextNamed(resolve Resolver) (t schema.Table, ok bool, err error
 }
 
 // VersionFor is the format version of a dump of these tables: the first
-// one, which every dbdr reads, unless a name would be lost or misread.
+// one, which every dbdr reads, unless a name would be lost or misread, or
+// a type needs a later one. Their values may need one too, which only the
+// engine can tell.
 func VersionFor(tables []schema.Table) int {
+	for _, t := range tables {
+		for _, c := range t.Columns {
+			if c.Type.Innermost().Unlimited() {
+				return formatver.WideValues
+			}
+		}
+	}
 	for _, t := range tables {
 		special := "/\\\x00"
 		if t.Schema != "" {

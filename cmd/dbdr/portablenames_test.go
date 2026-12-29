@@ -1,15 +1,19 @@
 package main
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/littlebitlabs/dbdr/internal/config"
 	"github.com/littlebitlabs/dbdr/internal/exitcode"
+	"github.com/littlebitlabs/dbdr/internal/portable"
 	"github.com/littlebitlabs/dbdr/internal/schema"
 	"github.com/littlebitlabs/dbdr/internal/tablefilter"
 )
@@ -211,6 +215,71 @@ func TestPortableDumpsOfV0202(t *testing.T) {
 		}
 		if _, err := load("twice"); exitcode.Of(err) != exitcode.Archive || !strings.Contains(err.Error(), "audit.t and public.t") {
 			t.Errorf("schema %v: %v", withSchema, err)
+		}
+	}
+}
+
+// A dump by v0.23.1 does not say what its dates and times could be. All
+// that it holds is read, and 9999-12-31, which it wrote as another date,
+// is that again (bug 0027).
+func TestPortableDumpOfV0231(t *testing.T) {
+	const base = "testdata/v0.23.1/shop"
+	if err := newDumpFiles(nil).checkFormatVersions(base+".dbschema", base+".dbdata", nil, config.ClickHouse); err != nil {
+		t.Fatal(err)
+	}
+	b, err := os.ReadFile(base + ".dbschema")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var db schema.Database
+	if err := json.Unmarshal(b, &db); err != nil {
+		t.Fatal(err)
+	}
+	if c := db.Tables[0].Columns; c[1].Type.Width != 0 || c[2].Type.Width != 0 || c[3].Type.Elem.Width != 0 {
+		t.Errorf("%+v", c)
+	}
+	f, err := os.Open(base + ".dbdata")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	r := portable.NewReader(f)
+	if v, writer, err := r.Header(); v != 1 || writer != "v0.23.1" || err != nil {
+		t.Fatalf("version %d by %s, %v", v, writer, err)
+	}
+	_, cols, _, err := r.NextTable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	at := func(y int, m time.Month, d, h, min, s, ns int) time.Time {
+		return time.Date(y, m, d, h, min, s, ns, time.UTC)
+	}
+	for _, want := range [][]any{
+		{int64(1), at(1960, 5, 6, 0, 0, 0, 0), at(1960, 5, 6, 1, 2, 3, 456789000), []any{at(2026, 1, 2, 0, 0, 0, 0)}},
+		{int64(2), at(9999, 12, 31, 0, 0, 0, 0), at(2200, 1, 1, 0, 0, 0, 0), nil},
+	} {
+		if got, _, err := r.NextRow(cols); err != nil || !reflect.DeepEqual(got, want) {
+			t.Errorf("got  %v, %v\nwant %v", got, err, want)
+		}
+	}
+}
+
+// The manifest has one version for all databases of a run. A database
+// whose values need version 6 has the schemas in its file names, and the
+// one beside it has not.
+func TestLocateFilesOfWideValues(t *testing.T) {
+	for file, m := range map[string]int{"d_public.big.dbdata": 6, "d_big.dbdata": 6} {
+		dir := t.TempDir()
+		data := filepath.Join(dir, "d.dbdata")
+		_ = os.WriteFile(data, rowsFileOf(t, 6, "public.u"), 0o600)
+		_ = os.WriteFile(filepath.Join(dir, file), rowsFileOf(t, 6, "public.big"), 0o600)
+		db := &schema.Database{Name: "shop", FormatVersion: 6, Tables: []schema.Table{{Schema: "public", Name: "u"}, {Schema: "public", Name: "big"}}}
+		run := manifestOf("postgres", map[string][]string{"shop": {"public.u", "public.big"}}, "d.dbdata", file)
+		run.FormatVersion = m
+		putManifest(t, data+".manifest.json", run)
+		got, err := newDumpFiles(nil).locatePortableData(data, db, nil)
+		if err != nil || len(got) != 2 {
+			t.Errorf("%s: got %v, %v", file, got, err)
 		}
 	}
 }

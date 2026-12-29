@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"strconv"
 	"strings"
 	"time"
 
@@ -29,6 +28,9 @@ import (
 // --format=native: views/matviews/sequences are skipped (with a warning
 // for views/matviews; sequences have no row data of their own).
 func portableTables(ctx context.Context, conn *pgx.Conn, cfg *config.Config) ([]*entity, error) {
+	if _, err := conn.Exec(ctx, portableTextSQL); err != nil {
+		return nil, fmt.Errorf("postgres: set the output format: %w", err)
+	}
 	entities, err := introspect(ctx, conn)
 	if err != nil {
 		return nil, fmt.Errorf("postgres: introspect database %q: %w", cfg.Database, err)
@@ -80,7 +82,7 @@ func toSchemaTables(tables []*entity) []schema.Table {
 				// covers) -- the marker left by a previous
 				// ApplyPortableSchema recovers the original exactly
 				// instead of re-inferring the lossy one.
-				t = *origin
+				t = schema.Recover(t, *origin, false)
 			}
 			col := schema.Column{Name: c.Name, Type: t, Nullable: !c.NotNull, Comment: userComment}
 			switch {
@@ -112,7 +114,10 @@ func (d *Dumper) DumpPortableSchema(ctx context.Context, w io.Writer, cfg *confi
 	}
 
 	schemaTables := toSchemaTables(tables)
-	version := portable.VersionFor(schemaTables)
+	version, _, err := d.portableFacts(ctx, conn, cfg, tables, schemaTables)
+	if err != nil {
+		return err
+	}
 	cfg.Report.NeedsVersion(version)
 	db := schema.Database{FormatVersion: version, DbdrVersion: formatver.Writer,
 		Name: cfg.Database, Tables: schemaTables}
@@ -152,10 +157,14 @@ func (d *Dumper) DumpPortableData(ctx context.Context, outputBase string, cfg *c
 		chunkSize = defaultFetchBatchSize
 	}
 
-	files := compress.NewRowFiles(outputBase, cfg, schemaTables)
-	if err := cfg.Resume.CheckNames(cfg.Database, portable.VersionFor(schemaTables)); err != nil {
+	version, facts, err := d.portableFacts(ctx, conn, cfg, tables, schemaTables)
+	if err != nil {
 		return nil, err
 	}
+	if version, err = cfg.Resume.CheckNames(cfg.Database, version); err != nil {
+		return nil, err
+	}
+	files := compress.NewRowFiles(outputBase, cfg, version)
 	defer func() {
 		if err != nil {
 			files.Abort()
@@ -192,11 +201,7 @@ func (d *Dumper) DumpPortableData(ctx context.Context, outputBase string, cfg *c
 			files.Skip(t)
 			continue
 		}
-		var rowCount int64
-		countQuery := fmt.Sprintf("SELECT count(*) FROM %s", e.dataSource())
-		if err := conn.QueryRow(ctx, countQuery).Scan(&rowCount); err != nil {
-			return nil, fmt.Errorf("postgres: count rows for %s: %w", e.qualifiedName(), err)
-		}
+		rowCount := facts[i].rows
 		if rowCount > int64(chunkSize) {
 			later = append(later, large{i, rowCount})
 			continue
@@ -259,7 +264,7 @@ func dumpOneTablePortable(ctx context.Context, conn *pgx.Conn, pw *portable.Writ
 // tables small enough not to need chunking, and as the fallback for a
 // large table with no primary key to split ranges on.
 func streamTableRows(ctx context.Context, conn *pgx.Conn, pw *portable.Writer, e *entity, cols []schema.Column) (int, error) {
-	query := fmt.Sprintf("SELECT * FROM %s", e.dataSource())
+	query := fmt.Sprintf("SELECT %s FROM %s", portableSelect(e), e.dataSource())
 	rows, err := conn.Query(ctx, query)
 	if err != nil {
 		return 0, fmt.Errorf("select data: %w", err)
@@ -268,7 +273,7 @@ func streamTableRows(ctx context.Context, conn *pgx.Conn, pw *portable.Writer, e
 
 	rowCount := 0
 	for rows.Next() {
-		vals, err := rows.Values()
+		vals, err := portableValues(conn, rows, cols)
 		if err != nil {
 			return rowCount, fmt.Errorf("scan row %d: %w", rowCount+1, err)
 		}
@@ -332,7 +337,7 @@ func streamTableRowsChunked(ctx context.Context, conn *pgx.Conn, pw *portable.Wr
 // backoff as --format=native's Postgres range fetch) on failure with
 // the exact same (static) query.
 func fetchRangePortable(ctx context.Context, conn *pgx.Conn, cfg *config.Config, e *entity, predicate string, pw *portable.Writer, cols []schema.Column) (int, error) {
-	query := fmt.Sprintf("SELECT * FROM %s", e.dataSource())
+	query := fmt.Sprintf("SELECT %s FROM %s", portableSelect(e), e.dataSource())
 	if predicate != "" {
 		query += " WHERE " + predicate
 	}
@@ -344,7 +349,7 @@ func fetchRangePortable(ctx context.Context, conn *pgx.Conn, cfg *config.Config,
 
 	var lastErr error
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
-		rangeRows, err := fetchRangeRows(ctx, conn, query)
+		rangeRows, err := fetchRangeRows(ctx, conn, query, cols)
 		if err == nil {
 			for _, vals := range rangeRows {
 				if err := pw.WriteRow(cols, vals); err != nil {
@@ -367,7 +372,7 @@ func fetchRangePortable(ctx context.Context, conn *pgx.Conn, cfg *config.Config,
 	return 0, lastErr
 }
 
-func fetchRangeRows(ctx context.Context, conn *pgx.Conn, query string) ([][]any, error) {
+func fetchRangeRows(ctx context.Context, conn *pgx.Conn, query string, cols []schema.Column) ([][]any, error) {
 	rows, err := conn.Query(ctx, query)
 	if err != nil {
 		return nil, fmt.Errorf("select data: %w", err)
@@ -376,7 +381,7 @@ func fetchRangeRows(ctx context.Context, conn *pgx.Conn, query string) ([][]any,
 
 	var out [][]any
 	for rows.Next() {
-		vals, err := rows.Values()
+		vals, err := portableValues(conn, rows, cols)
 		if err != nil {
 			return nil, fmt.Errorf("scan row %d: %w", len(out)+1, err)
 		}
@@ -527,8 +532,9 @@ func (d *Dumper) LoadPortableData(ctx context.Context, cfg *config.Config, r io.
 		}
 
 		colNames := make([]string, len(cols))
+		columns := make([]pgColumn, len(cols))
 		for i, c := range cols {
-			colNames[i] = c.Name
+			colNames[i], columns[i].Column = c.Name, c
 		}
 
 		var readErr error
@@ -544,10 +550,10 @@ func (d *Dumper) LoadPortableData(ctx context.Context, cfg *config.Config, r io.
 			}
 			converted := make([]any, len(values))
 			for i, v := range values {
-				converted[i], err = pgGoValue(v, cols[i].Type)
+				converted[i], err = columns[i].value(v, cols[i].Type)
 				if err != nil {
-					readErr = err
-					return nil, err
+					readErr = fmt.Errorf("column %q %w", cols[i].Name, err)
+					return nil, readErr
 				}
 			}
 			rowCount++
@@ -568,6 +574,9 @@ func (d *Dumper) LoadPortableData(ctx context.Context, cfg *config.Config, r io.
 			return fmt.Errorf("postgres: load %s: %w", name, err)
 		}
 		fmt.Fprintf(safe.Stderr, "  %s: %d row(s)\n", name, rowCount)
+		for i := range columns {
+			columns[i].warn(name)
+		}
 		cfg.Report.AddRows(cfg.Database, name, int64(rowCount), true)
 		if cfg.AfterTable != nil {
 			if err := cfg.AfterTable(ctx, schemaName+"."+tableName, int64(rowCount)); err != nil {
@@ -575,57 +584,4 @@ func (d *Dumper) LoadPortableData(ctx context.Context, cfg *config.Config, r io.
 			}
 		}
 	}
-}
-
-// pgGoValue converts a portable-decoded canonical value (see
-// internal/portable's doc) into the concrete Go type pgx's CopyFrom
-// expects for the given neutral type.
-func pgGoValue(v any, t schema.Type) (any, error) {
-	if v == nil {
-		return nil, nil
-	}
-	switch t.Kind {
-	case schema.KindInt:
-		return v.(int64), nil // pgx accepts int64 for any integer-family column via implicit assignment casting
-	case schema.KindUint:
-		n := v.(uint64)
-		if t.Width > 32 {
-			// A full 64-bit unsigned value (e.g. a UInt64 hash column)
-			// can exceed math.MaxInt64, which int64 can't represent --
-			// RenderPG maps this width to numeric(20,0), so hand it a
-			// decimal text literal instead (same path as KindDecimal
-			// below; pgx's binary COPY encodes a numeric destination
-			// from a text string fine).
-			return strconv.FormatUint(n, 10), nil
-		}
-		return int64(n), nil // fits any narrower integer-family column via implicit assignment casting
-	case schema.KindFloat:
-		return v.(float64), nil
-	case schema.KindDecimal:
-		s := v.(string)
-		return s, nil // pgx/Postgres parse a text numeric literal via CopyFrom's binary encoder fine
-	case schema.KindArray:
-		return pgArray(v, t)
-	default:
-		// String/Bytes/UUID/INet/JSON/Bool/Date/DateTime all already
-		// decode to the exact Go type pgx expects (string, bool, time.Time).
-		return v, nil
-	}
-}
-
-func pgArray(v any, t schema.Type) (any, error) {
-	elems := v.([]any)
-	elemType := schema.Type{Kind: schema.KindString}
-	if t.Elem != nil {
-		elemType = *t.Elem
-	}
-	out := make([]string, len(elems))
-	for i, e := range elems {
-		cv, err := pgGoValue(e, elemType)
-		if err != nil {
-			return nil, err
-		}
-		out[i] = fmt.Sprint(cv)
-	}
-	return out, nil
 }

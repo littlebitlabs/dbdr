@@ -22,9 +22,11 @@ Read the source schema and answer five questions:
    | ClickHouse `UInt32` | Postgres `bigint` | wider |
    | ClickHouse `Enum8/16` | `text` | the labels survive, the codes and the allowed-value check don't |
    | ClickHouse `IPv4/6`, `JSON` | `text`, then `String` on the way back | the value survives, the type doesn't |
-   | Postgres `numeric` with no precision | `float` (64-bit) | **precision can be lost** |
+   | Postgres `numeric` with no precision | ClickHouse `String` | every digit is kept, but it is text; choose a `Decimal` afterwards if you know the range |
    | Postgres `json`/`jsonb`, `inet` | ClickHouse `String` | the value survives, the type doesn't |
-   | Postgres `timestamptz` | ClickHouse `DateTime` | the instant is kept; it's displayed in the server's timezone |
+   | Postgres `date`, `timestamp`, `timestamptz` | ClickHouse `Date32`, `DateTime64(6, 'UTC')` | the instant is kept and displayed in UTC. A time outside 1677 to 2262, or `infinity`, **ends the load**: see below |
+   | ClickHouse `DateTime64(7)` to `(9)` | Postgres `timestamp` | the digits after the 6th are cut off, with a warning |
+   | Postgres array that is NULL | ClickHouse empty array | with a warning and the number of rows |
    | Postgres `serial` default | none | `nextval(...)` is dropped with a warning |
    | anything unrecognized | `string` | with a warning; read the warnings |
 
@@ -36,6 +38,9 @@ Read the source schema and answer five questions:
    `SELECT timezone()` on the source. If it is east of UTC, dump again
    with a current version rather than restoring an old file, and check
    every date column afterwards ([Chapter 6](06-proving-a-restore.md)).
+   Versions up to v0.23.1 also changed `timestamp`s outside 1677 to 2262,
+   and made PostgreSQL arrays of arrays flat. If you have such values, dump
+   again. (Dates outside that range are restored right, from old files too.)
 4. **What will the destination's sort key or index be?** From
    ClickHouse, the `ORDER BY` becomes a plain index on Postgres, never a
    primary key, because ClickHouse doesn't guarantee uniqueness. From
@@ -71,6 +76,20 @@ Step 2 is where you can still change your mind cheaply. The `.dbschema`
 file is plain JSON. You *can* edit a type or a key there before
 restoring, but if you do, keep the edit in version control next to the
 `post-restore.sql`, so the move can be repeated.
+
+**If the load stops at a date or time,** ClickHouse has no value for it, or
+`dbdr` cannot send it. `9999-12-31 23:59:59` is a common one, for "no end".
+The message has the column, the value and a statement. Restore the schema
+alone into a new database, run the statement there, and load the rows:
+
+```bash
+dbdr restore -un=restorer -db=shop_new -s=shop.dbschema
+clickhouse-client -q 'ALTER TABLE `shop_new`.`price` MODIFY COLUMN `until` Nullable(String)'
+dbdr restore -un=restorer -db=shop_new -d=shop.dbdata
+```
+
+The column then holds text, as Postgres writes it. A column of the sorting
+key cannot be altered; create that table by hand before the load.
 
 ## After the move
 

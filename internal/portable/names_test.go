@@ -60,6 +60,7 @@ func TestVersionFor(t *testing.T) {
 		{[]schema.Table{{Name: "a\x00"}}, 3},
 		{[]schema.Table{{Name: "a"}, {Name: "a.b"}, {Name: "a%b"}}, 1},
 		{[]schema.Table{{Name: "a/b"}}, 3},
+		{[]schema.Table{{Name: "a"}, {Name: "b", Columns: []schema.Column{{Type: schema.Type{Kind: schema.KindDecimal}}}}}, 6},
 	} {
 		if got := VersionFor(c.tables); got != c.want {
 			t.Errorf("%+v: version %d, want %d", c.tables, got, c.want)

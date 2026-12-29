@@ -61,6 +61,10 @@ type Dumper struct {
 	// replay tracks database context the way a psql session's \c would,
 	// without Exec's signature needing a database parameter.
 	currentDatabase string
+
+	// facts are what the rows of the tables in the snapshot say about a
+	// portable dump of them, by "<database>/<table>" (see portableFacts).
+	facts map[string]*tableFacts
 }
 
 // New constructs an unconnected Postgres Dumper.

@@ -1338,6 +1338,34 @@ many times the data moves back and forth -- confirmed live (see below).
 A column with no marker (never round-tripped, or hand-written on the
 destination) still falls back to the plain shape-based inference as
 before.
+
+**A value arrives as it was, or the restore says so.** What to know about
+the values that one engine has and the other has not:
+
+- **Dates and times.** A PostgreSQL `date` becomes `Date32` and a
+  `timestamp` `DateTime64(6, 'UTC')`; ClickHouse's `Date`, `Date32`,
+  `DateTime` and `DateTime64(p)` stay what they are. Into PostgreSQL, the
+  7th to 9th digit of a second is cut off, with a warning per column. A
+  value that a ClickHouse column cannot hold ends the load, with the column,
+  the value and the type to use. That is a timestamp outside 1677 to 2262,
+  which the ClickHouse driver cannot send, and `infinity`. The way out is a
+  `String` column: restore with `--schema` alone, run the `ALTER TABLE` from
+  the message, and restore with `--data` alone. A column that you made
+  yourself is checked the same way; if it only lacks digits of a second,
+  they are cut off with a warning.
+- **Arrays.** ClickHouse has no `NULL` for an array, so such a row gets an
+  empty one, with a warning and the number of rows. A `NULL` inside an array
+  is kept. PostgreSQL has no arrays of unequal length inside one array
+  (`[[1,2],[3]]`): that load fails and names the column. A PostgreSQL column
+  with arrays of one and of two dimensions cannot be dumped (exit status 4);
+  use `--format=native`.
+- **`numeric` without a precision** is kept exactly. In ClickHouse, where no
+  `Decimal` holds every such number, it becomes `String`, with a warning.
+- **Types without an equivalent** (`time`, `interval`, ranges, `Map`,
+  `Tuple`, `Int128`) are carried as the server's own text, with a warning.
+- ClickHouse's `MATERIALIZED` columns become ordinary ones with the values
+  they had. `ALIAS` and `EPHEMERAL` columns hold no data and are left out.
+  Both are said.
 - A ClickHouse table's `ORDER BY` (used for chunking above, and rendered
   as the destination's sort/index hint) is **never** rendered as a
   Postgres `PRIMARY KEY` or `UNIQUE` constraint -- `ORDER BY` is a
@@ -1680,7 +1708,7 @@ which dbdr wrote it:
 | `.dbdata` | a header: the bytes `DBDR`, the version, the dbdr version |
 | encrypted file (`.enc`) | the 8th byte of the file is the container's own version, 1; the file inside has its version as above |
 
-The format version of the first three is **1**, except for three kinds
+The format version of the first three is **1**, except for four kinds
 of dump that an older dbdr would restore wrongly:
 
 - **2**: the archive of an [incremental dump](#incremental-backups---base-and---increment) (v0.20.2).
@@ -1690,6 +1718,12 @@ of dump that an older dbdr would restore wrongly:
 - **4**: a native ClickHouse archive, full or incremental, of a database with
   a materialized view that has no `TO` table, with its rows (v0.23.1). An
   older dbdr can fail on such a view, or load its rows twice.
+
+- **6**: a portable dump with a date or time before 1677-09-22 or after
+  2262-04-11, an array of arrays from PostgreSQL, a `NULL` inside an array,
+  or a `numeric` column without a precision (v0.24.1). An older dbdr wrote
+  the first of these as other dates, without a message. Its files name each
+  table with its schema, like those of version 3.
 
 A file has the highest version that it needs. The manifest has the highest
 one of the run: of several archives, one beside it can have a lower one.
@@ -1717,6 +1751,17 @@ restores into the right schema if `--schema` or the manifest is there and
 no other table has the same name. If one has, the restore refuses: the
 rows cannot be told apart. A same-engine schema file
 (`schema.sql`) is SQL text and carries no version.
+
+A portable dump by v0.23.1 or earlier has three limits that a newer dbdr
+cannot always make good; take it again if one concerns you:
+
+- A `timestamp` outside 1677 to 2262 was written as another time. (A `date`
+  was as well, but there it can be told, and is restored right.)
+- PostgreSQL arrays of arrays were written as one flat array.
+- From ClickHouse, it does not say whether a column was `DateTime` or
+  `DateTime64`. The column becomes `DateTime`, and the restore stops at the
+  first value that this would change. The message has the `ALTER TABLE`
+  statement that makes room for it.
 
 ## Tested versions
 

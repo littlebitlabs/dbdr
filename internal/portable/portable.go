@@ -12,7 +12,8 @@
 // Values are stored in a small set of canonical Go types per
 // schema.Kind (int64 for any integer width, float64 for any float
 // width, string for text/bytes/uuid/inet/json, bool, time.Time for
-// date/datetime, []any for arrays) -- not whatever concrete type the
+// date/datetime -- or pgtype.InfinityModifier --, []any for arrays, with
+// nil for an element that is NULL) -- not whatever concrete type the
 // source driver happened to scan. Each backend's LoadPortable converts
 // these canonical values into whatever concrete Go type its own
 // bulk-insert API needs for the actual destination column type (e.g. an
@@ -26,6 +27,11 @@ import (
 	"github.com/littlebitlabs/dbdr/internal/exitcode"
 	"io"
 	"math"
+	"net"
+	"net/netip"
+	"time"
+
+	"github.com/jackc/pgx/v5/pgtype"
 
 	"github.com/littlebitlabs/dbdr/internal/formatver"
 	"github.com/littlebitlabs/dbdr/internal/schema"
@@ -80,15 +86,15 @@ func NewWriter(w io.Writer) *Writer {
 	return &Writer{w: c, count: c, version: formatver.Current}
 }
 
-// SetVersion sets the format version the header says, before anything is
-// written: that of the names WriteTable is given.
+// SetVersion sets the format version, before anything is written: that of
+// the names WriteTable is given, and of the values.
 func (w *Writer) SetVersion(v int) { w.version = v }
 
-// ContinueWriter returns a Writer for a stream that already holds its
-// header and whole tables.
-func ContinueWriter(w io.Writer) *Writer {
+// ContinueWriter returns a Writer for a stream of this format version that
+// already holds its header and whole tables.
+func ContinueWriter(w io.Writer, version int) *Writer {
 	pw := NewWriter(w)
-	pw.headerDone = true
+	pw.headerDone, pw.version = true, version
 	return pw
 }
 
@@ -137,7 +143,7 @@ func (w *Writer) WriteRow(columns []schema.Column, values []any) error {
 		if err := writeByte(w.w, 1); err != nil {
 			return err
 		}
-		if err := encodeValue(w.w, columns[i].Type, v); err != nil {
+		if err := encodeValue(w.w, w.version, columns[i].Type, v); err != nil {
 			return fmt.Errorf("portable: encode column %d (%s): %w", i, columns[i].Name, err)
 		}
 	}
@@ -270,7 +276,7 @@ func (r *Reader) nextRow(columns []schema.Column) (values []any, ok bool, err er
 		if nullFlag == 0 {
 			continue
 		}
-		values[i], err = decodeValue(r.r, c.Type)
+		values[i], err = decodeValue(r.r, r.version, c.Type)
 		if err != nil {
 			return nil, false, fmt.Errorf("portable: decode column %d (%s): %w", i, c.Name, err)
 		}
@@ -318,7 +324,7 @@ func writeColumn(w io.Writer, c schema.Column) error {
 		return err
 	}
 	if hasElem == 1 {
-		elemCol := schema.Column{Type: *c.Type.Elem}
+		elemCol := schema.Column{Type: *c.Type.Elem, Nullable: c.Type.Elem.Nullable}
 		if err := writeColumn(w, elemCol); err != nil {
 			return err
 		}
@@ -362,6 +368,7 @@ func readColumn(r *bufio.Reader) (schema.Column, error) {
 			return schema.Column{}, err
 		}
 		elem = &elemCol.Type
+		elem.Nullable = elemCol.Nullable
 	}
 	nullable, err := r.ReadByte()
 	if err != nil {
@@ -435,7 +442,13 @@ func readInt64(r *bufio.Reader) (int64, error) {
 
 // --- value encoding ---
 
-func encodeValue(w io.Writer, t schema.Type, v any) error {
+// errTooNarrow is a value that only a later format version than this
+// dump's holds. The version was chosen by what the tables held then.
+func errTooNarrow(version int, what string) error {
+	return fmt.Errorf("format version %d, which this dump was begun with, does not hold %s; it was added to the table since. Run the dump again", version, what)
+}
+
+func encodeValue(w io.Writer, version int, t schema.Type, v any) error {
 	switch t.Kind {
 	case schema.KindInt, schema.KindUint:
 		// Written as the raw 8-byte bit pattern either way -- toInt64's
@@ -469,20 +482,22 @@ func encodeValue(w io.Writer, t schema.Type, v any) error {
 	case schema.KindDate:
 		// A date is a calendar date, not an instant: stored as midnight
 		// UTC of the date as the source saw it (bug 0005).
-		nanos, err := toDateUnixNano(v)
+		v, err := toDate(v)
 		if err != nil {
 			return err
 		}
-		return writeInt64(w, nanos)
+		return encodeMoment(w, version, v)
 
 	case schema.KindDateTime:
-		nanos, err := toUnixNano(v)
-		if err != nil {
-			return err
-		}
-		return writeInt64(w, nanos)
+		return encodeMoment(w, version, v)
 
 	case schema.KindString, schema.KindBytes, schema.KindUUID, schema.KindINet, schema.KindJSON, schema.KindDecimal:
+		if ip, ok := v.(net.IP); ok && t.Width == 128 {
+			// A mapped address, which net.IP prints as an IPv4 one.
+			if a, ok := netip.AddrFromSlice(ip.To16()); ok {
+				v = a
+			}
+		}
 		s, err := toStringValue(v)
 		if err != nil {
 			return err
@@ -490,14 +505,14 @@ func encodeValue(w io.Writer, t schema.Type, v any) error {
 		return writeString(w, s)
 
 	case schema.KindArray:
-		return encodeArray(w, t, v)
+		return encodeArray(w, version, t, v)
 
 	default:
 		return fmt.Errorf("unhandled kind %q", t.Kind)
 	}
 }
 
-func decodeValue(r *bufio.Reader, t schema.Type) (any, error) {
+func decodeValue(r *bufio.Reader, version int, t schema.Type) (any, error) {
 	switch t.Kind {
 	case schema.KindInt:
 		return readInt64(r)
@@ -527,24 +542,111 @@ func decodeValue(r *bufio.Reader, t schema.Type) (any, error) {
 		return b == 1, nil
 
 	case schema.KindDate, schema.KindDateTime:
-		nanos, err := readInt64(r)
-		if err != nil {
-			return nil, err
+		v, err := decodeMoment(r, version)
+		if d, ok := v.(time.Time); ok && t.Kind == schema.KindDate {
+			v = unwrapDate(d)
 		}
-		return unixNanoToTime(nanos), nil
+		return v, err
 
 	case schema.KindString, schema.KindBytes, schema.KindUUID, schema.KindINet, schema.KindJSON, schema.KindDecimal:
 		return readString(r)
 
 	case schema.KindArray:
-		return decodeArray(r, t)
+		return decodeArray(r, version, t)
 
 	default:
 		return nil, fmt.Errorf("unhandled kind %q", t.Kind)
 	}
 }
 
-func encodeArray(w io.Writer, t schema.Type, v any) error {
+// The first of the seconds that stand for infinity and -infinity, which
+// PostgreSQL has as a date and as a timestamp. No date is as far away.
+const (
+	infinitySeconds         = math.MaxInt64
+	negativeInfinitySeconds = math.MinInt64
+)
+
+// encodeMoment writes a date or time: from formatver.WideValues on as
+// seconds and nanoseconds, before that as nanoseconds, which hold 1677 to
+// 2262.
+func encodeMoment(w io.Writer, version int, v any) error {
+	var secs int64
+	var nanos uint32
+	switch v := v.(type) {
+	case time.Time:
+		if version < formatver.WideValues {
+			// UnixNano wraps around and does not say so (bug 0027).
+			n := v.UnixNano()
+			if !unixNanoToTime(n).Equal(v) {
+				return errTooNarrow(version, v.UTC().Format("2006-01-02 15:04:05"))
+			}
+			return writeInt64(w, n)
+		}
+		secs, nanos = v.Unix(), uint32(v.Nanosecond())
+	case pgtype.InfinityModifier:
+		if version < formatver.WideValues {
+			return errTooNarrow(version, v.String())
+		}
+		secs = infinitySeconds
+		if v == pgtype.NegativeInfinity {
+			secs = negativeInfinitySeconds
+		}
+	default:
+		return fmt.Errorf("expected time.Time, got %T", v)
+	}
+	if err := writeInt64(w, secs); err != nil {
+		return err
+	}
+	var buf [4]byte
+	binary.BigEndian.PutUint32(buf[:], nanos)
+	_, err := w.Write(buf[:])
+	return err
+}
+
+func decodeMoment(r *bufio.Reader, version int) (any, error) {
+	secs, err := readInt64(r)
+	if err != nil {
+		return nil, err
+	}
+	if version < formatver.WideValues {
+		return unixNanoToTime(secs), nil
+	}
+	var buf [4]byte
+	if _, err := io.ReadFull(r, buf[:]); err != nil {
+		return nil, err
+	}
+	switch secs {
+	case infinitySeconds:
+		return pgtype.Infinity, nil
+	case negativeInfinitySeconds:
+		return pgtype.NegativeInfinity, nil
+	}
+	return time.Unix(secs, int64(binary.BigEndian.Uint32(buf[:]))).UTC(), nil
+}
+
+// unwrapDate returns the date that an older dbdr meant with d. It counted
+// nanoseconds in 64 bits, so a date before 1677 or after 2262 was written
+// 2^64 of them off, or a multiple of that: 9999-12-31 as 1816-03-29
+// 05:56:08.066 (bug 0027). A date has no fraction of a second, those have,
+// and in the range of a date only one such step ends at midnight. A time
+// that was written so cannot be told from a right one.
+func unwrapDate(d time.Time) time.Time {
+	if d.Nanosecond() == 0 {
+		return d
+	}
+	const wrapSeconds, wrapNanos, latest = 18446744073, 709551616, 11000 // steps to 5874897-12-31
+	for k := int64(1); k <= latest; k++ {
+		for _, n := range []int64{k, -k} {
+			t := time.Unix(d.Unix()+n*wrapSeconds, int64(d.Nanosecond())+n*wrapNanos).UTC()
+			if t.Nanosecond() == 0 && t.Unix()%86400 == 0 {
+				return t
+			}
+		}
+	}
+	return d
+}
+
+func encodeArray(w io.Writer, version int, t schema.Type, v any) error {
 	elemType := schema.Type{Kind: schema.KindString}
 	if t.Elem != nil {
 		elemType = *t.Elem
@@ -557,14 +659,29 @@ func encodeArray(w io.Writer, t schema.Type, v any) error {
 		return err
 	}
 	for _, e := range elems {
-		if err := encodeValue(w, elemType, e); err != nil {
+		e = indirect(e)
+		if version >= formatver.WideValues {
+			mark := byte(1)
+			if e == nil {
+				mark = 0
+			}
+			if err := writeByte(w, mark); err != nil {
+				return err
+			}
+		} else if e == nil {
+			return errTooNarrow(version, "a NULL inside an array")
+		}
+		if e == nil {
+			continue
+		}
+		if err := encodeValue(w, version, elemType, e); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func decodeArray(r *bufio.Reader, t schema.Type) (any, error) {
+func decodeArray(r *bufio.Reader, version int, t schema.Type) (any, error) {
 	elemType := schema.Type{Kind: schema.KindString}
 	if t.Elem != nil {
 		elemType = *t.Elem
@@ -575,7 +692,14 @@ func decodeArray(r *bufio.Reader, t schema.Type) (any, error) {
 	}
 	out := make([]any, n)
 	for i := range out {
-		out[i], err = decodeValue(r, elemType)
+		if version >= formatver.WideValues {
+			if mark, err := r.ReadByte(); err != nil {
+				return nil, err
+			} else if mark == 0 {
+				continue
+			}
+		}
+		out[i], err = decodeValue(r, version, elemType)
 		if err != nil {
 			return nil, err
 		}

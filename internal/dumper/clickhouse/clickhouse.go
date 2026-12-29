@@ -32,6 +32,12 @@ type Dumper struct {
 	partsDenied bool
 	// hidden is set while views are detached for a load (BeforeLoad).
 	hidden hiddenTables
+
+	// facts are what the rows of the tables say about a portable dump of
+	// them, by "<database>/<table>" (see portableFacts).
+	facts map[string]*tableFacts
+	// span is the range of the server's Date32 and DateTime64.
+	span *span
 }
 
 // New constructs an unconnected ClickHouse Dumper.

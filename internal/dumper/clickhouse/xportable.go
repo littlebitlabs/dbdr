@@ -19,7 +19,6 @@ import (
 	"unicode/utf8"
 
 	"github.com/ClickHouse/clickhouse-go/v2/lib/driver"
-	"github.com/shopspring/decimal"
 
 	"github.com/littlebitlabs/dbdr/internal/compress"
 	"github.com/littlebitlabs/dbdr/internal/config"
@@ -38,6 +37,7 @@ import (
 type chColumn struct {
 	Name        string
 	Type        string
+	Kind        string // "", DEFAULT, MATERIALIZED, ALIAS or EPHEMERAL
 	DefaultExpr string
 	Comment     string
 	IsOrderKey  bool
@@ -45,7 +45,7 @@ type chColumn struct {
 
 func introspectColumnsPortable(ctx context.Context, d *Dumper, database string) (map[string][]chColumn, error) {
 	rows, err := d.conn.Query(ctx, `
-		SELECT table, name, type, default_expression, comment, is_in_primary_key
+		SELECT table, name, type, default_kind, default_expression, comment, is_in_primary_key
 		FROM system.columns
 		WHERE database = $1
 		ORDER BY table, position`, database)
@@ -59,7 +59,7 @@ func introspectColumnsPortable(ctx context.Context, d *Dumper, database string) 
 		var table string
 		var c chColumn
 		var isKey uint8
-		if err := rows.Scan(&table, &c.Name, &c.Type, &c.DefaultExpr, &c.Comment, &isKey); err != nil {
+		if err := rows.Scan(&table, &c.Name, &c.Type, &c.Kind, &c.DefaultExpr, &c.Comment, &isKey); err != nil {
 			return nil, fmt.Errorf("scan system.columns row: %w", err)
 		}
 		c.IsOrderKey = isKey != 0
@@ -132,7 +132,7 @@ func toSchemaTables(tables []*entity, columnsByTable map[string][]chColumn) []sc
 				// UInt64 with no matching Postgres type) -- the marker
 				// left by a previous ApplyPortableSchema recovers the
 				// original exactly instead of re-inferring the lossy one.
-				t = *origin
+				t = schema.Recover(t, *origin, true)
 			}
 			col := schema.Column{Name: c.Name, Type: t, Nullable: nullable, Comment: userComment}
 			if c.DefaultExpr != "" {
@@ -186,12 +186,16 @@ func (d *Dumper) DumpPortableSchema(ctx context.Context, w io.Writer, cfg *confi
 	if err != nil {
 		return fmt.Errorf("clickhouse: introspect columns: %w", err)
 	}
+	columnsByTable = portableColumns(tables, columnsByTable)
 
 	schemaTables := toSchemaTables(tables, columnsByTable)
 	if err := checkUTF8(schemaTables); err != nil {
 		return err
 	}
-	version := portable.VersionFor(schemaTables)
+	version, _, err := d.portableFacts(ctx, cfg, tables, columnsByTable, schemaTables)
+	if err != nil {
+		return err
+	}
 	cfg.Report.NeedsVersion(version)
 	db := schema.Database{FormatVersion: version, DbdrVersion: formatver.Writer,
 		Name: cfg.Database, Tables: schemaTables}
@@ -222,6 +226,7 @@ func (d *Dumper) DumpPortableData(ctx context.Context, outputBase string, cfg *c
 	if err != nil {
 		return nil, fmt.Errorf("clickhouse: introspect columns: %w", err)
 	}
+	columnsByTable = portableColumns(tables, columnsByTable)
 	schemaTables := toSchemaTables(tables, columnsByTable)
 	if err := checkUTF8(schemaTables); err != nil {
 		return nil, err
@@ -236,10 +241,14 @@ func (d *Dumper) DumpPortableData(ctx context.Context, outputBase string, cfg *c
 		chunkSize = defaultFetchBatchSize
 	}
 
-	files := compress.NewRowFiles(outputBase, cfg, schemaTables)
-	if err := cfg.Resume.CheckNames(cfg.Database, portable.VersionFor(schemaTables)); err != nil {
+	version, facts, err := d.portableFacts(ctx, cfg, tables, columnsByTable, schemaTables)
+	if err != nil {
 		return nil, err
 	}
+	if version, err = cfg.Resume.CheckNames(cfg.Database, version); err != nil {
+		return nil, err
+	}
+	files := compress.NewRowFiles(outputBase, cfg, version)
 	defer func() {
 		if err != nil {
 			files.Abort()
@@ -249,7 +258,7 @@ func (d *Dumper) DumpPortableData(ctx context.Context, outputBase string, cfg *c
 
 	dumpTable := func(i int, pw *portable.Writer, rowCount uint64) error {
 		e := tables[i]
-		n, err := dumpOneTablePortable(ctx, d, pw, files.Section(schemaTables[i]), e, schemaTables[i].Columns, cfg, rowCount, chunkSize)
+		n, err := dumpOneTablePortable(ctx, d, pw, files.Section(schemaTables[i]), e, portableSource{schemaTables[i].Columns, columnsByTable[e.Name]}, cfg, rowCount, chunkSize)
 		if err != nil {
 			return fmt.Errorf("clickhouse: stream data for %s: %w", e.Name, err)
 		}
@@ -276,11 +285,7 @@ func (d *Dumper) DumpPortableData(ctx context.Context, outputBase string, cfg *c
 			files.Skip(t)
 			continue
 		}
-		var rowCount uint64
-		countQuery := fmt.Sprintf("SELECT count() FROM %s.%s", quoteIdent(e.Database), quoteIdent(e.Name))
-		if err := d.conn.QueryRow(ctx, countQuery).Scan(&rowCount); err != nil {
-			return nil, fmt.Errorf("clickhouse: count rows for %s: %w", e.Name, err)
-		}
+		rowCount := facts[i].rows
 		if rowCount > uint64(chunkSize) {
 			later = append(later, large{i, rowCount})
 			continue
@@ -312,6 +317,26 @@ func (d *Dumper) DumpPortableData(ctx context.Context, outputBase string, cfg *c
 	return files.Files(), nil
 }
 
+// portableSource is a table's columns, as the file and as the server has
+// them.
+type portableSource struct {
+	cols    []schema.Column
+	columns []chColumn
+}
+
+func (s portableSource) query(e *entity) string {
+	return fmt.Sprintf("SELECT %s FROM %s.%s", portableSelect(s.columns), quoteIdent(e.Database), quoteIdent(e.Name))
+}
+
+// times turns the ticks of a row into times.
+func (s portableSource) times(vals []any) {
+	for i, c := range s.columns {
+		if t, _, ok := schema.ParseCHType(c.Type); ok && isTicks(t) {
+			vals[i] = fromTicks(vals[i])
+		}
+	}
+}
+
 // dumpOneTablePortable writes e's table header, with section as its name
 // there, and its rows to pw, using
 // retried key-range chunking when e has a usable sorting key, or a
@@ -319,12 +344,12 @@ func (d *Dumper) DumpPortableData(ctx context.Context, outputBase string, cfg *c
 // engines, an explicit ORDER BY tuple() -- has no column to paginate
 // by; it still lands in its own file if it's large, just without
 // mid-table retry).
-func dumpOneTablePortable(ctx context.Context, d *Dumper, pw *portable.Writer, section string, e *entity, cols []schema.Column, cfg *config.Config, rowCount uint64, chunkSize int) (int, error) {
+func dumpOneTablePortable(ctx context.Context, d *Dumper, pw *portable.Writer, section string, e *entity, src portableSource, cfg *config.Config, rowCount uint64, chunkSize int) (int, error) {
 	before := pw.Bytes()
 	cfg.Report.Begin(e.Database, e.Name)
 	defer func() { cfg.Report.End(e.Database, e.Name, pw.Bytes()-before) }()
 
-	if err := pw.WriteTable(section, cols); err != nil {
+	if err := pw.WriteTable(section, src.cols); err != nil {
 		return 0, fmt.Errorf("write table header: %w", err)
 	}
 	keyExprs := splitTopLevelExpressions(e.SortingKey)
@@ -332,13 +357,13 @@ func dumpOneTablePortable(ctx context.Context, d *Dumper, pw *portable.Writer, s
 	var err error
 	if len(keyExprs) > 0 {
 		splitExpr := keyExprs[0] // quantile aggregates take one expression; splitting on the leading key column is enough to partition every row into exactly one range
-		n, err = streamTableRowsChunked(ctx, d, pw, e, cols, cfg, splitExpr, rowCount, chunkSize)
+		n, err = streamTableRowsChunked(ctx, d, pw, e, src, cfg, splitExpr, rowCount, chunkSize)
 	} else {
 		var want uint64
 		if want, err = countRows(ctx, d, e, ""); err != nil {
 			return 0, err
 		}
-		if n, err = streamTableRows(ctx, d.conn, pw, e, cols); err == nil {
+		if n, err = streamTableRows(ctx, d.conn, pw, e, src); err == nil {
 			err = checkAllRead(ctx, d, e, "", want, n)
 		}
 	}
@@ -351,9 +376,8 @@ func dumpOneTablePortable(ctx context.Context, d *Dumper, pw *portable.Writer, s
 // streamTableRows fetches e's data in one unbounded query -- used for
 // tables small enough not to need chunking, and as the fallback for a
 // large table with no usable sorting key to paginate by.
-func streamTableRows(ctx context.Context, conn driver.Conn, pw *portable.Writer, e *entity, cols []schema.Column) (int, error) {
-	query := fmt.Sprintf("SELECT * FROM %s.%s", quoteIdent(e.Database), quoteIdent(e.Name))
-	rows, err := conn.Query(ctx, query)
+func streamTableRows(ctx context.Context, conn driver.Conn, pw *portable.Writer, e *entity, src portableSource) (int, error) {
+	rows, err := conn.Query(ctx, src.query(e))
 	if err != nil {
 		return 0, fmt.Errorf("select data: %w", err)
 	}
@@ -378,7 +402,8 @@ func streamTableRows(ctx context.Context, conn driver.Conn, pw *portable.Writer,
 		for i, dv := range dest {
 			vals[i] = reflect.ValueOf(dv).Elem().Interface()
 		}
-		if err := pw.WriteRow(cols, vals); err != nil {
+		src.times(vals)
+		if err := pw.WriteRow(src.cols, vals); err != nil {
 			return rowCount, err
 		}
 		rowCount++
@@ -396,7 +421,7 @@ func streamTableRows(ctx context.Context, conn driver.Conn, pw *portable.Writer,
 // range's bounds are self-contained, so every row lands in exactly one
 // range regardless of ties. Mirrors dumpEntityNative in native.go, which
 // established this exact pattern for --format=native.
-func streamTableRowsChunked(ctx context.Context, d *Dumper, pw *portable.Writer, e *entity, cols []schema.Column, cfg *config.Config, splitExpr string, rowCount uint64, chunkSize int) (int, error) {
+func streamTableRowsChunked(ctx context.Context, d *Dumper, pw *portable.Writer, e *entity, src portableSource, cfg *config.Config, splitExpr string, rowCount uint64, chunkSize int) (int, error) {
 	numRanges := int(rowCount / uint64(chunkSize))
 	if numRanges < 1 {
 		numRanges = 1
@@ -405,7 +430,7 @@ func streamTableRowsChunked(ctx context.Context, d *Dumper, pw *portable.Writer,
 		numRanges = maxNativeRanges
 	}
 	if numRanges == 1 {
-		return fetchRangePortable(ctx, d, cfg, pw, e, cols, "")
+		return fetchRangePortable(ctx, d, cfg, pw, e, src, "")
 	}
 
 	boundaries, err := computeRangeBoundaries(ctx, d.conn, e, splitExpr, "", numRanges)
@@ -414,7 +439,7 @@ func streamTableRowsChunked(ctx context.Context, d *Dumper, pw *portable.Writer,
 			// quantiles() doesn't support this column's type (e.g.
 			// String). A single unchunked fetch is always correct, just
 			// not chunked.
-			return fetchRangePortable(ctx, d, cfg, pw, e, cols, "")
+			return fetchRangePortable(ctx, d, cfg, pw, e, src, "")
 		}
 		return 0, fmt.Errorf("compute range boundaries: %w", err)
 	}
@@ -422,7 +447,7 @@ func streamTableRowsChunked(ctx context.Context, d *Dumper, pw *portable.Writer,
 	predicates := buildRangePredicates(splitExpr, boundaries)
 	totalRows := 0
 	for _, predicate := range predicates {
-		n, err := fetchRangePortable(ctx, d, cfg, pw, e, cols, predicate)
+		n, err := fetchRangePortable(ctx, d, cfg, pw, e, src, predicate)
 		totalRows += n
 		if err != nil {
 			return totalRows, fmt.Errorf("fetch range (after %d row(s) already dumped): %w", totalRows, err)
@@ -436,13 +461,13 @@ func streamTableRowsChunked(ctx context.Context, d *Dumper, pw *portable.Writer,
 // Rows are buffered in full before any of them are written to pw, so a
 // failed/retried attempt never leaves partial or duplicate rows in the
 // output -- a retry just re-issues the exact same (static) query.
-func fetchRangePortable(ctx context.Context, d *Dumper, cfg *config.Config, pw *portable.Writer, e *entity, cols []schema.Column, predicate string) (int, error) {
+func fetchRangePortable(ctx context.Context, d *Dumper, cfg *config.Config, pw *portable.Writer, e *entity, src portableSource, predicate string) (int, error) {
 	maxAttempts := cfg.FetchRetries + 1
 	if maxAttempts < 1 {
 		maxAttempts = 1
 	}
 
-	query := fmt.Sprintf("SELECT * FROM %s.%s", quoteIdent(e.Database), quoteIdent(e.Name))
+	query := src.query(e)
 	if predicate != "" {
 		query += " WHERE " + predicate
 	}
@@ -452,7 +477,7 @@ func fetchRangePortable(ctx context.Context, d *Dumper, cfg *config.Config, pw *
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
 		var want uint64
 		if want, err = countRows(ctx, d, e, predicate); err == nil {
-			rows, err = fetchRowsBuffered(ctx, d.conn, query, len(cols))
+			rows, err = fetchRowsBuffered(ctx, d.conn, query, src)
 		}
 		if err == nil {
 			err = checkAllRead(ctx, d, e, predicate, want, len(rows))
@@ -479,7 +504,7 @@ func fetchRangePortable(ctx context.Context, d *Dumper, cfg *config.Config, pw *
 	}
 
 	for _, vals := range rows {
-		if err := pw.WriteRow(cols, vals); err != nil {
+		if err := pw.WriteRow(src.cols, vals); err != nil {
 			return 0, err
 		}
 	}
@@ -488,7 +513,7 @@ func fetchRangePortable(ctx context.Context, d *Dumper, cfg *config.Config, pw *
 
 // fetchRowsBuffered runs query and scans every returned row into a plain
 // [][]any via reflection, the same generic scan streamTableRows uses.
-func fetchRowsBuffered(ctx context.Context, conn driver.Conn, query string, numCols int) ([][]any, error) {
+func fetchRowsBuffered(ctx context.Context, conn driver.Conn, query string, src portableSource) ([][]any, error) {
 	res, err := conn.Query(ctx, query)
 	if err != nil {
 		return nil, fmt.Errorf("select data: %w", err)
@@ -496,8 +521,8 @@ func fetchRowsBuffered(ctx context.Context, conn driver.Conn, query string, numC
 	defer res.Close()
 
 	columnTypes := res.ColumnTypes()
-	if len(columnTypes) != numCols {
-		return nil, fmt.Errorf("unexpected column count %d, want %d", len(columnTypes), numCols)
+	if len(columnTypes) != len(src.cols) {
+		return nil, fmt.Errorf("unexpected column count %d, want %d", len(columnTypes), len(src.cols))
 	}
 	scanTypes := make([]reflect.Type, len(columnTypes))
 	for i, ct := range columnTypes {
@@ -517,6 +542,7 @@ func fetchRowsBuffered(ctx context.Context, conn driver.Conn, query string, numC
 		for i, dv := range dest {
 			vals[i] = reflect.ValueOf(dv).Elem().Interface()
 		}
+		src.times(vals)
 		rows = append(rows, vals)
 	}
 	return rows, res.Err()
@@ -554,9 +580,15 @@ func renderCreateTable(database string, t schema.Table) string {
 	var lines []string
 	for _, c := range t.Columns {
 		nullable[c.Name] = c.Nullable
-		chType := c.Type.RenderCH()
-		if c.Nullable {
+		chType := columnType(c.Type, t.Schema != "")
+		if c.Type.Kind == schema.KindArray {
+			// ClickHouse has no NULL for an array, only in it.
+			nullable[c.Name] = false
+		} else if c.Nullable {
 			chType = "Nullable(" + chType + ")"
+		}
+		if c.Type.Innermost().Unlimited() {
+			fmt.Fprintf(safe.Stderr, "warning: %s.%s: column %q is a numeric without a precision, which no Decimal holds; it becomes %s\n", database, t.Name, c.Name, chType)
 		}
 		line := quoteIdent(c.Name) + " " + chType
 		if c.Default != nil {
@@ -735,6 +767,16 @@ func (d *Dumper) LoadPortableData(ctx context.Context, cfg *config.Config, r io.
 				return exitcode.Wrap(exitcode.Refused, fmt.Errorf("clickhouse: load %s: %w. No row of it was loaded", name, err))
 			}
 		}
+		to := t // with the columns in the batch's order
+		to.Columns = make([]schema.Column, len(cols))
+		for i, j := range from {
+			to.Columns[i] = cols[j]
+		}
+		columns, err := d.columnLoads(ctx, to, tableName(cfg.Database, name), batch)
+		if err != nil {
+			_ = batch.Abort()
+			return fmt.Errorf("clickhouse: load %s: %w", name, err)
+		}
 
 		// batch.Append buffers every row in memory until Send -- fine for
 		// a small table, but one uninterrupted batch for a 100M+ row
@@ -756,10 +798,10 @@ func (d *Dumper) LoadPortableData(ctx context.Context, cfg *config.Config, r io.
 			}
 			converted := make([]any, len(values))
 			for i, j := range from {
-				converted[i], err = chGoValue(values[j], cols[j].Type)
+				converted[i], err = columns[i].row(values[j])
 				if err != nil {
 					_ = batch.Abort()
-					return fmt.Errorf("clickhouse: convert value for %s.%s: %w", name, cols[j].Name, err)
+					return fmt.Errorf("clickhouse: load %s: column %q %w", name, cols[j].Name, err)
 				}
 			}
 			if err := batch.Append(converted...); err != nil {
@@ -783,108 +825,15 @@ func (d *Dumper) LoadPortableData(ctx context.Context, cfg *config.Config, r io.
 			return fmt.Errorf("clickhouse: send batch for %s: %w", name, err)
 		}
 		fmt.Fprintf(safe.Stderr, "  %s.%s: %d row(s)\n", cfg.Database, name, rowCount)
+		for _, c := range columns {
+			c.warn()
+		}
 		cfg.Report.AddRows(cfg.Database, name, int64(rowCount), true)
 		if cfg.AfterTable != nil {
 			if err := cfg.AfterTable(ctx, name, int64(rowCount)); err != nil {
 				return err
 			}
 		}
-	}
-}
-
-// chGoValue converts a portable-decoded canonical value (see
-// internal/portable's doc) into the concrete Go type clickhouse-go's
-// batch.Append expects for the given neutral type.
-func chGoValue(v any, t schema.Type) (any, error) {
-	if v == nil {
-		return nil, nil
-	}
-	switch t.Kind {
-	case schema.KindInt:
-		n := v.(int64)
-		switch {
-		case t.Width <= 8:
-			return int8(n), nil
-		case t.Width <= 16:
-			return int16(n), nil
-		case t.Width <= 32:
-			return int32(n), nil
-		default:
-			return n, nil
-		}
-	case schema.KindUint:
-		n := v.(uint64)
-		switch {
-		case t.Width <= 8:
-			return uint8(n), nil
-		case t.Width <= 16:
-			return uint16(n), nil
-		case t.Width <= 32:
-			return uint32(n), nil
-		default:
-			return n, nil
-		}
-	case schema.KindFloat:
-		f := v.(float64)
-		if t.Width <= 32 {
-			return float32(f), nil
-		}
-		return f, nil
-	case schema.KindDecimal:
-		s := v.(string)
-		dec, err := decimal.NewFromString(s)
-		if err != nil {
-			return nil, err
-		}
-		return dec, nil
-	case schema.KindArray:
-		return chGoArray(v, t)
-	default:
-		// String/Bytes/UUID/INet/JSON/Bool/Date/DateTime all already
-		// decode to the exact Go type clickhouse-go expects (string,
-		// bool, time.Time).
-		return v, nil
-	}
-}
-
-func chGoArray(v any, t schema.Type) (any, error) {
-	elems := v.([]any)
-	elemType := schema.Type{Kind: schema.KindString}
-	if t.Elem != nil {
-		elemType = *t.Elem
-	}
-	switch elemType.Kind {
-	case schema.KindString, schema.KindBytes, schema.KindUUID, schema.KindINet, schema.KindJSON:
-		out := make([]string, len(elems))
-		for i, e := range elems {
-			cv, err := chGoValue(e, elemType)
-			if err != nil {
-				return nil, err
-			}
-			out[i], _ = cv.(string)
-		}
-		return out, nil
-	default:
-		// Generic fallback for other element types: build a concrete
-		// slice via reflection so clickhouse-go sees []T, not []any.
-		converted := make([]any, len(elems))
-		var sample any
-		for i, e := range elems {
-			cv, err := chGoValue(e, elemType)
-			if err != nil {
-				return nil, err
-			}
-			converted[i] = cv
-			sample = cv
-		}
-		if sample == nil {
-			return []string{}, nil
-		}
-		out := reflect.MakeSlice(reflect.SliceOf(reflect.TypeOf(sample)), len(converted), len(converted))
-		for i, cv := range converted {
-			out.Index(i).Set(reflect.ValueOf(cv))
-		}
-		return out.Interface(), nil
 	}
 }
 

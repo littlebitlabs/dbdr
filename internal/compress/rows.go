@@ -47,9 +47,10 @@ type rowFile struct {
 // 100,000 rows.
 const rowBuffer = 1 << 20
 
-// NewRowFiles writes the rows of tables to files named after base.
-func NewRowFiles(base string, cfg *config.Config, tables []schema.Table) *RowFiles {
-	return &RowFiles{base: EnsureExt(base, ".dbdata"), cfg: cfg, version: portable.VersionFor(tables)}
+// NewRowFiles writes the rows of tables to files named after base, in this
+// format version.
+func NewRowFiles(base string, cfg *config.Config, version int) *RowFiles {
+	return &RowFiles{base: EnsureExt(base, ".dbdata"), cfg: cfg, version: version}
 }
 
 // Section is the name t has in these files.
@@ -109,7 +110,7 @@ func (r *RowFiles) open(path string) (*rowFile, error) {
 	f.pw.SetVersion(r.version)
 	r.cfg.Report.NeedsVersion(r.version)
 	if f.kept != nil && f.kept.Size() > 0 {
-		f.pw = portable.ContinueWriter(f.buf)
+		f.pw = portable.ContinueWriter(f.buf, r.version)
 	}
 	return f, nil
 }
