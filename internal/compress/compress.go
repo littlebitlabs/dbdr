@@ -10,25 +10,25 @@ import (
 	"compress/gzip"
 	"fmt"
 	"io"
-	"os"
 	"path/filepath"
 	"strings"
 	"time"
 
 	"github.com/littlebitlabs/dbdr/internal/config"
 	"github.com/littlebitlabs/dbdr/internal/envelope"
+	"github.com/littlebitlabs/dbdr/internal/store"
 )
 
 // Create creates the file at path, readable by its owner only. With
 // public keys in to, what is written to it is encrypted to them on its
 // way to the file, and the file's name gets envelope.Ext: at no time
 // does the file hold anything plain (issue #28). It returns the path of
-// the file it created.
+// the file it created. path may name an object (see internal/store).
 func Create(path string, to ...*envelope.PublicKey) (io.WriteCloser, string, error) {
 	if len(to) > 0 {
 		path = EnsureExt(path, envelope.Ext)
 	}
-	f, err := CreatePrivate(path)
+	f, err := createFile(path)
 	if err != nil {
 		return nil, "", err
 	}
@@ -38,16 +38,24 @@ func Create(path string, to ...*envelope.PublicKey) (io.WriteCloser, string, err
 	w, err := envelope.NewWriter(f, to)
 	if err != nil {
 		_ = f.Close()
-		_ = os.Remove(path)
+		_ = store.Remove(path)
 		return nil, "", err
 	}
 	return &sealedFile{Writer: w, f: f}, path, nil
 }
 
+// createFile creates a private local file, or starts an object.
+func createFile(path string) (io.WriteCloser, error) {
+	if store.IsRemote(path) {
+		return store.Create(path)
+	}
+	return CreatePrivate(path)
+}
+
 // sealedFile is an encrypted output file.
 type sealedFile struct {
 	*envelope.Writer
-	f *os.File
+	f io.WriteCloser
 }
 
 func (s *sealedFile) Close() error {

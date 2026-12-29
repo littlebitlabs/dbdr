@@ -74,6 +74,27 @@ for the last chunk, 0 for the others. `alg` is `RSA-OAEP-SHA256` or
 key's SPKI DER form. The design note,
 `docs/design/0028-encrypt-to-public-key.md`, has the reasons.
 
+## A.2c Object storage
+
+A path `s3://<bucket>/<key>` names an object wherever a dump file is
+named: `--output` and `--schema-output` (both in one bucket), restore's
+`--schema` and `--data`, and the file of `verify` and `decrypt`. No part
+of the key may be empty, `.` or `..`, except that an `--output` ending in
+`/` is a prefix for the default name.
+
+| Flag | On | Meaning |
+|---|---|---|
+| `--s3-endpoint` | all four | URL of a service other than AWS; also `AWS_ENDPOINT_URL` |
+| `--s3-region` | all four | also `AWS_REGION` |
+| `--s3-path-style` | all four | `true` or `false`; default `true` if there is an endpoint |
+| `--s3-allow-http` | all four | accept an `http://` endpoint |
+| `--s3-part-size` | dump | `5MiB` to `5GiB`; default 32 MiB, or four times the data's size over 10,000 parts if that is more |
+
+The flags are refused when no path is an object. Credentials come from
+the AWS SDK's usual places and never from a flag. Missing credentials or
+settings are exit status 2; a service that cannot be reached or refuses
+the first request is 3.
+
 ## A.3 Dump flags
 
 | Flag | Alias | Default | Meaning |
@@ -92,6 +113,7 @@ key's SPKI DER form. The design note,
 | `--output` | `-o` | see A.6 | |
 | `--compress` | | `none` | `none`, `gzip` (also `gz`), or `zip` |
 | `--encrypt-to` | | | encrypt every file to the public key in this file; repeatable (A.2b) |
+| `--s3-...` | | | object storage (A.2c) |
 | `--split-insert-size` | | single-row | rows per `INSERT` |
 | `--data-compact` | | `true` | `false` puts one row per line, indented |
 | `--rebuild-mv-data` | | `false` | leave out the rows of materialized views and their target tables; the views rebuild them on restore (A.8) |

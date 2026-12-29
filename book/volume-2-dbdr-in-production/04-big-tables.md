@@ -46,6 +46,13 @@ ends, however it ends. It holds one range, uncompressed. For a table
 read in one query that is the whole table, so plan the output
 directory's free space as *archive + largest unsplittable table*.
 
+If the output is in a bucket (`s3://`), the spool file is in `TMPDIR`
+instead, and holds at most half of the free space there and never more
+than 1 GiB. A range that outgrows it is uploaded as it arrives and cannot
+be retried. So a dump needs neither the disk for its output nor the disk
+for its largest table, and a host with a few hundred megabytes free can
+dump a database of terabytes.
+
 ### A read the server fails part-way (ClickHouse)
 
 ClickHouse sends `200 OK` before a query has finished. If the query then

@@ -143,6 +143,15 @@ neither a terminal nor a pipe with a line in it, `dbdr` tries an empty
 password, and the server's error says the login failed. Set the
 variable in scheduled jobs.
 
+**`the upload has used all 10000 parts S3 allows`.** The data was much
+larger than the server's figures suggested. Run the dump again with a
+larger `--s3-part-size`; twice that much is held in memory.
+
+**`warning: left behind: s3://...`** The run failed while it was turning
+its uploads into objects, and the credential may not delete. No manifest
+was written. Delete the objects named before someone takes them for a
+backup.
+
 ## Retrying
 
 - A network failure *during* reading is already retried by `dbdr`

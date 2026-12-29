@@ -52,6 +52,7 @@ import (
 	"github.com/littlebitlabs/dbdr/internal/config"
 	"github.com/littlebitlabs/dbdr/internal/formatver"
 	"github.com/littlebitlabs/dbdr/internal/report"
+	"github.com/littlebitlabs/dbdr/internal/store"
 )
 
 // maxNativeRanges bounds how many chunks a single table is split into,
@@ -111,7 +112,7 @@ func (d *Dumper) DumpNative(ctx context.Context, zipPath string, cfg *config.Con
 			err = fmt.Errorf("close %q: %w", zipPath, closeErr)
 		}
 		if err != nil {
-			_ = os.Remove(zipPath)
+			_ = store.Remove(zipPath)
 			written = nil
 		}
 	}()
@@ -488,6 +489,7 @@ func spoolRange(ctx context.Context, copyOut copyOuter, spool *compress.Spool, r
 		maxAttempts = 1
 	}
 
+	spool.PassTo(dst, int64(len(pgCopyHeader)))
 	var lastErr error
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
 		if err := spool.Reset(); err != nil {
@@ -512,6 +514,10 @@ func spoolRange(ctx context.Context, copyOut copyOuter, spool *compress.Spool, r
 		if errors.Is(err, errSnapshotLost) {
 			_ = spool.Reset()
 			return fmt.Errorf("fetch range: %w", err)
+		}
+		if spool.Passed() {
+			_ = spool.Reset()
+			return fmt.Errorf("fetch range (it is larger than the spool file may be, so it is not retried; give TMPDIR more space): %w", err)
 		}
 		if attempt == maxAttempts {
 			_ = spool.Reset()

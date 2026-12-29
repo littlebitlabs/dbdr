@@ -12,6 +12,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"syscall"
@@ -27,6 +28,7 @@ import (
 	"github.com/littlebitlabs/dbdr/internal/portable"
 	"github.com/littlebitlabs/dbdr/internal/report"
 	"github.com/littlebitlabs/dbdr/internal/schema"
+	"github.com/littlebitlabs/dbdr/internal/store"
 	"github.com/littlebitlabs/dbdr/internal/tablefilter"
 )
 
@@ -48,6 +50,7 @@ type restoreArgs struct {
 
 	FetchRetries int
 	Limits       limit.Limits
+	S3           *store.Options // --s3-*; nil if every file is local
 
 	// Key is --decrypt-key: the private key the dump's files are read
 	// with. nil means they are plain.
@@ -119,6 +122,10 @@ func runRestore(args []string) error {
 	// detached materialized view) is put back on the way out.
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
+
+	if _, err := useStorage(ctx, rargs.S3); err != nil {
+		return err
+	}
 
 	portableSchema := isPortableSchema(rargs.SchemaPath)
 	portableData := isPortableData(rargs.DataPath)
@@ -764,23 +771,29 @@ func discoverPortableDataFiles(dataPath string, tables []schema.Table) ([]string
 	base := strings.TrimSuffix(dataPath, filepath.Ext(dataPath)) + ".dbdata"
 
 	var files []string
-	if _, err := os.Stat(base + enc); err == nil {
+	if ok, err := store.Exists(base + enc); err != nil {
+		return nil, err
+	} else if ok {
 		files = append(files, base+enc)
 	}
 
+	there := func(p string) bool { ok, _ := store.Exists(p); return ok }
+	var matches []string
+	if len(tables) == 0 || store.IsRemote(base) {
+		var err error
+		if matches, err = store.List(strings.TrimSuffix(base, ".dbdata")+"_", ".dbdata"+enc); err != nil {
+			return nil, err
+		}
+		// One listing of a bucket, not a request for every table.
+		there = func(p string) bool { return slices.Contains(matches, p) }
+	}
 	if len(tables) > 0 {
 		for _, t := range tables {
-			p := compress.InsertSuffix(base, t.Name) + enc
-			if _, err := os.Stat(p); err == nil {
+			if p := compress.InsertSuffix(base, t.Name) + enc; there(p) {
 				files = append(files, p)
 			}
 		}
 		return files, nil
-	}
-
-	matches, err := filepath.Glob(strings.TrimSuffix(base, ".dbdata") + "_*.dbdata" + enc)
-	if err != nil {
-		return nil, err
 	}
 	for _, m := range matches {
 		if m != base+enc {
@@ -910,6 +923,7 @@ func parseRestoreArgs(args []string) (*restoreArgs, error) {
 	fs.IntVar(&fetchRetries, "fetch-retries", 5, "Retry attempts per table/statement on a transient network error")
 
 	limits := limit.RegisterFlags(fs)
+	storage := store.RegisterFlags(fs, false)
 	tableFilter := config.RegisterTableFilterFlags(fs)
 	loadKey := config.RegisterDecryptKeyFlag(fs)
 
@@ -994,6 +1008,9 @@ func parseRestoreArgs(args []string) (*restoreArgs, error) {
 	}
 	if ra.DataPath != "" && !strings.HasSuffix(plainName(ra.DataPath), ".zip") && !isPortableData(ra.DataPath) {
 		return nil, fmt.Errorf("--data must be a .zip (dbdr -only=data -fmt=native) or .dbdata (dbdr -only=data -fmt=portable) file, or one of these encrypted (.enc), got %q", ra.DataPath)
+	}
+	if ra.S3, err = storage(ra.SchemaPath, ra.DataPath); err != nil {
+		return nil, err
 	}
 
 	return ra, nil
@@ -1101,6 +1118,9 @@ Flags:
   --fetch-retries          Retry attempts per table on a network error (default 5).
                            A native load is retried only when the table was empty
                            before it, and is emptied again first
+  --s3-endpoint, --s3-region, --s3-path-style, --s3-allow-http
+                           --schema and --data may be s3://<bucket>/<key>; see
+                           dbdr --help. Nothing is copied to disk
   --max-threads            Threads the server may use for one query; on Postgres, that
                            many processes counting parallel workers
   --max-memory             ClickHouse: memory one query may use, e.g. 500MiB; the
@@ -1133,6 +1153,10 @@ Examples:
   # An encrypted dump
   dbdr restore -un=default --decrypt-key=backup.key \
     --schema=schema.sql.enc --data=native_dump.zip.enc
+
+  # From a bucket
+  dbdr restore -un=default --s3-region=eu-west-1 \
+    --schema=s3://backups/shop/schema.sql --data=s3://backups/shop/data.zip
 
   # Portable data-only restore (--database required, no --schema given)
   dbdr restore -e=postgres -un=postgres -db=analytics --data=talk.dbdata

@@ -117,6 +117,7 @@ need to touch them):
 | `--max-threads`, `--max-memory`, `--max-rate` | Limit the load on the server: threads per query, memory per query (ClickHouse), bytes per second. Also on `restore` and `verify` -- see [Limiting the load](#limiting-the-load---max-threads---max-memory---max-rate) |
 | `--compress` | Compress the output as it's written: `none`, `gzip`, `zip` (default `none`) |
 | `--encrypt-to` | Encrypt every file, as it is written, to the public key in this PEM file; repeatable -- see [Encrypted dumps](#encrypted-dumps---encrypt-to) |
+| `--s3-endpoint`, `--s3-region`, `--s3-path-style`, `--s3-allow-http`, `--s3-part-size` | Settings for `s3://` paths. All but the last also on `restore`, `verify` and `decrypt` -- see [Object storage](#object-storage-s3) |
 
 Two more flags exist outside the tables above because they short-circuit
 before any of the flags above are even parsed:
@@ -247,6 +248,67 @@ Go's standard library, and the code runs with `GODEBUG=fips140=only`;
 dbdr itself is not a validated module. The format and the reasons for it
 are in [`docs/design/0028-encrypt-to-public-key.md`](docs/design/0028-encrypt-to-public-key.md).
 Encrypted files need v0.16.1 or later to restore.
+
+## Object storage: `s3://`
+
+`--output` and `--schema-output` may name an object in a bucket of Amazon
+S3 or of a service that speaks its protocol, and so may the files given
+to `dbdr restore`, `dbdr verify` and `dbdr decrypt`:
+
+```sh
+export AWS_ACCESS_KEY_ID=... AWS_SECRET_ACCESS_KEY=... AWS_REGION=eu-west-1
+
+dbdr -db=shop -un=dumper --only=data -fmt=native --encrypt-to=backup.pub \
+  -o=s3://backups/shop/data.zip --schema-output=s3://backups/shop/schema.sql
+
+dbdr verify s3://backups/shop/data.zip.manifest.json
+dbdr restore -un=restorer --decrypt-key=backup.key \
+  -s=s3://backups/shop/schema.sql.enc -d=s3://backups/shop/data.zip.enc
+```
+
+An `--output` that ends in `/` is a prefix, and the file gets its default
+name under it.
+
+- **Nothing appears before the dump is whole.** Files are uploaded in
+  parts while they are written, and become objects only when every file
+  of the run is finished; the manifest comes last. After a failure, an
+  interrupt or a SIGTERM the uploads are aborted, and an older object of
+  the same name keeps its content.
+- **After a `kill -9` or a power cut** there is no object either, but the
+  service keeps, and charges for, the parts already sent. Give the bucket
+  a lifecycle rule that aborts incomplete multipart uploads after a few
+  days.
+- **Little local disk.** SQL and portable dumps use none. A native dump
+  has a spool file in the temporary directory (`TMPDIR`), encrypted under
+  a key that is only in memory, of at most 1 GiB or half of the free
+  space. A single range larger than that (a big table whose key cannot be
+  split) is uploaded as it arrives, and a lost connection during it fails
+  the dump instead of being retried.
+- **Memory.** Two upload parts are held in memory: 32 MiB each, or more
+  if the database is so large that S3's limit of 10,000 parts calls for
+  it. `--s3-part-size` sets another size, from `5MiB` to `5GiB`.
+- **Credentials are never a flag.** They come from the `AWS_*` variables,
+  the AWS credentials file (`AWS_SHARED_CREDENTIALS_FILE`, readable by
+  its owner only), a web identity token, or the role of the container or
+  machine. A dump needs `s3:PutObject` and `s3:AbortMultipartUpload`
+  only, so a backup host need not be able to read any backup. With
+  `s3:DeleteObject` as well, dbdr can also take back objects if the very
+  last step of a run fails; without it, it names them. A restore needs
+  `s3:GetObject`, and `s3:ListBucket` for portable data.
+- **Another service** than Amazon's is named with `--s3-endpoint` or
+  `AWS_ENDPOINT_URL`. The bucket then goes into the URL's path, unless
+  `--s3-path-style=false`. An `http://` endpoint is refused without
+  `--s3-allow-http`. `AWS_CA_BUNDLE` names a private CA. For a service
+  that rejects SHA-256 checksums on uploads, set
+  `AWS_REQUEST_CHECKSUM_CALCULATION=when_required`.
+- **A restore** reads objects in pieces, in memory, and stops if one is
+  replaced while it is read.
+- `--max-rate` limits the exchange with the database, not with the
+  bucket; an upload is no faster than the rows arrive. `--dry-run` starts
+  and aborts an upload, which proves that the bucket can be written.
+
+The design is in [`docs/design/0037-s3-storage.md`](docs/design/0037-s3-storage.md).
+CI tests it against MinIO, not against Amazon's own service.
 
 ## Multiple databases: `--database`/`-db`
 

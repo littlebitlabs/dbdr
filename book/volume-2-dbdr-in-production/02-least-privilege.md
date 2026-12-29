@@ -162,6 +162,25 @@ usual `CREATE` on its schemas and `INSERT` on its tables. Avoid it if
 you can. Restoring into a fresh database and then renaming it is easier
 to reason about, and easier to undo.
 
+## A credential for the bucket
+
+A dump that goes to `s3://` needs a second credential. Give the backup
+host one that can add objects and do nothing else:
+
+```json
+{"Version": "2012-10-17", "Statement": [{
+  "Effect": "Allow",
+  "Action": ["s3:PutObject", "s3:AbortMultipartUpload"],
+  "Resource": "arn:aws:s3:::backups/shop/*"}]}
+```
+
+Whoever takes over that host can then read no backup. They can still
+write over one, so turn on the bucket's versioning, or Object Lock, and
+add a lifecycle rule that aborts incomplete multipart uploads. The
+machine that restores gets `s3:GetObject` and `s3:ListBucket`. Prefer a
+role that the machine assumes to a key in a file: its credentials expire
+by themselves.
+
 ## Never use the same user for both
 
 A dumping user that can also write is one typo away from a restore into

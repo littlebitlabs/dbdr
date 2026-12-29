@@ -3,8 +3,9 @@ package compress
 import (
 	"errors"
 	"fmt"
-	"io/fs"
 	"os"
+
+	"github.com/littlebitlabs/dbdr/internal/store"
 )
 
 // Created records the files a dump creates, so that a dump which fails
@@ -28,7 +29,7 @@ func (c *Created) Paths() []string { return c.paths }
 func (c *Created) RemoveAll() error {
 	var errs []error
 	for _, p := range c.paths {
-		if err := os.Remove(p); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		if err := store.Remove(p); err != nil {
 			errs = append(errs, err)
 		}
 	}

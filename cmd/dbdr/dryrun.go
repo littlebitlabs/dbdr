@@ -8,12 +8,15 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/littlebitlabs/dbdr/internal/compress"
 	"github.com/littlebitlabs/dbdr/internal/config"
+	"github.com/littlebitlabs/dbdr/internal/disk"
 	"github.com/littlebitlabs/dbdr/internal/dumper"
 	"github.com/littlebitlabs/dbdr/internal/exitcode"
 	"github.com/littlebitlabs/dbdr/internal/portable"
 	"github.com/littlebitlabs/dbdr/internal/report"
 	"github.com/littlebitlabs/dbdr/internal/schema"
+	"github.com/littlebitlabs/dbdr/internal/store"
 )
 
 // A --dry-run connects, changes nothing, writes no file and no row, and
@@ -113,7 +116,7 @@ func diskCheck(cfg *config.Config, total dumper.DumpEstimate, free int64, dir st
 }
 
 // dryRunDump runs the preflight checks of a dump.
-func dryRunDump(ctx context.Context, d dumper.Dumper, cfg *config.Config) error {
+func dryRunDump(ctx context.Context, d dumper.Dumper, cfg *config.Config, s3 *store.S3) error {
 	pf, ok := d.(dumper.Preflighter)
 	if !ok {
 		return fmt.Errorf("--dry-run is not supported for %s", cfg.DatabaseType)
@@ -145,8 +148,12 @@ func dryRunDump(ctx context.Context, d dumper.Dumper, cfg *config.Config) error 
 		}
 	}
 
+	if s3 != nil {
+		failed += printChecks("", s3Checks(cfg, s3, total))
+		return dryRunVerdict(failed, "no object was written")
+	}
 	dir := filepath.Dir(cfg.Output)
-	free, err := diskFree(dir)
+	free, err := disk.Free(dir)
 	if err != nil {
 		failed += printChecks("", []dumper.Check{{Name: "disk", Status: dumper.CheckFail,
 			Detail: fmt.Sprintf("cannot read the free space of %s, where the output would go: %v", dir, err)}})
@@ -154,6 +161,36 @@ func dryRunDump(ctx context.Context, d dumper.Dumper, cfg *config.Config) error 
 		failed += printChecks("", []dumper.Check{diskCheck(cfg, total, free, dir)})
 	}
 	return dryRunVerdict(failed, "no file was written")
+}
+
+// s3Checks proves that the output could be uploaded, and says what little
+// disk that takes.
+func s3Checks(cfg *config.Config, s3 *store.S3, total dumper.DumpEstimate) []dumper.Check {
+	c := dumper.Check{Name: "storage", Status: dumper.CheckOK,
+		Detail: fmt.Sprintf("an upload to %s was started and aborted; about %s of table data to write", cfg.Output, human(total.DataBytes))}
+	if err := s3.CheckWrite(cfg.Output); err != nil {
+		c.Status, c.Detail = dumper.CheckFail, err.Error()
+	}
+	checks := []dumper.Check{c}
+	if cfg.Format != config.FormatNative {
+		return checks
+	}
+	dir := os.TempDir()
+	d := dumper.Check{Name: "disk", Status: dumper.CheckOK}
+	free, err := disk.Free(dir)
+	limit := compress.SpoolLimit(free)
+	switch {
+	case err != nil:
+		d.Status, d.Detail = dumper.CheckFail, fmt.Sprintf("cannot read the free space of %s, where the spool file goes: %v", dir, err)
+	case free < limit:
+		d.Status, d.Detail = dumper.CheckFail, fmt.Sprintf("%s free in %s, too little for the spool file", human(free), dir)
+	case total.SpoolBytes > limit:
+		d.Status = dumper.CheckNote
+		d.Detail = fmt.Sprintf("the spool file in %s holds up to %s, and one range of about %s is larger: it is uploaded as it arrives, and a lost connection during it would fail the dump", dir, human(limit), human(total.SpoolBytes))
+	default:
+		d.Detail = fmt.Sprintf("the spool file in %s holds up to %s; %s free", dir, human(limit), human(free))
+	}
+	return append(checks, d)
 }
 
 // restorePlans works out, from the files alone, what a restore would do

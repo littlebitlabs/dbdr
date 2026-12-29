@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"path/filepath"
 	"strings"
 
 	"github.com/littlebitlabs/dbdr/internal/config"
@@ -15,12 +14,14 @@ import (
 	"github.com/littlebitlabs/dbdr/internal/exitcode"
 	"github.com/littlebitlabs/dbdr/internal/limit"
 	"github.com/littlebitlabs/dbdr/internal/report"
+	"github.com/littlebitlabs/dbdr/internal/store"
 )
 
 // verifyArgs holds the parsed flags of `dbdr verify`.
 type verifyArgs struct {
 	Limits   limit.Limits
 	Manifest string
+	S3       *store.Options // --s3-*; nil if the manifest is local
 
 	// Connection flags. Username empty means: check the files only.
 	Hostname     string
@@ -58,6 +59,9 @@ func runVerify(args []string) error {
 	va, err := parseVerifyArgs(args)
 	if err != nil {
 		return usageError(err)
+	}
+	if _, err := useStorage(context.Background(), va.S3); err != nil {
+		return err
 	}
 	run, err := report.Load(va.Manifest)
 	if err != nil {
@@ -113,7 +117,7 @@ func verifyEncrypted(out io.Writer, va *verifyArgs, run *report.Run) int {
 	files := newDumpFiles(va.Key)
 	defer files.close()
 	for _, f := range run.Files {
-		if _, err := files.get(filepath.Join(filepath.Dir(va.Manifest), filepath.FromSlash(f.Path))); err != nil {
+		if _, err := files.get(store.Join(store.Dir(va.Manifest), f.Path)); err != nil {
 			failures++
 			fmt.Fprintf(out, "FAIL decrypt %v\n", err)
 		}
@@ -258,6 +262,7 @@ func parseVerifyArgs(args []string) (*verifyArgs, error) {
 	passwordFile := config.RegisterPasswordFileFlag(fs)
 	loadKey := config.RegisterDecryptKeyFlag(fs)
 	limits := limit.RegisterFlags(fs)
+	storage := store.RegisterFlags(fs, false)
 
 	if len(args) == 0 {
 		fs.Usage()
@@ -298,6 +303,9 @@ func parseVerifyArgs(args []string) (*verifyArgs, error) {
 		return nil, err
 	}
 	if va.Limits, err = limits(); err != nil {
+		return nil, err
+	}
+	if va.S3, err = storage(va.Manifest); err != nil {
 		return nil, err
 	}
 	if va.Username == "" && (va.Database != "" || va.Strict || va.DatabaseType != "") {
@@ -349,6 +357,9 @@ Flags:
                            encrypted dump: check that it opens every file
   --max-threads, --max-memory, --max-rate
                            Limit the load on the server, as for a dump
+  --s3-endpoint, --s3-region, --s3-path-style, --s3-allow-http
+                           The manifest may be s3://<bucket>/<key>, and the files
+                           beside it are then read from there; see dbdr --help
   --result-json            Write one JSON result to this file ("-" for stdout; the
                            lines above then go to stderr)
   --tls                    verify-full (default) | require | disable

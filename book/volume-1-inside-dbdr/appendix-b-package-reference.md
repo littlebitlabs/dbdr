@@ -165,6 +165,30 @@ type Scratch struct { ... } // a temporary file sealed under a key only in memor
 `dumpFiles` (`cmd/dbdr/dumpfile.go`) opens every file of a dump, plain or
 encrypted, and calls `Verify` before it hands one out.
 
+## B.5b internal/store
+
+Where the files of a dump are kept: a local directory, or a bucket
+(`docs/design/0037-s3-storage.md`). Everything that opens, creates or
+removes a dump file goes through it, and the path decides.
+
+```go
+func IsRemote(p string) bool                    // starts with "s3://"
+func Open(p string) (File, error)               // io.ReaderAt, Close, Size
+func Create(p string) (io.WriteCloser, error)   // objects only
+func Remove(p string) error                     // a file, or an upload
+func Commit() error                             // every object appears
+func Rollback() []string                        // none does; what is left
+```
+
+An object written with `Create` is a multipart upload. `Close` sends its
+last part; `Commit`, called once when every file of the run is whole,
+completes the uploads. `NewS3` sets up the client from the `--s3-*` flags
+and the environment, and `Use` makes it the one of the process.
+
+`compress.OpenSpool` gives a dump to a bucket a spool with a limit. Before
+each range the fetcher calls `PassTo`; what does not fit goes on to the
+archive, and `Passed` then says that the range cannot be fetched again.
+
 ## B.6 cmd/dbdr
 
 | Function | File | Purpose |

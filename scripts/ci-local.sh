@@ -29,9 +29,10 @@ echo "logs in $LOGS"
 
 VULN="$(sed -n 's/.*go run \(golang.org\/x\/vuln\/cmd\/govulncheck@[^ ]*\).*/\1/p' .github/workflows/ci.yml | head -1)"
 PG18="$(sed -n 's/^ *PG_IMAGE: *//p' .github/workflows/ci.yml | tr -d '"' | head -1)"
+MINIO="$(sed -n 's/^MINIO_VERSION="\(.*\)"$/\1/p' scripts/integration.sh)"
 GOVER="$(sed -n 's/^go //p' go.mod)"
-if [ -z "$VULN" ] || [ -z "$PG18" ] || [ -z "$GOVER" ]; then
-  echo "cannot read the govulncheck version, the PG_IMAGE or the Go version from ci.yml and go.mod" >&2; exit 1
+if [ -z "$VULN" ] || [ -z "$PG18" ] || [ -z "$GOVER" ] || [ -z "$MINIO" ]; then
+  echo "cannot read the govulncheck version, the PG_IMAGE, the Go version or the MinIO version from ci.yml, go.mod and integration.sh" >&2; exit 1
 fi
 
 FAILED=0
@@ -77,6 +78,7 @@ RUN apt-get update -qq && apt-get install -y -qq --no-install-recommends docker.
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
+RUN GOBIN=/usr/local/bin go install github.com/minio/minio@$MINIO
 COPY . .
 RUN go build ./...
 EOF
@@ -96,7 +98,7 @@ integration() {
   # shellcheck disable=SC2086
   docker run --rm --privileged --network host -v /var/run/docker.sock:/var/run/docker.sock \
     -e IT_NAME="dbdr-it-$name" -e IT_PORT_BASE="$base" -e IT_REQUIRE_SMALL_DISK=1 \
-    ${image:+-e PG_IMAGE="$image"} ${vector:+-e IT_REQUIRE_VECTOR=1} \
+    -e MINIO_BIN=/usr/local/bin/minio ${image:+-e PG_IMAGE="$image"} ${vector:+-e IT_REQUIRE_VECTOR=1} \
     "$RUNNER" scripts/integration.sh $cases
 }
 

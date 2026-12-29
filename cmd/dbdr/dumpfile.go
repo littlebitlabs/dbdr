@@ -8,6 +8,7 @@ import (
 
 	"github.com/littlebitlabs/dbdr/internal/envelope"
 	"github.com/littlebitlabs/dbdr/internal/exitcode"
+	"github.com/littlebitlabs/dbdr/internal/store"
 )
 
 // dumpFiles opens the files of a dump for reading, encrypted or not
@@ -24,7 +25,7 @@ type dumpFile struct {
 	io.ReaderAt
 	size      int64
 	encrypted bool
-	f         *os.File
+	f         store.File
 }
 
 func newDumpFiles(key *envelope.PrivateKey) *dumpFiles {
@@ -50,7 +51,7 @@ func (fs *dumpFiles) get(path string) (*dumpFile, error) {
 	if d, ok := fs.open[path]; ok {
 		return d, nil
 	}
-	f, err := os.Open(path)
+	f, err := store.Open(path)
 	if err != nil {
 		return nil, err
 	}
@@ -63,11 +64,7 @@ func (fs *dumpFiles) get(path string) (*dumpFile, error) {
 	return d, nil
 }
 
-func (fs *dumpFiles) read(path string, f *os.File) (*dumpFile, error) {
-	info, err := f.Stat()
-	if err != nil {
-		return nil, err
-	}
+func (fs *dumpFiles) read(path string, f store.File) (*dumpFile, error) {
 	start := make([]byte, len(envelope.Magic))
 	n, err := f.ReadAt(start, 0)
 	if err != nil && err != io.EOF {
@@ -77,13 +74,13 @@ func (fs *dumpFiles) read(path string, f *os.File) (*dumpFile, error) {
 		if fs.key != nil {
 			return nil, exitcode.Wrap(exitcode.Archive, fmt.Errorf("%s is not an encrypted file, and --decrypt-key was given. If it is meant to be plain, leave --decrypt-key out", path))
 		}
-		return &dumpFile{ReaderAt: f, size: info.Size(), f: f}, nil
+		return &dumpFile{ReaderAt: f, size: f.Size(), f: f}, nil
 	}
-	r, err := envelope.NewReader(path, f, info.Size(), fs.key)
+	r, err := envelope.NewReader(path, f, f.Size(), fs.key)
 	if err != nil {
 		return nil, err
 	}
-	fmt.Fprintf(os.Stderr, "checking encrypted file %s (%s)...\n", path, human(info.Size()))
+	fmt.Fprintf(os.Stderr, "checking encrypted file %s (%s)...\n", path, human(f.Size()))
 	if err := r.Verify(); err != nil {
 		return nil, err
 	}
@@ -107,7 +104,7 @@ func (d *dumpFile) reader() io.Reader { return io.NewSectionReader(d, 0, d.size)
 // readAll returns the content of path. A pipe has no positions to read
 // at, so it is read as it is, and only when nothing has to be decrypted.
 func (fs *dumpFiles) readAll(path string) ([]byte, error) {
-	if info, err := os.Stat(path); err == nil && !info.Mode().IsRegular() && fs.key == nil {
+	if info, err := os.Stat(path); err == nil && !store.IsRemote(path) && !info.Mode().IsRegular() && fs.key == nil {
 		return os.ReadFile(path)
 	}
 	d, err := fs.get(path)

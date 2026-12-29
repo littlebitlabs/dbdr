@@ -21,6 +21,7 @@ point is to show what the tool does by default, and what the
 | Plain text | only with `--tls=disable`, and with a warning every time | never across a network you don't control |
 | Encryption at rest | with **`--encrypt-to`**, every file is encrypted to a public key as it is written; without it, none (`--compress` doesn't encrypt) | give it a public key, and keep the private one off the backup host |
 | A failed dump | removes everything it created | check the exit status |
+| A dump in a bucket (`s3://`) | TLS, a SHA-256 checksum on every part, and no object until the whole dump is finished | keep the bucket private, with versioning or Object Lock; use a credential that can only add objects ([Chapter 2](02-least-privilege.md)); encrypt the dump with `--encrypt-to` |
 | `DROP` statements | never, unless `--add-drop-statement` | leave it off |
 
 Versions before v0.6.1 sent ClickHouse traffic in plain text, with the

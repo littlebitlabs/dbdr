@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/littlebitlabs/dbdr/internal/config"
+	"github.com/littlebitlabs/dbdr/internal/disk"
 	"github.com/littlebitlabs/dbdr/internal/dumper"
 )
 
@@ -33,11 +34,11 @@ func TestDiskCheck(t *testing.T) {
 }
 
 func TestDiskFree(t *testing.T) {
-	free, err := diskFree(t.TempDir())
+	free, err := disk.Free(t.TempDir())
 	if err != nil || free <= 0 {
 		t.Errorf("diskFree: %d, %v", free, err)
 	}
-	if _, err := diskFree("/no/such/dir/anywhere"); err == nil {
+	if _, err := disk.Free("/no/such/dir/anywhere"); err == nil {
 		t.Error("a directory that does not exist must be an error")
 	}
 }

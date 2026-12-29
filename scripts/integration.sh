@@ -37,6 +37,7 @@
 #        pg-load-order                                 (issue #24)
 #        pg-row-security                               (bug 0019)
 #        ch-encrypt pg-encrypt                         (issue #28)
+#        s3-formats s3-failures                        (issue #37)
 #        pg-vector   (needs pgvector in the Postgres image; issue #32)
 #
 # Environment overrides:
@@ -45,8 +46,13 @@
 #   IT_REQUIRE_VECTOR=1  fail pg-vector, not skip it, if the Postgres
 #                        image has no pgvector (CI sets it for the
 #                        pgvector/pgvector image)
-#   IT_PORT_BASE  first of 7 host ports to use (default 19000); the 7th is
-#                 the fault proxy's (scripts/faultproxy), used by two cases
+#   IT_PORT_BASE  first of 8 host ports to use (default 19000); the 7th is
+#                 the fault proxy's (scripts/faultproxy), used by two cases,
+#                 the 8th the S3 server's
+#   MINIO_BIN     the MinIO program the s3 cases run (default: built from
+#                 its source, version MINIO_VERSION below, which takes a
+#                 minute or two the first time; its publisher no longer
+#                 offers container images)
 #   IT_NAME       prefix of the container names (default dbdr-it). With
 #                 another prefix and port base, two runs can go side by
 #                 side, as scripts/ci-local.sh does
@@ -71,7 +77,8 @@ IT_NAME="${IT_NAME:-dbdr-it}"
 CH_SRC_TCP=$((BASE + 0)); CH_SRC_HTTP=$((BASE + 1))
 CH_DST_TCP=$((BASE + 2)); CH_DST_HTTP=$((BASE + 3))
 PG_SRC=$((BASE + 4));     PG_DST=$((BASE + 5))
-PROXY=$((BASE + 6))
+PROXY=$((BASE + 6));      S3_PORT=$((BASE + 7))
+MINIO_VERSION="v0.0.0-20260212201848-7aac2a2c5b7c"
 
 PASSWORD="dbdr-it-throwaway"
 export DBDR_PASSWORD="$PASSWORD"
@@ -81,7 +88,7 @@ CASES=()
 for arg in "$@"; do
   case "$arg" in
     --keep) KEEP=1 ;;
-    -h|--help) sed -n '2,58p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,65p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) CASES+=("$arg") ;;
   esac
 done
@@ -89,7 +96,8 @@ ALL_CASES=(ch-sql ch-native ch-portable-ch ch-portable-pg pg-native pg-portable-
   ch-native-memory ch-native-failed-read ch-null-key pg-null-key ch-native-faults
   ch-mv-history ch-restore-beside pg-restore-beside pg-partitions
   pg-generated pg-fk-cycle pg-password-file pg-left-out ch-writes-during-dump table-filter pg-snapshot manifest-verify exit-codes dry-run
-  pg-objects pg-load-order pg-row-security load-limits pg-vector ch-encrypt pg-encrypt)
+  pg-objects pg-load-order pg-row-security load-limits pg-vector ch-encrypt pg-encrypt
+  s3-formats s3-failures)
 [ ${#CASES[@]} -eq 0 ] && CASES=("${ALL_CASES[@]}")
 for c in "${CASES[@]}"; do
   [[ " ${ALL_CASES[*]} " == *" $c "* ]] || { echo "unknown case: $c" >&2; exit 2; }
@@ -107,8 +115,18 @@ stop_proxy() {
   fi
 }
 
+S3_PID=""
+stop_s3() {
+  if [ -n "$S3_PID" ]; then
+    kill "$S3_PID" 2>/dev/null || true
+    wait "$S3_PID" 2>/dev/null || true
+    S3_PID=""
+  fi
+}
+
 cleanup() {
   stop_proxy
+  stop_s3
   if [ "$KEEP" -eq 0 ]; then
     docker rm -fv "${CONTAINERS[@]}" >/dev/null 2>&1 || true
     rm -rf "$WORK"
@@ -2301,9 +2319,193 @@ SQL
   pg_done it_enc
 }
 
+# Issue #37: dumps to and restores from S3-compatible object storage.
+#
+# The server is MinIO, on 127.0.0.1 with TLS: its certificate is signed
+# by a CA made here, which dbdr is told of as it would be of a company's.
+build_minio() {
+  if [ -z "${MINIO_BIN:-}" ]; then
+    log "building MinIO $MINIO_VERSION"
+    (cd "$WORK" && GOBIN="$WORK/bin" GOFLAGS= go install "github.com/minio/minio@$MINIO_VERSION" 2>"$WORK/minio-build.log") \
+      || { tail -5 "$WORK/minio-build.log" >&2; return 1; }
+    MINIO_BIN="$WORK/bin/minio"
+  fi
+  (cd "$ROOT" && go build -o "$WORK/s3tool" ./scripts/s3tool)
+}
+
+# s3_start -- a new, empty server, the variables that lead to it, and the
+# bucket "backups". The case runs in a subshell, so its end stops it.
+s3_start() {
+  local d="$WORK/s3"
+  rm -rf "$d"; mkdir -p "$d/certs" "$d/data"
+  openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 2 -subj "/CN=dbdr-it test CA" \
+    -keyout "$d/ca.key" -out "$d/ca.pem" 2>/dev/null
+  openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -subj "/CN=localhost" \
+    -keyout "$d/certs/private.key" -out "$d/csr.pem" 2>/dev/null
+  printf 'subjectAltName=IP:127.0.0.1,DNS:localhost\nbasicConstraints=CA:FALSE\n' > "$d/ext"
+  openssl x509 -req -in "$d/csr.pem" -CA "$d/ca.pem" -CAkey "$d/ca.key" -CAcreateserial -days 2 -extfile "$d/ext" \
+    -out "$d/certs/public.crt" 2>/dev/null
+  MINIO_ROOT_USER=dbdr-it MINIO_ROOT_PASSWORD="$PASSWORD" MINIO_BROWSER=off MINIO_UPDATE=off \
+    "$MINIO_BIN" server --quiet --certs-dir "$d/certs" --address "127.0.0.1:$S3_PORT" "$d/data" >"$d/log" 2>&1 &
+  S3_PID=$!
+  trap stop_s3 EXIT
+  export AWS_ACCESS_KEY_ID=dbdr-it AWS_SECRET_ACCESS_KEY="$PASSWORD" AWS_REGION=us-east-1 AWS_CA_BUNDLE="$d/ca.pem" \
+    AWS_ENDPOINT_URL="https://127.0.0.1:$S3_PORT" AWS_EC2_METADATA_DISABLED=true
+  local i
+  for i in $(seq 1 60); do
+    if "$WORK/s3tool" mb backups 2>"$d/mb.log"; then return 0; fi
+    sleep 0.5
+  done
+  echo "the S3 server did not start:" >&2; tail -5 "$d/log" "$d/mb.log" >&2; return 1
+}
+s3_ls() { "$WORK/s3tool" ls backups | tr '\n' ' '; }
+
+case_s3-formats() {
+  s3_start
+  local k="$WORK/s3-keys" b=s3://backups; enc_keys "$k"
+  local enc=(--encrypt-to="$k/pub/backup.pub") key=(--decrypt-key="$k/backup.key")
+
+  # ClickHouse. Plain native, with the endpoint as a flag.
+  env -u AWS_ENDPOINT_URL "$WORK/dbdr" -un=default -pn="$CH_SRC_TCP" --http-port="$CH_SRC_HTTP" --tls=disable -db=shop \
+    --only=data -fmt=native --fetch-batch-size=50000 --manifest-checksums --s3-endpoint="$AWS_ENDPOINT_URL" \
+    --schema-output=$b/ch/schema.sql -o=$b/ch/data.zip
+  expect_eq "s3-formats (objects)" "ch/data.zip ch/data.zip.manifest.json ch/schema.sql " "$(s3_ls)"
+  rc_is "s3-formats (ch native, restore's dry run)" 0 "dry run passed" restore_ch_dst -s=$b/ch/schema.sql -d=$b/ch/data.zip --dry-run
+  restore_ch_dst -s=$b/ch/schema.sql -d=$b/ch/data.zip
+  compare "s3-formats (ch native)" "$(ch_totals_full $IT_NAME-ch-src)" "$(ch_totals_full $IT_NAME-ch-dst)"
+  rc_is "s3-formats (ch native, verify)" 0 "checksum as recorded" verify_ $b/ch/data.zip.manifest.json -un=default -pn="$CH_DST_TCP" --tls=disable
+  "$WORK/s3tool" put backups ch/data.zip "not what was dumped"
+  rc_is "s3-formats (verify finds a replaced object)" 7 "truncated" verify_ $b/ch/data.zip.manifest.json
+  reset_destinations
+
+  # Portable, encrypted, with a rate, and a large table's own object.
+  dbdr_ch_src -db=shop --only=data -fmt=portable --fetch-batch-size=50000 --max-rate=50MB --schema-output=$b/p/shop.dbschema -o=$b/p/shop.dbdata "${enc[@]}"
+  [[ "$(s3_ls)" == *"p/shop_orders.dbdata.enc"* ]] || { echo "FAIL s3-formats: no object for the large table: $(s3_ls)" >&2; return 1; }
+  rc_is "s3-formats (no key)" 2 "--decrypt-key" restore_ch_dst -s=$b/p/shop.dbschema.enc -d=$b/p/shop.dbdata.enc
+  restore_ch_dst -s=$b/p/shop.dbschema.enc -d=$b/p/shop.dbdata.enc "${key[@]}" --max-rate=50MB
+  compare "s3-formats (ch portable, encrypted)" "$(ch_totals_portable $IT_NAME-ch-src)" "$(ch_totals_portable $IT_NAME-ch-dst)"
+  rc_is "s3-formats (verify, encrypted)" 0 "every chunk is authentic" verify_ $b/p/shop.dbdata.manifest.json "${key[@]}"
+  reset_destinations
+
+  # SQL, compressed and encrypted; under a prefix with the default name.
+  dbdr_ch_src -db=shop --split-insert-size=10000 --compress=gzip -o=$b/sql/ "${enc[@]}"
+  local sql; sql="$("$WORK/s3tool" ls backups | grep '^sql/shop_.*[.]sql[.]gz[.]enc$')"
+  "$WORK/dbdr" decrypt "${key[@]}" "$b/$sql" | gunzip | ch_multi $IT_NAME-ch-dst
+  compare "s3-formats (ch sql, encrypted)" "$(ch_totals_full $IT_NAME-ch-src)" "$(ch_totals_full $IT_NAME-ch-dst)"
+  reset_destinations
+
+  # PostgreSQL, native and encrypted, then portable.
+  dbdr_pg_src -db=shop --only=data -fmt=native --compress=zip --fetch-batch-size=50000 --manifest-checksums \
+    --schema-output=$b/pg/schema.sql -o=$b/pg/data.zip "${enc[@]}"
+  restore_pg_dst -s=$b/pg/schema.sql.enc -d=$b/pg/data.zip.enc "${key[@]}"
+  compare "s3-formats (pg native, encrypted)" "$(pg_totals_full $IT_NAME-pg-src)" "$(pg_totals_full $IT_NAME-pg-dst)"
+  rc_is "s3-formats (pg native, verify)" 0 "checksum as recorded" verify_ $b/pg/data.zip.manifest.json "${key[@]}" -un=postgres -pn="$PG_DST" --tls=disable
+  reset_destinations
+  dbdr_pg_src -db=shop --only=data -fmt=portable --fetch-batch-size=50000 --schema-output=$b/pp/shop.dbschema -o=$b/pp/shop.dbdata
+  restore_pg_dst -s=$b/pp/shop.dbschema -d=$b/pp/shop.dbdata
+  compare "s3-formats (pg portable)" "$(pg_totals_portable $IT_NAME-pg-src)" "$(pg_totals_portable $IT_NAME-pg-dst)"
+}
+
+# s3_wait_upload <key> <pid> -- until the dump has started the upload.
+s3_wait_upload() {
+  while kill -0 "$2" 2>/dev/null; do
+    [ "$("$WORK/s3tool" uploads backups "$1")" = 0 ] || { sleep 1; return 0; }
+    sleep 0.1
+  done
+  echo "FAIL: the dump ended before it could be stopped" >&2; return 1
+}
+
+case_s3-failures() {
+  s3_start
+  local b=s3://backups t="$WORK/s3-small"
+  ch_fresh it_s3; pg_fresh it_s3
+  # Keys that cannot be split: the native dump reads each table as one
+  # range, of some 60 MB that do not compress.
+  ch_multi $IT_NAME-ch-src <<'SQL'
+CREATE TABLE it_s3.t (id String, v String) ENGINE = MergeTree ORDER BY id;
+INSERT INTO it_s3.t SELECT toString(number), randomPrintableASCII(200) FROM numbers(300000);
+SQL
+  pg_load $IT_NAME-pg-src it_s3 <<'SQL'
+CREATE TABLE t (id int, v text);
+INSERT INTO t SELECT g, (SELECT string_agg(md5(g::text || i::text), '') FROM generate_series(1, 6) i) FROM generate_series(1, 300000) g;
+SQL
+  local ch=("$WORK/dbdr" -un=default -pn="$CH_SRC_TCP" --http-port="$CH_SRC_HTTP" --tls=disable -db=it_s3 --only=data -fmt=native)
+  local pg=("$WORK/dbdr" -e=postgres -un=postgres -pn="$PG_SRC" --tls=disable -db=it_s3 --only=data -fmt=native)
+
+  # The only disk a dump may use holds 4 MB.
+  if small_disk "$t"; then
+    (
+      trap 'small_disk_off "$t"' EXIT # and not the server
+      expect_fail "s3-failures (the dump is larger than the disk)" "no space left" "${ch[@]}" -o="$t/x.zip"
+      rm -f "$t"/* "$t"/.dbdr* "$t"/.x*
+      TMPDIR="$t" "${ch[@]}" --schema-output=$b/ch/s.sql -o=$b/ch/d.zip
+      TMPDIR="$t" "${pg[@]}" --schema-output=$b/pg/s.sql -o=$b/pg/d.zip --compress=zip
+      TMPDIR="$t" restore_ch_dst -s=$b/ch/s.sql -d=$b/ch/d.zip
+      TMPDIR="$t" restore_pg_dst -s=$b/pg/s.sql -d=$b/pg/d.zip
+      expect_eq "s3-failures (nothing is left on the disk)" "" "$(ls -A "$t" | grep -v '^[.]fseventsd$' || true)"
+    )
+    local q="SELECT count(), sum(cityHash64(*)) FROM it_s3.t" p="SELECT count(*), sum(hashtext(t::text)::bigint) FROM t"
+    expect_eq "s3-failures (ch: 60 MB over a 4 MB disk)" "$(ch_q $IT_NAME-ch-src "$q")" "$(ch_q $IT_NAME-ch-dst "$q")"
+    expect_eq "s3-failures (pg: 60 MB over a 4 MB disk)" "$(pg_q $IT_NAME-pg-src it_s3 "$p")" "$(pg_q $IT_NAME-pg-dst it_s3 "$p")"
+    echo "ok   s3-failures (dumps larger than the disk arrive whole)"
+  elif [ "${IT_REQUIRE_SMALL_DISK:-0}" = 1 ]; then
+    echo "FAIL s3-failures: cannot make a small disk here" >&2; return 1
+  else
+    echo "skip s3-failures (small disk): cannot make one here"
+  fi
+
+  # Stopped part-way: the older object keeps its content, and no new one
+  # appears. After kill -9 only the unfinished upload is left.
+  "$WORK/s3tool" put backups f.zip "last night's"
+  local before pid rc sig left; before="$(s3_ls)"
+  for sig in TERM INT KILL; do
+    "${ch[@]}" --max-rate=5MB --s3-part-size=5MiB --schema-output=$b/f.sql -o=$b/f.zip >"$WORK/s3-$sig.log" 2>&1 &
+    pid=$!; s3_wait_upload f.zip $pid; sleep 1
+    kill -$sig $pid; rc=0; wait $pid || rc=$?
+    [ $rc -ne 0 ] || { echo "FAIL s3-failures: the dump succeeded after SIG$sig" >&2; return 1; }
+    left="$("$WORK/s3tool" uploads backups f.zip)"
+    expect_eq "s3-failures (SIG$sig: objects)" "$before" "$(s3_ls)"
+    expect_eq "s3-failures (SIG$sig: the older object)" "last night's" "$("$WORK/s3tool" get backups f.zip)"
+    if [ $sig = KILL ]; then expect_eq "s3-failures (SIG$sig: unfinished uploads)" 1 "$left"
+    else expect_eq "s3-failures (SIG$sig: unfinished uploads)" 0 "$left"; fi
+    echo "ok   s3-failures (SIG$sig: exit $rc, no new object)"
+  done
+
+  # The database goes away.
+  "${pg[@]}" --max-rate=5MB -o=$b/g.zip >"$WORK/s3-lost.log" 2>&1 &
+  pid=$!; s3_wait_upload g.zip $pid
+  pg_q $IT_NAME-pg-src postgres "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = 'it_s3'" >/dev/null
+  rc=0; wait $pid || rc=$?
+  expect_eq "s3-failures (lost connection: exit status)" 5 "$rc"
+  expect_eq "s3-failures (lost connection: objects)" "$before" "$(s3_ls)"
+  expect_eq "s3-failures (lost connection: uploads)" 0 "$("$WORK/s3tool" uploads backups g.zip)"
+
+  # A credential that can add and not read is enough for a dump.
+  local wo; wo="$("$WORK/s3tool" writeonly backups)"
+  # shellcheck disable=SC2086
+  env $wo "${pg[@]}" --schema-output=$b/wo/s.sql -o=$b/wo/d.zip
+  # shellcheck disable=SC2086
+  rc_is "s3-failures (the same credential cannot restore)" 3 "refused" env $wo "$WORK/dbdr" restore -e=postgres -un=postgres \
+    -pn="$PG_DST" --tls=disable -s=$b/wo/s.sql -d=$b/wo/d.zip
+  rc_is "s3-failures (dry run)" 0 "started and aborted" "${ch[@]}" -o=$b/dry.zip --dry-run
+  [[ "$(s3_ls)" != *dry* ]] || { echo "FAIL s3-failures: the dry run left an object" >&2; return 1; }
+
+  # Settings that cannot work fail before a row is read.
+  before="$(s3_ls)"
+  rc_is "s3-failures (wrong credentials)" 3 "s3://backups/x.zip" env AWS_SECRET_ACCESS_KEY=wrong "${ch[@]}" -o=$b/x.zip
+  rc_is "s3-failures (no such bucket)" 3 "NoSuchBucket" "${ch[@]}" -o=s3://missing/x.zip
+  rc_is "s3-failures (unknown CA)" 3 "certificate" env -u AWS_CA_BUNDLE "${ch[@]}" -o=$b/x.zip
+  rc_is "s3-failures (http)" 2 "--s3-allow-http" "${ch[@]}" -o=$b/x.zip --s3-endpoint="http://127.0.0.1:$S3_PORT"
+  rc_is "s3-failures (no credentials)" 2 "AWS_ACCESS_KEY_ID" env -u AWS_ACCESS_KEY_ID -u AWS_SECRET_ACCESS_KEY HOME="$WORK" "${ch[@]}" -o=$b/x.zip
+  expect_eq "s3-failures (objects at the end)" "$before" "$(s3_ls)"
+  ch_q $IT_NAME-ch-src "DROP DATABASE it_s3 SYNC"; ch_q $IT_NAME-ch-dst "DROP DATABASE IF EXISTS it_s3 SYNC"
+  pg_done it_s3
+}
+
 # ---------------------------------------------------------------- main
 
 build_dbdr
+[[ " ${CASES[*]} " != *" s3-"* ]] || build_minio
 log "starting servers ($CH_IMAGE, $PG_IMAGE) on 127.0.0.1:$BASE-$((BASE + 5)), fault proxy on $PROXY"
 start_servers
 load_fixture

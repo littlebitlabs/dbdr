@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"flag"
 	"fmt"
 	"io"
@@ -11,6 +12,7 @@ import (
 	"github.com/littlebitlabs/dbdr/internal/config"
 	"github.com/littlebitlabs/dbdr/internal/envelope"
 	"github.com/littlebitlabs/dbdr/internal/exitcode"
+	"github.com/littlebitlabs/dbdr/internal/store"
 )
 
 // runDecrypt writes the plain content of one encrypted dump file to
@@ -20,9 +22,12 @@ import (
 // is written.
 func runDecrypt(args []string) error {
 	outcome.command = "decrypt"
-	path, output, key, err := parseDecryptArgs(args)
+	path, output, key, s3, err := parseDecryptArgs(args)
 	if err != nil {
 		return usageError(err)
+	}
+	if _, err := useStorage(context.Background(), s3); err != nil {
+		return err
 	}
 	files := newDumpFiles(key)
 	defer files.close()
@@ -35,8 +40,8 @@ func runDecrypt(args []string) error {
 		return err
 	}
 
-	if have, err := os.Stat(output); err == nil {
-		if src, err := in.f.Stat(); err == nil && os.SameFile(have, src) {
+	if have, err := os.Stat(output); err == nil && !store.IsRemote(path) {
+		if src, err := os.Stat(path); err == nil && os.SameFile(have, src) {
 			return usageError(fmt.Errorf("decrypt: --output is the encrypted file itself"))
 		}
 	}
@@ -53,36 +58,43 @@ func runDecrypt(args []string) error {
 	return exitcode.Wrap(exitcode.Other, closeErr)
 }
 
-func parseDecryptArgs(args []string) (path, output string, key *envelope.PrivateKey, err error) {
+func parseDecryptArgs(args []string) (path, output string, key *envelope.PrivateKey, s3 *store.Options, err error) {
 	fs := flag.NewFlagSet("dbdr decrypt", flag.ContinueOnError)
 	fs.Usage = printDecryptUsage
 	fs.StringVar(&output, "output", "", "")
 	fs.StringVar(&output, "o", "", "")
 	loadKey := config.RegisterDecryptKeyFlag(fs)
+	storage := store.RegisterFlags(fs, false)
 	if len(args) == 0 {
 		fs.Usage()
-		return "", "", nil, flag.ErrHelp
+		return "", "", nil, nil, flag.ErrHelp
 	}
 	if !strings.HasPrefix(args[0], "-") {
 		path, args = args[0], args[1:]
 	}
 	if err := fs.Parse(args); err != nil {
-		return "", "", nil, err
+		return "", "", nil, nil, err
 	}
 	switch {
 	case path == "" && fs.NArg() == 1:
 		path = fs.Arg(0)
 	case path != "" && fs.NArg() == 0:
 	default:
-		return "", "", nil, fmt.Errorf("decrypt: name one encrypted file")
+		return "", "", nil, nil, fmt.Errorf("decrypt: name one encrypted file")
 	}
 	if key, err = loadKey(); err != nil {
-		return "", "", nil, err
+		return "", "", nil, nil, err
 	}
 	if key == nil {
-		return "", "", nil, fmt.Errorf("decrypt: --decrypt-key is required")
+		return "", "", nil, nil, fmt.Errorf("decrypt: --decrypt-key is required")
 	}
-	return path, output, key, nil
+	if store.IsRemote(output) {
+		return "", "", nil, nil, fmt.Errorf("decrypt: --output is a local file; rows in the clear are not uploaded")
+	}
+	if s3, err = storage(path); err != nil {
+		return "", "", nil, nil, err
+	}
+	return path, output, key, s3, nil
 }
 
 func printDecryptUsage() {
@@ -106,6 +118,9 @@ Flags:
                            by its owner only)
   --output, -o             Write to this file, readable by its owner only, instead of
                            stdout. The file holds the rows in the clear
+  --s3-endpoint, --s3-region, --s3-path-style, --s3-allow-http
+                           The encrypted file may be s3://<bucket>/<key>; see
+                           dbdr --help
 
 Example:
   dbdr decrypt --decrypt-key=backup.key shop.sql.gz.enc | gunzip | clickhouse client

@@ -10,15 +10,16 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
-	"os"
-	"path/filepath"
+	"io/fs"
 	"slices"
 	"sort"
 	"time"
 
 	"github.com/littlebitlabs/dbdr/internal/envelope"
+	"github.com/littlebitlabs/dbdr/internal/store"
 )
 
 // ManifestVersion is the version of the manifest's own layout.
@@ -295,13 +296,13 @@ func (r *Run) Paths() []string {
 
 // HashFile returns a file's size and SHA-256.
 func HashFile(path string) (int64, string, error) {
-	f, err := os.Open(path)
+	f, err := store.Open(path)
 	if err != nil {
 		return 0, "", err
 	}
 	defer f.Close()
 	h := sha256.New()
-	n, err := io.Copy(h, f)
+	n, err := io.Copy(h, io.NewSectionReader(f, 0, f.Size()))
 	if err != nil {
 		return 0, "", err
 	}
@@ -314,19 +315,20 @@ func HashFile(path string) (int64, string, error) {
 func (r *Run) Finish(manifestPath string, finished time.Time) error {
 	r.ManifestVersion = ManifestVersion
 	r.Finished = finished
-	dir := filepath.Dir(manifestPath)
+	dir := store.Dir(manifestPath)
 
 	r.Files = make([]File, 0, len(r.paths))
 	for _, p := range r.paths {
-		n, sum, err := HashFile(p)
-		if err != nil {
-			return fmt.Errorf("manifest: read %s: %w", p, err)
+		// An object was hashed as it was uploaded: the credential of a
+		// dump need not be able to read it back.
+		n, sum, ok := store.Uploaded(p)
+		if !ok {
+			var err error
+			if n, sum, err = HashFile(p); err != nil {
+				return fmt.Errorf("manifest: read %s: %w", p, err)
+			}
 		}
-		rel, err := filepath.Rel(dir, p)
-		if err != nil {
-			rel = p
-		}
-		r.Files = append(r.Files, File{Path: filepath.ToSlash(rel), Bytes: n, SHA256: sum})
+		r.Files = append(r.Files, File{Path: store.Rel(dir, p), Bytes: n, SHA256: sum})
 	}
 	for i := range r.Databases {
 		d := &r.Databases[i]
@@ -343,12 +345,7 @@ func (r *Run) Finish(manifestPath string, finished time.Time) error {
 	if err != nil {
 		return err
 	}
-	tmp := manifestPath + ".tmp"
-	if err := os.WriteFile(tmp, append(data, '\n'), 0o600); err != nil {
-		return fmt.Errorf("write manifest: %w", err)
-	}
-	if err := os.Rename(tmp, manifestPath); err != nil {
-		_ = os.Remove(tmp)
+	if err := store.WriteFile(manifestPath, append(data, '\n')); err != nil {
 		return fmt.Errorf("write manifest: %w", err)
 	}
 	return nil
@@ -356,7 +353,7 @@ func (r *Run) Finish(manifestPath string, finished time.Time) error {
 
 // Load reads a manifest.
 func Load(manifestPath string) (*Run, error) {
-	data, err := os.ReadFile(manifestPath)
+	data, err := store.ReadFile(manifestPath)
 	if err != nil {
 		return nil, err
 	}
@@ -377,23 +374,23 @@ func Load(manifestPath string) (*Run, error) {
 // disk beside it, and returns one line per problem: a missing file, one
 // of another size (truncated or grown), one whose content changed.
 func (r *Run) VerifyFiles(manifestPath string) []string {
-	dir := filepath.Dir(manifestPath)
+	dir := store.Dir(manifestPath)
 	var problems []string
 	for _, f := range r.Files {
-		p := filepath.Join(dir, filepath.FromSlash(f.Path))
-		info, err := os.Stat(p)
+		p := store.Join(dir, f.Path)
+		size, err := store.Size(p)
 		switch {
-		case os.IsNotExist(err):
+		case errors.Is(err, fs.ErrNotExist):
 			problems = append(problems, fmt.Sprintf("%s: missing", f.Path))
 			continue
 		case err != nil:
 			problems = append(problems, fmt.Sprintf("%s: %v", f.Path, err))
 			continue
-		case info.Size() < f.Bytes:
-			problems = append(problems, fmt.Sprintf("%s: truncated: %d bytes, the manifest says %d", f.Path, info.Size(), f.Bytes))
+		case size < f.Bytes:
+			problems = append(problems, fmt.Sprintf("%s: truncated: %d bytes, the manifest says %d", f.Path, size, f.Bytes))
 			continue
-		case info.Size() > f.Bytes:
-			problems = append(problems, fmt.Sprintf("%s: changed: %d bytes, the manifest says %d", f.Path, info.Size(), f.Bytes))
+		case size > f.Bytes:
+			problems = append(problems, fmt.Sprintf("%s: changed: %d bytes, the manifest says %d", f.Path, size, f.Bytes))
 			continue
 		}
 		_, sum, err := HashFile(p)

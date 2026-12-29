@@ -18,6 +18,7 @@ import (
 	"github.com/littlebitlabs/dbdr/internal/exitcode"
 	"github.com/littlebitlabs/dbdr/internal/formatver"
 	"github.com/littlebitlabs/dbdr/internal/report"
+	"github.com/littlebitlabs/dbdr/internal/store"
 
 	_ "github.com/littlebitlabs/dbdr/internal/dumper/clickhouse"
 	_ "github.com/littlebitlabs/dbdr/internal/dumper/mysql"
@@ -48,7 +49,7 @@ func main() {
 	os.Exit(code)
 }
 
-func run(args []string) error {
+func run(args []string) (err error) {
 	if len(args) > 0 && (args[0] == "--version" || args[0] == "-version" || args[0] == "-v") {
 		fmt.Println(versionString())
 		return nil
@@ -78,7 +79,19 @@ func run(args []string) error {
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
+	if cfg.S3 != nil {
+		ctx, cancel = interruptible()
+	}
 	defer cancel()
+	s3, err := useStorage(ctx, cfg.S3)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if err != nil {
+			rollback()
+		}
+	}()
 
 	fmt.Fprintf(os.Stderr, "connecting to %s at %s:%d as %q...\n", cfg.DatabaseType, cfg.Hostname, cfg.Port, cfg.Username)
 	if err := d.Connect(ctx, cfg); err != nil {
@@ -99,7 +112,10 @@ func run(args []string) error {
 	}
 
 	if cfg.DryRun {
-		return dryRunDump(ctx, d, cfg)
+		return dryRunDump(ctx, d, cfg, s3)
+	}
+	if s3 != nil {
+		setPartSize(ctx, s3, d, cfg)
 	}
 
 	// The record of this run, written beside its files as the manifest
@@ -136,6 +152,10 @@ func run(args []string) error {
 		return err
 	}
 
+	// Until here no object is under its name.
+	if err := store.Commit(); err != nil {
+		return err
+	}
 	manifestPath := manifestPathFor(cfg)
 	if err := rep.Finish(manifestPath, time.Now().UTC()); err != nil {
 		return err
@@ -258,7 +278,7 @@ func dumpNative(ctx context.Context, d dumper.Dumper, cfg *config.Config) error 
 
 		totalEntries += len(entries)
 		fmt.Fprintf(os.Stderr, " %d table(s) in %s\n", len(entries), time.Since(dbStart).Round(time.Millisecond))
-		if _, err := os.Stat(zipPath); err == nil {
+		if wrote(zipPath) {
 			cfg.Report.AddFile(zipPath)
 		}
 		if err := profileTables(ctx, d, cfg); err != nil {
@@ -524,7 +544,7 @@ func dumpSplit(ctx context.Context, d dumper.Dumper, cfg *config.Config) error {
 func discardOnFailure(path string, errs ...error) {
 	for _, err := range errs {
 		if err != nil {
-			if rmErr := os.Remove(path); rmErr != nil && !os.IsNotExist(rmErr) {
+			if rmErr := store.Remove(path); rmErr != nil {
 				fmt.Fprintf(os.Stderr, "warning: could not remove incomplete output %s: %v\n", path, rmErr)
 			}
 			return

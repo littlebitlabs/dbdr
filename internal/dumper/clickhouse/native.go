@@ -22,6 +22,7 @@ import (
 	"github.com/littlebitlabs/dbdr/internal/config"
 	"github.com/littlebitlabs/dbdr/internal/formatver"
 	"github.com/littlebitlabs/dbdr/internal/report"
+	"github.com/littlebitlabs/dbdr/internal/store"
 )
 
 // maxNativeRanges bounds how many chunks a single table is split into,
@@ -83,7 +84,7 @@ func (d *Dumper) DumpNative(ctx context.Context, zipPath string, cfg *config.Con
 			err = fmt.Errorf("close %q: %w", zipPath, closeErr)
 		}
 		if err != nil {
-			_ = os.Remove(zipPath)
+			_ = store.Remove(zipPath)
 			written = nil
 		}
 	}()
@@ -391,6 +392,7 @@ func fetchRangeNative(ctx context.Context, f *nativeFetcher, e *entity, predicat
 		maxAttempts = 1
 	}
 
+	f.spool.PassTo(dst, 0)
 	var lastErr error
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
 		err := httpFetchNative(ctx, f, e.Database, query)
@@ -402,6 +404,10 @@ func fetchRangeNative(ctx context.Context, f *nativeFetcher, e *entity, predicat
 			return f.spool.Reset()
 		}
 		lastErr = err
+		if f.spool.Passed() {
+			_ = f.spool.Reset()
+			return fmt.Errorf("fetch range (it is larger than the spool file may be, so it is not retried; give TMPDIR more space): %w", err)
+		}
 		if attempt == maxAttempts || !isRetryableErr(err) {
 			_ = f.spool.Reset()
 			return fmt.Errorf("fetch range (attempt %d/%d): %w", attempt, maxAttempts, err)
@@ -454,7 +460,7 @@ const exceptionTagHeader = "X-ClickHouse-Exception-Tag"
 
 // exceptionTailSize is how much of the end of a response is examined for
 // an exception marker. A server message is far shorter than this.
-const exceptionTailSize = 4096
+const exceptionTailSize = compress.SpoolTail
 
 // exceptionInTail reports whether tail, the end of a 200 response whose
 // headers carried tag, ends with ClickHouse's exception marker, and

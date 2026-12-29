@@ -1,12 +1,13 @@
 //go:build windows
 
-package main
+// Package disk reads the free space of a filesystem.
+package disk
 
 import "golang.org/x/sys/windows"
 
-// diskFree returns the bytes available to this user on the volume that
+// Free returns the bytes available to this user on the volume that
 // holds dir.
-func diskFree(dir string) (int64, error) {
+func Free(dir string) (int64, error) {
 	p, err := windows.UTF16PtrFromString(dir)
 	if err != nil {
 		return 0, err

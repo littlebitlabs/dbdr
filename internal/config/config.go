@@ -11,6 +11,7 @@ import (
 	"github.com/littlebitlabs/dbdr/internal/envelope"
 	"github.com/littlebitlabs/dbdr/internal/limit"
 	"github.com/littlebitlabs/dbdr/internal/report"
+	"github.com/littlebitlabs/dbdr/internal/store"
 	"github.com/littlebitlabs/dbdr/internal/tablefilter"
 )
 
@@ -155,6 +156,9 @@ type Config struct {
 	Output      string
 	Compression Compression
 	Format      Format
+
+	// S3 is the --s3-* flags; nil if the output is local.
+	S3 *store.Options
 }
 
 // Parse reads args (excluding the program name) into a Config, applying
@@ -222,6 +226,7 @@ func Parse(args []string) (*Config, error) {
 	fs.IntVar(&fetchRetries, "fetch-retries", 0, "Retry attempts per chunk on a transient network/connection error before giving up (default 5)")
 
 	limits := limit.RegisterFlags(fs)
+	storage := store.RegisterFlags(fs, true)
 
 	passwordFile := RegisterPasswordFileFlag(fs)
 
@@ -403,6 +408,15 @@ func Parse(args []string) (*Config, error) {
 	if err := cfg.applyDefaultsAndValidate(); err != nil {
 		return nil, err
 	}
+	if cfg.SchemaOutput != "" && store.IsRemote(cfg.SchemaOutput) != store.IsRemote(cfg.Output) {
+		return nil, fmt.Errorf("--output and --schema-output must both be in object storage or both be local: one manifest names both files")
+	}
+	if cfg.S3, err = storage(cfg.Output, cfg.SchemaOutput); err != nil {
+		return nil, err
+	}
+	if cfg.S3 != nil && cfg.SchemaOutput != "" && cfg.S3.Buckets[0] != cfg.S3.Buckets[1] {
+		return nil, fmt.Errorf("--output and --schema-output must be in one bucket: one manifest names both files")
+	}
 
 	return cfg, nil
 }
@@ -462,6 +476,10 @@ func (c *Config) applyDefaultsAndValidate() error {
 		c.SchemaOutput = strings.TrimSuffix(c.SchemaOutput, envelope.Ext)
 	}
 
+	prefix := ""
+	if store.IsRemote(c.Output) && strings.HasSuffix(c.Output, "/") {
+		prefix, c.Output = c.Output, ""
+	}
 	if c.Output == "" {
 		ts := time.Now().Format("20060102_150405")
 		switch {
@@ -488,6 +506,7 @@ func (c *Config) applyDefaultsAndValidate() error {
 			// doesn't bake in any one database's name.
 			c.Output = fmt.Sprintf("dbdr_%s.sql", ts)
 		}
+		c.Output = prefix + c.Output
 	}
 
 	if len(c.Databases) > 0 {
@@ -678,6 +697,17 @@ need to touch them):
   --max-rate               Bytes per second to exchange with the server, e.g. 20MB,
                            over all connections together (at least 256KiB)
   --compress               Compress the output as it's written: none, gzip, zip (default "none")
+  --s3-endpoint, --s3-region, --s3-path-style, --s3-allow-http, --s3-part-size
+                           Object storage. --output and --schema-output may be
+                           s3://<bucket>/<key>, or s3://<bucket>/<prefix>/ for the
+                           default name. The dump is uploaded as it is read; nothing is
+                           under the final name until all of it is there. Credentials
+                           come from the AWS_* environment variables, the AWS
+                           credentials file or the machine's role, never from a flag.
+                           --s3-endpoint names a service other than AWS (https, unless
+                           --s3-allow-http); --s3-part-size is the size of an upload
+                           part (default 32MiB, more for a large database; two are held
+                           in memory). See the README
   --encrypt-to             Encrypt every file, as it is written, to the public key in
                            this PEM file (EC P-256, or RSA of 2048 bits or more);
                            repeatable, and any one of the private keys then decrypts.
@@ -735,6 +765,10 @@ Examples:
     --schema-output=schema.sql --encrypt-to=backup.pub
   dbdr restore -un=default -hn=10.0.0.6 --decrypt-key=backup.key \
     --schema=schema.sql.enc --data=native_dump.zip.enc
+
+  # Straight to a bucket (AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY are set)
+  dbdr -db=analytics -un=default --only=data -fmt=native --s3-region=eu-west-1 \
+    -o=s3://backups/analytics/data.zip --schema-output=s3://backups/analytics/schema.sql
 
 Exit status (the same for every command; a class
 keeps its number across releases):
