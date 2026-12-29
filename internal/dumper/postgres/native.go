@@ -710,7 +710,14 @@ func (d *Dumper) HasRows(ctx context.Context, cfg *config.Config, database, tabl
 		has, err := hasRows(ctx, conn, rowsWhere(schema, name, condition))
 		return has, d.notReadable(quoteIdent(schema)+"."+quoteIdent(name), err)
 	}
-	has, err := hasRows(ctx, conn, quoteIdent(schema)+"."+quoteIdent(name))
+	// ONLY, as in EmptyTable: rows of a table that inherits from this one are
+	// a load of their own. A partitioned table has none of its own.
+	var only string
+	if err := conn.QueryRow(ctx, `SELECT CASE WHEN c.relkind = 'r' THEN 'ONLY ' ELSE '' END FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+		WHERE n.nspname = $1 AND c.relname = $2`, schema, name).Scan(&only); err != nil {
+		return false, fmt.Errorf("look up %s.%s: %w", schema, name, err)
+	}
+	has, err := hasRows(ctx, conn, only+quoteIdent(schema)+"."+quoteIdent(name))
 	return has, d.notReadable(quoteIdent(schema)+"."+quoteIdent(name), err)
 }
 

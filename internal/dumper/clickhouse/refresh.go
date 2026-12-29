@@ -78,6 +78,7 @@ const (
 	unknownTable   = 60
 	incorrectQuery = 80
 	noFile         = 107
+	noDirectSelect = 620 // from a queue
 )
 
 // switchView stops a view's schedule, or starts it. In a Replicated

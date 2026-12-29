@@ -6073,6 +6073,29 @@ lc_9() { # tables and large objects, and the line is cut in either
   lo_drop_dst it_lc2; lc_cut 5000000 lo_put -rename
   lc_run "pg-load-cut (9: large objects, the name is not found)" 1 "pg_terminate_backend(" 90 lc_pg -s="$LC/2.sql" -d="$LC/2.zip" || return 1
 }
+lc_10() { # a new extension's table, by a login that may only read and insert
+  local t; for t in src dst; do docker exec -i -u 0 $IT_NAME-pg-$t sh -c 'cd "$(pg_config --sharedir)/extension" && printf "default_version = 1\ntrusted = true\n" | sed "s/= 1/= '"'1'"'/" >it_lcy.control && cat >it_lcy--1.sql' <<'SQL'
+CREATE TABLE y (id int, v text);
+GRANT SELECT, INSERT ON y TO PUBLIC;
+SELECT pg_extension_config_dump('y', '');
+SQL
+  done
+  pg_fresh it_lcy; pg_q $IT_NAME-pg-src it_lcy "CREATE EXTENSION it_lcy; INSERT INTO y SELECT g, 'x' FROM generate_series(1, 5) g" >/dev/null
+  dbdr_pg_src -db=it_lcy --only=data -fmt=native --schema-output="$LC/y.sql" -o="$LC/y.zip"
+  lc_run "pg-load-cut (a fresh restore by a limited login)" 0 "done in" 20 "$WORK/dbdr" restore -e=postgres -un=it_lc_plain -pn="$PG_DST" --tls=disable --no-owner -s="$LC/y.sql" -d="$LC/y.zip" || return 1
+  expect_eq "pg-load-cut (its rows)" 5 "$(pg_q $IT_NAME-pg-dst it_lcy "SELECT count(*) FROM y")"; pg_done it_lcy
+}
+lc_11() { # the rows of a table that inherits are not those of its parent
+  pg_fresh it_lch; pg_q $IT_NAME-pg-src it_lch "CREATE TABLE base (id int); CREATE TABLE achild (x int) INHERITS (base); INSERT INTO base VALUES (1), (2); INSERT INTO achild VALUES (3, 3)" >/dev/null
+  dbdr_pg_src -db=it_lch --only=schema -o="$LC/h.sql"; local f t
+  dbdr_pg_src -db=it_lch --only=data -fmt=portable -o="$LC/h.dbdata"; dbdr_pg_src -db=it_lch --only=data -fmt=native -o="$LC/h.zip"
+  for f in dbdata zip; do
+    pg_q $IT_NAME-pg-dst postgres "DROP DATABASE IF EXISTS it_lch WITH (FORCE)" >/dev/null; restore_pg_dst -s="$LC/h.sql"
+    for t in achild base; do lc_run "pg-load-cut (INHERITS, $f, $t)" 0 "done in" 20 "$WORK/dbdr" restore -e=postgres -un=postgres -pn="$PG_DST" --tls=disable -db=it_lch -d="$LC/h.$f" --include-table=$t || return 1; done
+    expect_eq "pg-load-cut (INHERITS, $f, rows)" "2 1" "$(pg_q $IT_NAME-pg-dst it_lch "SELECT (SELECT count(*) FROM ONLY base) || ' ' || (SELECT count(*) FROM achild)")"
+    lc_run "pg-load-cut (INHERITS, $f, once more)" 4 "TRUNCATE ONLY" 20 "$WORK/dbdr" restore -e=postgres -un=postgres -pn="$PG_DST" --tls=disable -db=it_lch -d="$LC/h.$f" --include-table=base || return 1
+  done; pg_done it_lch
+}
 case_pg-load-cut() {
   LC="$WORK/lc"; mkdir -p "$LC"; local t f failed="" rc
   pg_done it_lc; pg_done it_lc2 it_lc_plain it_lc_other; pg_fresh it_lc it_lc2; pg_roles_fresh it_lc_plain it_lc_other
@@ -6094,7 +6117,7 @@ case_pg-load-cut() {
   for t in src dst; do docker exec -u 0 $IT_NAME-pg-$t sh -c 'cd "$(pg_config --sharedir)/extension" && echo "default_version = '"'1'"'" >it_lcx.control && echo "CREATE TABLE x (id int, v text); SELECT pg_extension_config_dump('"'x', ''"');" >it_lcx--1.sql'; done
   pg_fresh it_lc; pg_q $IT_NAME-pg-src it_lc "CREATE EXTENSION it_lcx; $(printf "$make" x)" >/dev/null
   dbdr_pg_src -db=it_lc --only=schema -o="$LC/x.sql"; dbdr_pg_src -db=it_lc --only=data -fmt=native -o="$LC/x.zip"
-  for f in ${LC_PARTS:-1 2 3 4 5 6 7 8 9}; do
+  for f in ${LC_PARTS:-1 2 3 4 5 6 7 8 9 10 11}; do
     set +e; ( trap stop_proxy EXIT; set -e; "lc_$f" ); rc=$?; set -e
     [ $rc = 0 ] || failed="$failed $f"
   done
@@ -6141,8 +6164,16 @@ lcc_3() { # a login that may not read
     a=(restore -un=it_lc_w --tls=disable -pn="$CH_DST_TCP" --http-port="$CH_DST_HTTP" -d="$LC/t.$f" -db=it_lc)
     lc_run "ch-load-cut (a login without SELECT, $f)" 4 'GRANT SELECT ON `it_lc`.`t` TO `it_lc_w`' 20 "$WORK/dbdr" "${a[@]}" || return 1
   done
+  a=(restore -un=it_lc_w --tls=disable -pn="$CH_DST_TCP" --http-port="$CH_DST_HTTP" -d="$LC/t.dbdata" -db=it_lc --dry-run)
+  lc_run "ch-load-cut (a login without SELECT, dry run)" 4 "may not read" 20 "$WORK/dbdr" "${a[@]}" || return 1
+  lc_run "ch-load-cut (a login without SELECT, dry run, --append)" 0 "" 20 "$WORK/dbdr" "${a[@]}" --append || return 1
   lc_run "ch-load-cut (a login without SELECT, --append)" 0 "done in" 20 "$WORK/dbdr" restore -un=it_lc_w --tls=disable -pn="$CH_DST_TCP" --http-port="$CH_DST_HTTP" -d="$LC/t.dbdata" -db=it_lc --append || return 1
   expect_eq "ch-load-cut (rows)" "300000 300000" "$(lcc_rows t)"; ch_q $IT_NAME-ch-dst "DROP USER it_lc_w"
+}
+lcc_4() { # a queue has no rows to look for
+  ch_q $IT_NAME-ch-dst "DROP DATABASE IF EXISTS it_lc SYNC"; ch_q $IT_NAME-ch-dst "CREATE DATABASE it_lc"
+  ch_q $IT_NAME-ch-dst "CREATE TABLE it_lc.t (id UInt32, v String) ENGINE = Kafka('127.0.0.1:1', 'a', 'b', 'JSONEachRow')"
+  lcc_run "a Kafka table, dry run" 0 "none of the 1 table(s) to load holds rows" 20 -pn="$CH_DST_TCP" --http-port="$CH_DST_HTTP" -d="$LC/t.dbdata" -db=it_lc --dry-run
 }
 case_ch-load-cut() {
   LC="$WORK/lcc"; mkdir -p "$LC"; local t f failed="" rc
@@ -6155,7 +6186,7 @@ case_ch-load-cut() {
   # How long the server keeps an INSERT whose client is gone; 300 by default.
   docker exec -u 0 $IT_NAME-ch-dst sh -c 'echo "<clickhouse><profiles><default><receive_timeout>70</receive_timeout></default></profiles></clickhouse>" >/etc/clickhouse-server/users.d/it_lc.xml'
   ch_q $IT_NAME-ch-dst "SYSTEM RELOAD CONFIG"
-  for f in ${LC_PARTS:-1 2 3}; do
+  for f in ${LC_PARTS:-1 2 3 4}; do
     set +e; ( trap stop_proxy EXIT; set -e; "lcc_$f" ); rc=$?; set -e
     [ $rc = 0 ] || failed="$failed $f"
   done

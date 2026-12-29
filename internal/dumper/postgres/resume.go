@@ -37,6 +37,13 @@ func (d *Dumper) EmptyTable(ctx context.Context, cfg *config.Config, database, t
 	}
 	if marked {
 		return emptied(ctx, conn, target, func() error {
+			// Rows whose COMMIT is going on are not seen yet, and a DELETE
+			// does not wait for them. This does, and keeps others from
+			// adding some. It needs more than INSERT, so it is not taken
+			// where the table is new and nobody else can see it.
+			if _, err := conn.Exec(ctx, "LOCK TABLE ONLY "+target+" IN SHARE ROW EXCLUSIVE MODE"); err != nil {
+				return err
+			}
 			_, err := removeRows(ctx, conn, schema, name, condition)
 			return err
 		})

@@ -135,3 +135,12 @@ About 120 lines of Go, 80 of unit tests and 150 of the integration script. The R
 - **Not tested**: a real PgBouncer and PostgreSQL 12, for which there was no image. The
   test's proxy changes the session's name in its place. Nor a line that goes silent
   without closing, and more than one ClickHouse server.
+
+Changed after the last review:
+
+- The table lock before a `DELETE` is taken only where a load is repeated. For
+  the table of an extension that this restore has just made nobody else can
+  have rows, and a login with only `SELECT` and `INSERT` may not take the lock.
+- The look for rows is at the table's own (`ONLY`), as the emptying is: a child
+  that inherits is a load of its own.
+- On ClickHouse a queue such as `Kafka` counts as a table without rows.

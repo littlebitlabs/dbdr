@@ -779,7 +779,7 @@ func checkTablesEmpty(ctx context.Context, rc dumper.RowChecker, cfg *config.Con
 		return nil
 	}
 	return exitcode.Wrap(exitcode.Refused, fmt.Errorf("%d destination table(s) already hold rows: %s. Nothing was loaded. "+
-		"If you repeat a load that failed, TRUNCATE the listed tables first; pass --append only to add to rows that are meant to be there%s",
+		"If you repeat a load that failed, TRUNCATE the listed tables first (in PostgreSQL TRUNCATE ONLY, if other tables inherit from one); pass --append only to add to rows that are meant to be there%s",
 		len(nonEmpty), strings.Join(nonEmpty, ", "), hints.String()))
 }
 
@@ -1425,7 +1425,7 @@ func parseRestoreArgs(args []string) (*restoreArgs, error) {
 	loadKey := config.RegisterDecryptKeyFlag(fs)
 
 	var appendRows bool
-	fs.BoolVar(&appendRows, "append", false, "Load a native --data archive into tables that already hold rows (refused without this)")
+	fs.BoolVar(&appendRows, "append", false, "Load a native or portable --data into tables that already hold rows (refused without this)")
 
 	var section string
 	fs.StringVar(&section, "section", "", "postgres: apply only this part of --schema: pre-data (what rows need) or post-data (indexes, foreign keys, triggers, policies, owners, grants)")

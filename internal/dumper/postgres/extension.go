@@ -185,11 +185,6 @@ func conditionText(condition string) string {
 // of another table would remove or change rows there, it refuses.
 func removeRows(ctx context.Context, conn *pgx.Conn, schema, name, condition string) (int64, error) {
 	target := quoteIdent(schema) + "." + quoteIdent(name)
-	// Rows whose COMMIT is going on are not seen yet, and a DELETE does not
-	// wait for them. This does, and keeps others from adding some.
-	if _, err := conn.Exec(ctx, "LOCK TABLE ONLY "+target+" IN SHARE ROW EXCLUSIVE MODE"); err != nil {
-		return 0, err
-	}
 	has, err := hasRows(ctx, conn, rowsWhere(schema, name, condition))
 	if err != nil || !has {
 		return 0, err

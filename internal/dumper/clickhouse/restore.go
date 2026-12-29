@@ -138,7 +138,7 @@ func (d *Dumper) HasRows(ctx context.Context, cfg *config.Config, database, tabl
 
 func (l *nativeLoader) hasRows(ctx context.Context, database, table string) (bool, error) {
 	out, err := l.query(ctx, fmt.Sprintf("SELECT count() FROM %s FORMAT TabSeparated", l.tableName(database, table)))
-	if serverCode(err) == noFile {
+	if keepsNoRows(err) {
 		return false, nil
 	}
 	if denied(err) {
@@ -924,11 +924,22 @@ func serverCode(err error) int {
 	if errors.As(err, &se) {
 		return se.Code
 	}
+	var ex *clickhouse.Exception // over the native protocol
+	if errors.As(err, &ex) {
+		return int(ex.Code)
+	}
 	return 0
 }
 
 // denied reports whether the login lacks a grant; the server's message names it.
 func denied(err error) bool { return serverCode(err) == 497 }
+
+// keepsNoRows reports whether a count failed because the table has no rows
+// yet, or never has: a File table without its file, or a queue such as Kafka,
+// which a direct SELECT is not allowed on.
+func keepsNoRows(err error) bool {
+	return serverCode(err) == noFile || serverCode(err) == noDirectSelect
+}
 
 // AlreadyExists reports whether err is the server's refusal to create a
 // table or database that is there.

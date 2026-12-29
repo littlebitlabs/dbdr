@@ -212,7 +212,7 @@ func (d *Dumper) PreflightRestore(ctx context.Context, cfg *config.Config, plan 
 		if err := d.conn.QueryRow(ctx, fmt.Sprintf("SELECT count() FROM %s.%s", quoteIdent(plan.Database), quoteIdent(t))).Scan(&n); denied(err) {
 			unread = append(unread, t)
 			continue
-		} else if err != nil && !isNoFile(err) {
+		} else if err != nil && !keepsNoRows(err) {
 			return nil, fmt.Errorf("check %s.%s for rows: %w", plan.Database, t, err)
 		}
 		if n > 0 {
