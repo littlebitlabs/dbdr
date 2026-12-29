@@ -20,17 +20,18 @@ import (
 type tableConn struct {
 	driver.Conn
 	keys    []int64
+	mixedUp bool     // the server says that boundaries do not ascend
 	short   int      // so many of the next results end early, without an error
 	queries []string // the SELECTs of rows
 }
 
 func (c *tableConn) matching(query string) []int64 {
 	var lo, hi int64 = -1 << 62, 1 << 62
-	if i := strings.Index(query, "k > "); i >= 0 {
-		fmt.Sscan(query[i+len("k > "):], &lo)
+	if i := strings.Index(query, "(k) > "); i >= 0 {
+		fmt.Sscan(query[i+len("(k) > "):], &lo)
 	}
-	if i := strings.Index(query, "k <= "); i >= 0 {
-		fmt.Sscan(query[i+len("k <= "):], &hi)
+	if i := strings.Index(query, "(k) <= "); i >= 0 {
+		fmt.Sscan(query[i+len("(k) <= "):], &hi)
 	}
 	var out []int64
 	for _, k := range c.keys {
@@ -42,6 +43,9 @@ func (c *tableConn) matching(query string) []int64 {
 }
 
 func (c *tableConn) QueryRow(_ context.Context, query string, _ ...any) driver.Row {
+	if strings.HasPrefix(query, "SELECT ifNull(") {
+		return countRow{n: map[bool]uint64{false: 1}[c.mixedUp]}
+	}
 	return countRow{n: uint64(len(c.matching(query)))}
 }
 
@@ -50,7 +54,10 @@ type countRow struct {
 	n uint64
 }
 
-func (r countRow) Scan(dest ...any) error { *dest[0].(*uint64) = r.n; return nil }
+func (r countRow) Scan(dest ...any) error {
+	reflect.ValueOf(dest[0]).Elem().SetUint(r.n)
+	return nil
+}
 
 func (c *tableConn) Query(_ context.Context, query string, _ ...any) (driver.Rows, error) {
 	if strings.Contains(query, "quantiles") {
@@ -143,6 +150,22 @@ func TestSQLDataWithDuplicateKeys(t *testing.T) {
 		if name == "unique" && len(c.queries) < 5 {
 			t.Errorf("read in %d queries", len(c.queries))
 		}
+	}
+}
+
+// Boundaries that do not ascend would make ranges that overlap: the table
+// is read whole (bug 0030).
+func TestSQLDataWithBoundariesOutOfOrder(t *testing.T) {
+	c := &tableConn{mixedUp: true}
+	for i := range int64(250) {
+		c.keys = append(c.keys, i)
+	}
+	out, err := dumpKeys(t, c, &config.Config{FetchBatchSize: 20, DataCompact: true})
+	if err != nil || strings.Count(out, "INSERT") != 250 || len(c.queries) != 1 {
+		t.Errorf("%d rows in %d queries, %v", strings.Count(out, "INSERT"), len(c.queries), err)
+	}
+	if got, want := ascending([]string{"1", "2", "3"}), "ifNull(1 = 1 AND 1 < 2 AND 2 < 3, 0)"; got != want {
+		t.Errorf("got %s", got)
 	}
 }
 

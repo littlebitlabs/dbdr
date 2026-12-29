@@ -23,7 +23,9 @@ func TestDiskCheck(t *testing.T) {
 		{"too little, uncompressed", config.Config{Format: config.FormatNative, Compression: config.CompressionNone}, 105 * mib, dumper.CheckFail, "105.0 MiB free"},
 		{"too little, compressed", config.Config{Format: config.FormatNative, Compression: config.CompressionZip}, 50 * mib, dumper.CheckNote, "depends on how well the data compresses"},
 		{"not even the spool", config.Config{Format: config.FormatNative, Compression: config.CompressionZip}, 5 * mib, dumper.CheckFail, "does not hold even the spool file"},
-		{"sql has no spool", config.Config{Format: config.FormatSQL, Compression: config.CompressionNone}, 101 * mib, dumper.CheckOK, "as SQL text it is usually larger"},
+		{"sql", config.Config{Format: config.FormatSQL, Compression: config.CompressionNone}, 111 * mib, dumper.CheckOK, "as SQL text it is usually larger"},
+		{"sql has a spool", config.Config{Format: config.FormatSQL, Compression: config.CompressionNone}, 101 * mib, dumper.CheckFail, "spool file of up to 10.0 MiB"},
+		{"portable has none", config.Config{Format: config.FormatPortable, Compression: config.CompressionNone}, 101 * mib, dumper.CheckOK, "101.0 MiB free"},
 		{"schema only", config.Config{Format: config.FormatSQL, SchemaOnly: true}, 1, dumper.CheckOK, "writes no table data"},
 	} {
 		c := diskCheck(&tc.cfg, est, tc.free, "/backups")

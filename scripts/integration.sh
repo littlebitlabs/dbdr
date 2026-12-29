@@ -591,6 +591,11 @@ CREATE TABLE it_dup.one (k Date, v UInt32) ENGINE = MergeTree ORDER BY k;
 CREATE TABLE it_dup.days (k Date, v UInt32) ENGINE = MergeTree ORDER BY k;
 CREATE TABLE it_dup.ms (k DateTime64(3), v UInt32) ENGINE = MergeTree ORDER BY k;
 CREATE TABLE it_dup.dst (k DateTime('Europe/Berlin'), v UInt32) ENGINE = MergeTree ORDER BY k;
+CREATE TABLE it_dup.dst64 (k DateTime64(3, 'Europe/Berlin'), v UInt32) ENGINE = MergeTree ORDER BY k;
+CREATE TABLE it_dup.oper (k UInt8, v UInt32) ENGINE = MergeTree ORDER BY (k OR v % 3 = 0, v);
+CREATE TABLE it_dup.big (k Int64, v UInt32) ENGINE = MergeTree ORDER BY k;
+CREATE TABLE it_dup.ubig (k UInt64, v UInt32) ENGINE = MergeTree ORDER BY k;
+CREATE TABLE it_dup.nan (k Float64, v UInt32) ENGINE = MergeTree ORDER BY k;
 CREATE TABLE it_dup.str (k String, v UInt32) ENGINE = MergeTree ORDER BY (k, v % 3);
 CREATE TABLE it_dup.low (k LowCardinality(String), v UInt32) ENGINE = MergeTree ORDER BY k;
 CREATE TABLE it_dup.expr (k DateTime, v UInt32) ENGINE = MergeTree ORDER BY toStartOfHour(k);
@@ -602,6 +607,11 @@ INSERT INTO it_dup.one SELECT '2026-01-01', number FROM numbers(3000);
 INSERT INTO it_dup.days SELECT toDate('2026-01-01') + intDiv(number, 270), number FROM numbers(3000);
 INSERT INTO it_dup.ms SELECT toDateTime64('2026-01-01 00:00:00', 3) + intDiv(number, 7) / 1000, number FROM numbers(3000);
 INSERT INTO it_dup.dst SELECT toDateTime(1792879200 + number * 3, 'Europe/Berlin'), number FROM numbers(3000);
+INSERT INTO it_dup.dst64 SELECT toDateTime64(1792879200 + number * 3, 3, 'Europe/Berlin'), number FROM numbers(3000);
+INSERT INTO it_dup.oper SELECT number % 2, number FROM numbers(3000);
+INSERT INTO it_dup.big SELECT 9223372036854775807 - number, number FROM numbers(3000);
+INSERT INTO it_dup.ubig SELECT 18446744073709551615 - number * 100, number FROM numbers(3000);
+INSERT INTO it_dup.nan SELECT if(number % 2 = 0, nan, if(number % 5 = 0, inf, number)), number FROM numbers(3000);
 INSERT INTO it_dup.str SELECT toString(number % 7), number FROM numbers(3000);
 INSERT INTO it_dup.low SELECT toString(number % 7), number FROM numbers(3000);
 INSERT INTO it_dup.expr SELECT toDateTime('2026-01-01 00:00:00') + number * 5, number FROM numbers(3000);
@@ -611,14 +621,14 @@ INSERT INTO it_dup.rev SELECT toDateTime('2026-01-01 00:00:00') + intDiv(number,
 INSERT INTO it_dup.none SELECT '2026-01-01', number FROM numbers(3000);
 SQL
   local t q=""
-  for t in one days ms dst str low expr nul dec rev none; do
+  for t in one days ms dst dst64 oper big ubig nan str low expr nul dec rev none; do
     q="$q${q:+ UNION ALL }SELECT '$t' AS t, count(), uniqExact(v), sum(cityHash64(toString(k), v)) FROM it_dup.$t"
   done
   q="SELECT * FROM ($q) ORDER BY t"
   local want; want="$(ch_q $IT_NAME-ch-src "$q")"
 
   dbdr_ch_src -db=it_dup --fetch-batch-size=250 --split-insert-size=500 -o="$WORK/dup.sql"
-  expect_eq "ch-duplicate-keys (rows in the manifest)" 33000 "$(jq '[.databases[].tables[].rows] | add' "$WORK/dup.sql.manifest.json")"
+  expect_eq "ch-duplicate-keys (rows in the manifest)" 48000 "$(jq '[.databases[].tables[].rows] | add' "$WORK/dup.sql.manifest.json")"
   ch_multi $IT_NAME-ch-dst < "$WORK/dup.sql"
   compare "ch-duplicate-keys (sql)" "$want" "$(ch_q $IT_NAME-ch-dst "$q")"
 

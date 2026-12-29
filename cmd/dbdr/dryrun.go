@@ -82,12 +82,12 @@ func human(n int64) string {
 // The estimate is the size of the tables' data on the server. With
 // compression on, the output is smaller by an amount dbdr cannot know
 // beforehand, so falling short of the estimate is then a note; without
-// compression it is a failure. The spool file of a native dump is never
+// compression it is a failure. The spool file of a native or SQL dump is never
 // compressed and must fit either way.
 func diskCheck(cfg *config.Config, total dumper.DumpEstimate, free int64, dir string) dumper.Check {
 	c := dumper.Check{Name: "disk", Status: dumper.CheckOK}
 	spool := int64(0)
-	if cfg.Format == config.FormatNative {
+	if cfg.Format != config.FormatPortable {
 		spool = total.SpoolBytes
 	}
 	est := fmt.Sprintf("about %s of table data to write to %s", human(total.DataBytes), dir)

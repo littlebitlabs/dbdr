@@ -313,7 +313,7 @@ func computeRangeBoundaries(ctx context.Context, conn driver.Conn, e *entity, sp
 	for i := 1; i < numRanges; i++ {
 		levels[i-1] = strconv.FormatFloat(float64(i)/float64(numRanges), 'f', -1, 64)
 	}
-	query := fmt.Sprintf("SELECT quantiles(%s)(%s) FROM %s.%s%s",
+	query := fmt.Sprintf("SELECT arraySort(arrayDistinct(quantiles(%s)(%s))) FROM %s.%s%s",
 		strings.Join(levels, ", "), splitExpr, quoteIdent(e.Database), quoteIdent(e.Name), where(filter))
 
 	rows, err := conn.Query(ctx, query)
@@ -352,7 +352,29 @@ func computeRangeBoundaries(ctx context.Context, conn driver.Conn, e *entity, sp
 		}
 		boundaries = append(boundaries, literal)
 	}
+	if len(boundaries) == 0 {
+		return nil, nil
+	}
+	var ok uint8
+	if err := conn.QueryRow(ctx, "SELECT "+ascending(boundaries)).Scan(&ok); err != nil {
+		return nil, fmt.Errorf("check the order of the boundaries: %w", err)
+	}
+	if ok == 0 {
+		return nil, nil
+	}
 	return boundaries, nil
+}
+
+// ascending is the condition that the server takes every boundary for
+// greater than the one before, and the first for equal to itself, which
+// NaN is not. If they were not, ranges would overlap, and the rows in both
+// would be dumped twice (bug 0030).
+func ascending(boundaries []string) string {
+	conds := []string{fmt.Sprintf("%s = %s", boundaries[0], boundaries[0])}
+	for i := 1; i < len(boundaries); i++ {
+		conds = append(conds, fmt.Sprintf("%s < %s", boundaries[i-1], boundaries[i]))
+	}
+	return "ifNull(" + strings.Join(conds, " AND ") + ", 0)"
 }
 
 // quantileElemType returns the element type of a quantiles() result
@@ -379,13 +401,23 @@ func quantileElemType(chType string) string {
 // compares correctly against a key column of type chType. clickhouse-go
 // hands a Date back as a time.Time, and formatValue writes every
 // time.Time with a time part, which ClickHouse refuses to compare against
-// a Date (bug 0001) -- so dates are written as dates. Every other type is
-// formatted exactly as before.
+// a Date (bug 0001) -- so dates are written as dates. A time is written
+// in UTC: by the clock of the column's zone, an hour of the year is there
+// twice, and a boundary in it would be another moment than was meant.
 func formatRangeBoundary(v any, chType string) string {
-	if t, ok := v.(time.Time); ok && (chType == "Date" || chType == "Date32") {
-		return quoteString(t.Format("2006-01-02"))
+	t, ok := v.(time.Time)
+	switch {
+	case !ok:
+		return formatValue(v)
+	case chType == "Date":
+		return "toDate(" + quoteString(t.Format("2006-01-02")) + ")"
+	case chType == "Date32":
+		return "toDate32(" + quoteString(t.Format("2006-01-02")) + ")"
+	case strings.HasPrefix(chType, "DateTime64("):
+		return "toDateTime64(" + quoteString(t.UTC().Format("2006-01-02 15:04:05.000000000")) + ", 9, 'UTC')"
+	default:
+		return "toDateTime(" + quoteString(t.UTC().Format("2006-01-02 15:04:05")) + ", 'UTC')"
 	}
-	return formatValue(v)
 }
 
 // buildRangePredicates turns a sequence of boundary values for splitExpr
@@ -403,6 +435,7 @@ func buildRangePredicates(splitExpr string, boundaries []string) []string {
 	if len(boundaries) == 0 {
 		return []string{""}
 	}
+	splitExpr = "(" + splitExpr + ")" // it may have an operator that binds less than a comparison
 
 	predicates := make([]string, 0, len(boundaries)+2)
 	predicates = append(predicates, fmt.Sprintf("%s <= %s", splitExpr, boundaries[0]))
@@ -417,7 +450,7 @@ func buildRangePredicates(splitExpr string, boundaries []string) []string {
 // incomparableKeyPredicate matches the rows whose key expression is NULL
 // or NaN: the comparison of such a key with itself is NULL or false.
 func incomparableKeyPredicate(keyExpr string) string {
-	return fmt.Sprintf("NOT ifNull((%s) = (%s), 0)", keyExpr, keyExpr)
+	return fmt.Sprintf("NOT ifNull(%s = %s, 0)", keyExpr, keyExpr)
 }
 
 // nativeFetcher fetches ranges in Native format over HTTP for one dump.

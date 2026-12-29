@@ -18,9 +18,9 @@ func TestBuildRangePredicates_SingleColumnKey(t *testing.T) {
 	boundaries := []string{"100", "200"}
 	got := buildRangePredicates("id", boundaries)
 	want := []string{
-		"id <= 100",
-		"id > 100 AND id <= 200",
-		"id > 200",
+		"(id) <= 100",
+		"(id) > 100 AND (id) <= 200",
+		"(id) > 200",
 		"NOT ifNull((id) = (id), 0)", // bug 0012: NULL and NaN keys match no range
 	}
 	if !reflect.DeepEqual(got, want) {

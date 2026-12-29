@@ -28,6 +28,10 @@ func TestQuantileElemType(t *testing.T) {
 }
 
 func TestFormatRangeBoundary(t *testing.T) {
+	berlin, err := time.LoadLocation("Europe/Berlin")
+	if err != nil {
+		t.Fatal(err)
+	}
 	day := time.Date(2026, 5, 5, 0, 0, 0, 0, time.UTC)
 	ts := time.Date(2026, 5, 5, 13, 4, 5, 0, time.UTC)
 	cases := []struct {
@@ -36,10 +40,13 @@ func TestFormatRangeBoundary(t *testing.T) {
 		chType string
 		want   string
 	}{
-		{"date", day, "Date", "'2026-05-05'"},
-		{"date32", day, "Date32", "'2026-05-05'"},
-		{"datetime keeps time", ts, "DateTime", "'2026-05-05 13:04:05'"},
-		{"datetime at midnight keeps time", day, "DateTime", "'2026-05-05 00:00:00'"},
+		{"date", day, "Date", "toDate('2026-05-05')"},
+		{"date32", day, "Date32", "toDate32('2026-05-05')"},
+		{"datetime keeps time", ts, "DateTime", "toDateTime('2026-05-05 13:04:05', 'UTC')"},
+		{"datetime at midnight keeps time", day, "DateTime", "toDateTime('2026-05-05 00:00:00', 'UTC')"},
+		// 02:30 on this night was there twice.
+		{"first 02:30 in Berlin", time.Unix(1792888200, 0).In(berlin), "DateTime('Europe/Berlin')", "toDateTime('2026-10-25 00:30:00', 'UTC')"},
+		{"second 02:30 in Berlin", time.Unix(1792891800, 5e6).In(berlin), "DateTime64(3, 'Europe/Berlin')", "toDateTime64('2026-10-25 01:30:00.005000000', 9, 'UTC')"},
 		{"uint32 unchanged", uint32(42), "UInt32", "42"},
 		{"float unchanged", float64(1.5), "Float64", formatValue(float64(1.5))},
 	}

@@ -309,9 +309,12 @@ func dumpOneTablePortable(ctx context.Context, d *Dumper, pw *portable.Writer, s
 		splitExpr := keyExprs[0] // quantile aggregates take one expression; splitting on the leading key column is enough to partition every row into exactly one range
 		n, err = streamTableRowsChunked(ctx, d, pw, e, cols, cfg, splitExpr, rowCount, chunkSize)
 	} else {
-		n, err = streamTableRows(ctx, d.conn, pw, e, cols)
-		if err == nil {
-			err = checkAllRead(ctx, d, e, "", rowCount, n)
+		var want uint64
+		if want, err = countRows(ctx, d, e, ""); err != nil {
+			return 0, err
+		}
+		if n, err = streamTableRows(ctx, d.conn, pw, e, cols); err == nil {
+			err = checkAllRead(ctx, d, e, "", want, n)
 		}
 	}
 	if err != nil {
