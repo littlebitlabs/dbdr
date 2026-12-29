@@ -26,6 +26,7 @@ tested). Each bug also has a GitHub issue.
 | 17 | [#41](https://github.com/littlebitlabs/dbdr/issues/41) | A Postgres generated column is dumped as a `DEFAULT`, and its table cannot be restored | fixed (v0.12.1) | [research](0017-postgres-generated-columns-research.md) | [design](0017-postgres-generated-columns-design.md) |
 | 18 | [#42](https://github.com/littlebitlabs/dbdr/issues/42) | A Postgres schema with a foreign-key cycle cannot be restored | fixed (v0.12.1) | [research](0018-postgres-foreign-key-cycle-research.md) | [design](0018-postgres-foreign-key-cycle-design.md) |
 | 19 | [#44](https://github.com/littlebitlabs/dbdr/issues/44) | A Postgres dump taken by a role under row-level security holds only the rows its policies allow, and exits 0 | fixed | [research](0019-postgres-row-level-security-research.md) | [design](0019-postgres-row-level-security-design.md) |
+| 20 | [#45](https://github.com/littlebitlabs/dbdr/issues/45) | A portable restore does not notice a missing data file: the table stays empty, and it exits 0 | open; design not approved yet | [research](0020-portable-restore-missing-file-research.md) | [design](0020-portable-restore-missing-file-design.md) |
 
 Bugs 1 to 4 were found on 2026-11-27, while every transcript in the
 `book/` was checked against real ClickHouse 26.6 and Postgres 16
@@ -61,3 +62,7 @@ leaves out was checked, and reproduced on PostgreSQL 17.10. Its design
 was approved on 2026-12-26 with the recommended options, and the fix is
 checked by the integration case `pg-row-security` on PostgreSQL 17.10
 and 18.
+
+Bug 20 was found on 2026-12-29 by reading the code while encryption was
+added, and reproduced the same day on ClickHouse 26.10.40.7 and
+PostgreSQL 17.10. Its design waits for approval; nothing is fixed.
