@@ -3023,6 +3023,12 @@ pmf_engine() { # pmf_engine ch|pg <other engine's restore function> <restore fun
     "$restore" -s="$w/full/$s" -d="$w/full/$d" ${key[@]+"${key[@]}"}
     compare "$l, complete" "$want" "$(pmf_totals "$eng" "$dst" it_pmf)"
 
+    # The data alone, from its own directory: each file once (bug 0024).
+    pmf_drop "$eng"
+    "$restore" -s="$w/full/$s" ${key[@]+"${key[@]}"}
+    (cd "$w/full" && "$restore" -db=it_pmf -d="./$d" ${key[@]+"${key[@]}"})
+    compare "$l, from ./" "$want" "$(pmf_totals "$eng" "$dst" it_pmf)"
+
     # The same path again, with every table in the grouped file: the files
     # of the first dump stay, and are not part of the second.
     "$dump" -db=it_pmf --only=data -fmt=portable --fetch-batch-size=100000 --schema-output="$w/full/d.dbschema" -o="$w/full/d.dbdata" ${to[@]+"${to[@]}"}

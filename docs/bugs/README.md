@@ -29,6 +29,7 @@ tested). Each bug also has a GitHub issue.
 | 20 | [#45](https://github.com/littlebitlabs/dbdr/issues/45) | A portable restore does not notice a missing data file: the table stays empty, and it exits 0 | fixed (v0.21.1) | [research](0020-portable-restore-missing-file-research.md) | [design](0020-portable-restore-missing-file-design.md) |
 | 21 | [#46](https://github.com/littlebitlabs/dbdr/issues/46) | A portable PostgreSQL dump leaves out the schema of a table's name: rows are lost, or loaded into the wrong table | open; design not approved yet | [research](0021-portable-schema-names-research.md) | [design](0021-portable-schema-names-design.md) |
 | 22 | [#47](https://github.com/littlebitlabs/dbdr/issues/47) | A native ClickHouse restore fails if a materialized view has no `TO` table | open; design not approved yet | [research](0022-native-restore-inner-table-view-research.md) | [design](0022-native-restore-inner-table-view-design.md) |
+| 24 | [#49](https://github.com/littlebitlabs/dbdr/issues/49) | v0.21.1: a portable restore from `./<file>` without `--schema` loads large tables twice | fixed (v0.21.2) | [research](0024-portable-file-loaded-twice-research.md) | [design](0024-portable-file-loaded-twice-design.md) |
 
 Bugs 1 to 4 were found on 2026-11-27, while every transcript in the
 `book/` was checked against real ClickHouse 26.6 and Postgres 16
@@ -76,3 +77,7 @@ the same day while incremental backups were tested. Both were reproduced
 on ClickHouse 26.10.40.7 and PostgreSQL 17.10. Their designs wait for
 approval; nothing is fixed. A third one, [#48](https://github.com/littlebitlabs/dbdr/issues/48), was found while
 bug 22 was researched, and has no notes of its own yet.
+
+Bug 24 came with the fix for bug 20 and was found on 2026-12-29, by an
+integration case run on macOS. Three independent reviews approved its
+design that day.

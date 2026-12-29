@@ -279,7 +279,9 @@ func (m *portableManifest) check(dataPath string, found []string, db *schema.Dat
 	}
 	for _, name := range order {
 		p := dir + name + enc
-		if slices.Contains(files, p) {
+		// By name: the search may spell the directory in another way than
+		// --data does, and the file would be loaded twice (bug 0024).
+		if slices.ContainsFunc(files, func(have string) bool { return plainName(lastElement(have)) == name }) {
 			continue
 		}
 		if ok, err := store.Exists(p); err != nil {

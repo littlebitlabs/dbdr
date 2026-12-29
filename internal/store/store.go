@@ -144,13 +144,39 @@ func Exists(p string) (bool, error) {
 // within prefix's own directory.
 func List(prefix, suffix string) ([]string, error) {
 	if !IsRemote(prefix) {
-		return filepath.Glob(prefix + "*" + suffix)
+		return listDir(prefix, suffix)
 	}
 	s, key, err := client(prefix)
 	if err != nil {
 		return nil, err
 	}
 	return s.list(prefix, key, suffix)
+}
+
+// listDir returns the files whose path starts with prefix, with the
+// directory spelled as it is there. filepath.Glob would shorten it, and
+// read it as a pattern (bug 0024).
+func listDir(prefix, suffix string) ([]string, error) {
+	dir, start := filepath.Split(prefix)
+	in := dir
+	if in == "" {
+		in = "."
+	}
+	entries, err := os.ReadDir(in)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var paths []string
+	for _, e := range entries {
+		n := e.Name()
+		if !e.IsDir() && len(n) >= len(start)+len(suffix) && strings.HasPrefix(n, start) && strings.HasSuffix(n, suffix) {
+			paths = append(paths, dir+n)
+		}
+	}
+	return paths, nil
 }
 
 // Create starts the object p. It exists only after Commit; until then,

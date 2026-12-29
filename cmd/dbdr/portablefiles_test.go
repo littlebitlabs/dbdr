@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -233,6 +234,55 @@ func TestLocatePortableData(t *testing.T) {
 		"another format's": {files: there("shop.dbdata"), manifests: map[string]*report.Run{"shop.dbdata": {ManifestVersion: 1, Format: "sql"}}, want: []string{"shop.dbdata"}, stderr: "cannot tell"},
 	} {
 		t.Run(name, c.run)
+	}
+}
+
+// Bug 0024: however --data is written, each file is loaded once, and it
+// is the one in that directory.
+func TestLocatePortableDataOnce(t *testing.T) {
+	top := t.TempDir()
+	// Directories that a[1] and b* would match as patterns, and one that
+	// link/.. is not, if it is shortened as text.
+	for _, d := range []string{"dump", "a[1]", "a1", "b*", "bb", "far/away"} {
+		if runtime.GOOS == "windows" && d == "b*" {
+			continue
+		}
+		dir := filepath.Join(top, d)
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		for _, ext := range []string{"", ".enc"} {
+			for _, n := range []string{"shop", "shop_orders"} {
+				if err := os.WriteFile(filepath.Join(dir, n+".dbdata"+ext), rowsFile(t, "x"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+	}
+	paths := []string{"dump/", "./dump/", "dump//", "dump/../dump/", top + "/dump/", top + "//dump/", "a[1]/", "./a[1]/"}
+	if runtime.GOOS != "windows" {
+		if err := os.Symlink(filepath.Join(top, "far", "away"), filepath.Join(top, "link")); err != nil {
+			t.Fatal(err)
+		}
+		paths = append(paths, "b*/", "link/", "link/../away/")
+	}
+	t.Chdir(top)
+	for _, ext := range []string{"", ".enc"} {
+		m := manifestOf("clickhouse", map[string][]string{"shop": {"small", "orders"}}, "shop.dbdata"+ext, "shop_orders.dbdata"+ext)
+		for _, path := range paths {
+			for _, withManifest := range []bool{true, false} {
+				_ = os.Remove(path + "shop.dbdata.manifest.json")
+				if withManifest {
+					putManifest(t, path+"shop.dbdata.manifest.json", m)
+				}
+				var got []string
+				var err error
+				stderrOf(t, func() { got, err = newDumpFiles(nil).locatePortableData(path+"shop.dbdata"+ext, nil, nil) })
+				if want := []string{path + "shop.dbdata" + ext, path + "shop_orders.dbdata" + ext}; err != nil || !slices.Equal(got, want) {
+					t.Errorf("%sshop.dbdata%s, manifest %v: %v, %v", path, ext, withManifest, got, err)
+				}
+			}
+		}
 	}
 }
 
