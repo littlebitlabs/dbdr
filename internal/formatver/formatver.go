@@ -51,8 +51,14 @@ const EscapedNames = 5
 // are named as in QualifiedNames. 5 is for native archives.
 const WideValues = 6
 
+// LargeObjects is the format version of a native archive that holds the
+// large objects of a PostgreSQL database, and of an increment on a base that
+// had them (bug 0033). An older dbdr would restore the rest of it and say
+// nothing. Names are escaped in it as in EscapedNames.
+const LargeObjects = 7
+
 // newest is the highest version this dbdr reads.
-const newest = WideValues
+const newest = LargeObjects
 
 // Writer is the dbdr version recorded beside the format version. main
 // sets it at startup; it is information for a person, never checked.

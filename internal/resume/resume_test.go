@@ -213,3 +213,74 @@ func TestSlashInDatabaseName(t *testing.T) {
 		t.Error(err)
 	}
 }
+
+// Bug 0033: the large objects of a database are one unit of a dump, and not
+// one of its tables.
+func TestLargeObjects(t *testing.T) {
+	SaveAlways()
+	dir := t.TempDir()
+	path := filepath.Join(dir, "state")
+	d, err := OpenDump(path, "v", time.Now(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.SetReport(&report.Run{})
+	o, err := d.Create(filepath.Join(dir, "o"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := d.LargeObjectsDone(o, "only"); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.TableDone(context.Background(), o, "db", "t", Finished{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.CheckNoneNew("db", []string{"t", "new"}); err != nil {
+		t.Errorf("the large objects are still to be read: %v", err)
+	}
+	if err := d.LargeObjectsDone(o, "db"); err != nil {
+		t.Fatal(err)
+	}
+	d.Fail()
+	if d, err = OpenDump(path, "v", time.Now(), nil); err != nil {
+		t.Fatal(err)
+	}
+	defer d.Fail()
+	if !d.LargeObjectsFinished("db") || d.LargeObjectsFinished("other") || !d.Begun("only") || d.FinishedTables() != 1 {
+		t.Error("what is finished is not known")
+	}
+	if err := d.CheckNoneNew("db", []string{"t"}); err != nil {
+		t.Error(err)
+	}
+	wantRefused(t, "a table created since", d.CheckNoneNew("db", []string{"new", "t"}), "db.new was created since")
+	if n := (*Dump)(nil); n.LargeObjectsFinished("db") || n.CheckNoneNew("db", []string{"t"}) != nil || n.LargeObjectsDone(nil, "db") != nil {
+		t.Error("a dump without --resume has a state")
+	}
+}
+
+func TestLargeObjectsLoaded(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state")
+	r, err := OpenRestore(path, "v", time.Now(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := LargeLoad{Last: 7, TxID: 1 << 40, TxLast: 4294967295}
+	if r.Begun() || r.LargeObjects("db") != (LargeLoad{}) {
+		t.Error("something is there at the start")
+	}
+	if err := r.SetLargeObjects("db", want); err != nil {
+		t.Fatal(err)
+	}
+	// Killed: nothing else is called.
+	r.f.close(false)
+	if r, err = OpenRestore(path, "v", time.Now(), nil); err != nil {
+		t.Fatal(err)
+	}
+	defer r.Succeed()
+	if r.LargeObjects("db") != want || !r.Begun() || r.FinishedTables() != 0 {
+		t.Errorf("%+v", r.LargeObjects("db"))
+	}
+	if n := (*Restore)(nil); n.LargeObjects("db") != (LargeLoad{}) || n.SetLargeObjects("db", want) != nil {
+		t.Error("a restore without --resume has a state")
+	}
+}

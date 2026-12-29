@@ -6,7 +6,7 @@ import (
 )
 
 func TestCheck(t *testing.T) {
-	for _, v := range []int{0, 1, Current, Increment, QualifiedNames, OwnTableViews} {
+	for _, v := range []int{0, 1, Current, Increment, QualifiedNames, OwnTableViews, EscapedNames, WideValues, LargeObjects} {
 		if err := Check("f", v, "v1"); err != nil {
 			t.Errorf("version %d must be accepted: %v", v, err)
 		}

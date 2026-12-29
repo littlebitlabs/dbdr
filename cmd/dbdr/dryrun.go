@@ -284,7 +284,7 @@ func restorePlans(rargs *restoreArgs, files *dumpFiles, schemaStmts []string, po
 		if err := retargetEntries(entries, rargs.Database, rargs.DataPath); err != nil {
 			return nil, err
 		}
-		if entries, err = filterNativeEntries(entries, rargs.Tables, rargs.DatabaseType, rargs.DataPath); err != nil {
+		if entries, err = filterNativeEntries(entries, rargs.Tables, rargs.DatabaseType, rargs.DataPath, len(files.large) > 0); err != nil {
 			return nil, err
 		}
 		for _, e := range entries {
@@ -297,6 +297,11 @@ func restorePlans(rargs *restoreArgs, files *dumpFiles, schemaStmts []string, po
 			for _, s := range e.steps {
 				p.DropsPartitions = p.DropsPartitions || len(s.drop) > 0
 			}
+		}
+		for _, l := range files.large {
+			p := plan(l.Database)
+			p.LargeObjects = l.list.Open
+			p.DataBytes += l.Bytes
 		}
 	}
 

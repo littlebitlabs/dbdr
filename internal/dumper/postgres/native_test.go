@@ -173,7 +173,7 @@ func TestDottedSchema(t *testing.T) {
 		{"shop", []*entity{y, view}, formatver.Current}, {"shop", []*entity{y, x}, formatver.EscapedNames},
 		{"a/b", []*entity{y}, formatver.EscapedNames}, {"a.b", nil, formatver.Current},
 	} {
-		if got := nativeVersion(c.db, c.es); got != c.want {
+		if got, _ := nativeVersion(c.db, c.es, false); got != c.want {
 			t.Errorf("%s: version %d, want %d", c.db, got, c.want)
 		}
 	}

@@ -28,6 +28,11 @@ import (
 // ManifestVersion is the version of the manifest's own layout.
 const ManifestVersion = 1
 
+// LargeObjectsVersion is that of a manifest with large objects (bug 0033).
+// An older dbdr does not look at the format version in verify and --base: it
+// would call such a dump verified, and make an increment without them.
+const LargeObjectsVersion = 2
+
 // ManifestSuffix is appended to a dump's output path to name its
 // manifest.
 const ManifestSuffix = ".manifest.json"
@@ -139,6 +144,30 @@ type Database struct {
 	// read in several snapshots, because the dump was interrupted and
 	// resumed (issue #36). Rows of two tables may then disagree.
 	NotOneMoment bool `json:"not_one_moment,omitempty"`
+	// LargeObjects is set if the dump holds the database's large objects,
+	// or, with a count of 0, says that those of its base are gone.
+	LargeObjects *LargeObjects `json:"large_objects,omitempty"`
+}
+
+// AskedLarge ends the line of LeftOut about large objects that a run was told
+// to leave out.
+const AskedLarge = " (--large-objects=none)"
+
+// LargeObjects are the large objects of a PostgreSQL database, all of them as
+// one: how many, and the bytes of their content.
+type LargeObjects struct {
+	Count int64 `json:"count"`
+	Bytes int64 `json:"bytes"`
+	// Held is "none" in an increment whose base has the same. Count, Bytes
+	// and Checksum are of what a restore of the chain gives.
+	Held string `json:"held,omitempty"`
+	// Checksum is of numbers and content (--manifest-checksums), computed by
+	// dbdr; see package largeobject. SealedChecksum and Fingerprint are as
+	// for a table. The fingerprint also covers owners, privileges and
+	// comments.
+	Checksum       string `json:"checksum,omitempty"`
+	SealedChecksum []byte `json:"sealed_checksum,omitempty"`
+	Fingerprint    string `json:"fingerprint,omitempty"`
 }
 
 // File is one file a dump wrote. Path is relative to the manifest.
@@ -248,6 +277,13 @@ func (r *Run) sealChecksums() error {
 			sums[d.Name][t.Name] = t.Checksum
 			t.Checksum = ""
 		}
+		if l := d.LargeObjects; l != nil && l.Checksum != "" {
+			if sums[d.Name] == nil {
+				sums[d.Name] = map[string]string{}
+			}
+			sums[d.Name][largeObjectsName] = l.Checksum
+			l.Checksum = ""
+		}
 	}
 	if len(sums) == 0 {
 		return nil
@@ -260,25 +296,43 @@ func (r *Run) sealChecksums() error {
 	return err
 }
 
+// largeObjectsName stands for the large objects where checksums are sealed by
+// table. No table's name is empty.
+const largeObjectsName = ""
+
+// unsealOne opens a sealed_checksum. The table's name is sealed with it, so
+// that one table's cannot be put in the place of another's.
+func unsealOne(database, name, what string, sealed []byte, key *envelope.PrivateKey) (string, error) {
+	plain, err := envelope.Unseal("the manifest's sealed_checksum of "+what, sealed, key)
+	if err != nil {
+		return "", err
+	}
+	sum, ok := strings.CutPrefix(string(plain), database+"\x00"+name+"\x00")
+	if !ok {
+		return "", fmt.Errorf("the manifest's sealed_checksum of %s belongs to another table", what)
+	}
+	return sum, nil
+}
+
 // UnsealChecksums puts the sealed checksums back into the tables.
 func (r *Run) UnsealChecksums(key *envelope.PrivateKey) error {
 	for i := range r.Databases {
-		for j := range r.Databases[i].Tables {
-			t := &r.Databases[i].Tables[j]
+		d := &r.Databases[i]
+		for j := range d.Tables {
+			t := &d.Tables[j]
 			if len(t.SealedChecksum) == 0 {
 				continue
 			}
-			plain, err := envelope.Unseal("the manifest's sealed_checksum of "+t.Name, t.SealedChecksum, key)
-			if err != nil {
+			var err error
+			if t.Checksum, err = unsealOne(d.Name, t.Name, t.Name, t.SealedChecksum, key); err != nil {
 				return err
 			}
-			// The table's name is sealed with the checksum, so that one
-			// table's cannot be put in the place of another's.
-			sum, ok := strings.CutPrefix(string(plain), r.Databases[i].Name+"\x00"+t.Name+"\x00")
-			if !ok {
-				return fmt.Errorf("the manifest's sealed_checksum of %s belongs to another table", t.Name)
+		}
+		if l := d.LargeObjects; l != nil && len(l.SealedChecksum) > 0 {
+			var err error
+			if l.Checksum, err = unsealOne(d.Name, largeObjectsName, "the large objects", l.SealedChecksum, key); err != nil {
+				return err
 			}
-			t.Checksum = sum
 		}
 	}
 	if len(r.SealedChecksums) == 0 {
@@ -298,6 +352,9 @@ func (r *Run) UnsealChecksums(key *envelope.PrivateKey) error {
 			if sum := sums[d.Name][d.Tables[j].Name]; sum != "" {
 				d.Tables[j].Checksum = sum
 			}
+		}
+		if sum := sums[d.Name][largeObjectsName]; sum != "" && d.LargeObjects != nil {
+			d.LargeObjects.Checksum = sum
 		}
 	}
 	return nil
@@ -341,6 +398,44 @@ func (r *Run) SetChecksum(database, table, checksum string) error {
 	}
 	t.Checksum = checksum
 	return nil
+}
+
+// SetLargeObjects records the large objects of a database. checksum is empty
+// if it was not asked for; meta identifies what is not content (see
+// largeobject.ListWriter.Meta).
+func (r *Run) SetLargeObjects(database string, l LargeObjects, checksum, meta string) error {
+	if r == nil {
+		return nil
+	}
+	if checksum != "" {
+		l.Checksum, l.Fingerprint = checksum, r.LargeObjectsFingerprint(database, checksum, meta)
+	}
+	if checksum != "" && r.sealEach && len(r.to) > 0 {
+		var err error
+		if l.SealedChecksum, err = envelope.Seal([]byte(database+"\x00"+largeObjectsName+"\x00"+checksum), r.to); err != nil {
+			return err
+		}
+		l.Checksum = ""
+	}
+	r.database(database).LargeObjects = &l
+	return nil
+}
+
+// LargeObjectsFingerprint is what an increment compares, or "" if this
+// manifest may not have one: see SetChecksum.
+func (r *Run) LargeObjectsFingerprint(database, checksum, meta string) string {
+	if r == nil || len(r.to) > 0 && r.fpKey == nil {
+		return ""
+	}
+	return keyed(r.fpKey, database, "large objects", meta, checksum)
+}
+
+// LargeObjects returns what is recorded of a database's large objects, or nil.
+func (r *Run) LargeObjects(database string) *LargeObjects {
+	if r == nil {
+		return nil
+	}
+	return r.database(database).LargeObjects
 }
 
 // keyed is an HMAC-SHA-256 of the parts, each with its length.
@@ -434,6 +529,9 @@ func (r *Run) HasSealedChecksums() bool {
 			if len(t.SealedChecksum) > 0 {
 				return true
 			}
+		}
+		if d.LargeObjects != nil && len(d.LargeObjects.SealedChecksum) > 0 {
+			return true
 		}
 	}
 	return len(r.SealedChecksums) > 0
@@ -542,6 +640,9 @@ func HashFile(path string) (int64, string, error) {
 // stored relative to the manifest, so the dump can be moved as a whole.
 func (r *Run) Finish(manifestPath string, finished time.Time) error {
 	r.ManifestVersion = ManifestVersion
+	if slices.ContainsFunc(r.Databases, func(d Database) bool { return d.LargeObjects != nil }) {
+		r.ManifestVersion = LargeObjectsVersion
+	}
 	r.Finished = finished
 	dir := store.Dir(manifestPath)
 
@@ -592,8 +693,8 @@ func Load(manifestPath string) (*Run, error) {
 	if r.ManifestVersion < 1 {
 		return nil, fmt.Errorf("%s is not a dbdr manifest (no manifest_version)", manifestPath)
 	}
-	if r.ManifestVersion > ManifestVersion {
-		return nil, fmt.Errorf("%s has manifest version %d, written by dbdr %s; this dbdr reads versions up to %d", manifestPath, r.ManifestVersion, r.DbdrVersion, ManifestVersion)
+	if r.ManifestVersion > LargeObjectsVersion {
+		return nil, fmt.Errorf("%s has manifest version %d, written by dbdr %s; this dbdr reads versions up to %d", manifestPath, r.ManifestVersion, r.DbdrVersion, LargeObjectsVersion)
 	}
 	return &r, nil
 }

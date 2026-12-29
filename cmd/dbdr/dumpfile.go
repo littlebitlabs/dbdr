@@ -36,6 +36,10 @@ type dumpFiles struct {
 
 	// Of a native dump, set by checkLoad: tables not to be loaded.
 	leaveOut []dumper.TableRef
+	// wantsLarge says whether this run is to load large objects, and large
+	// are those (see chooseLarge).
+	wantsLarge bool
+	large      []nativeLarge
 	// tables are those of a portable restore, as the backend names them.
 	tables []dumper.TableRef
 }

@@ -157,6 +157,14 @@ func (d *Dumper) PreflightDump(ctx context.Context, cfg *config.Config) ([]dumpe
 		g.Detail = strings.Join(problems, "; ")
 	}
 	checks = append(checks, g)
+	large, size, err := checkLargeDump(ctx, conn, cfg)
+	if err != nil {
+		return nil, est, err
+	}
+	if large != nil {
+		checks = append(checks, *large)
+	}
+	est.DataBytes += size
 	if cfg.DataOnly && cfg.SchemaOutput == "" {
 		return checks, est, nil
 	}
@@ -205,7 +213,7 @@ func (d *Dumper) PreflightRestore(ctx context.Context, cfg *config.Config, plan 
 	// the database exists, because roles belong to the server.
 	if len(plan.Roles) > 0 {
 		r := dumper.Check{Name: "roles", Status: dumper.CheckOK,
-			Detail: fmt.Sprintf("the server has all %d role(s) the schema file names", len(plan.Roles))}
+			Detail: fmt.Sprintf("the server has all %d role(s) that the restore needs", len(plan.Roles))}
 		missing, notMember, err := d.CheckRoles(ctx, plan.Roles, plan.OwnerRoles)
 		if err != nil {
 			return nil, err
@@ -226,6 +234,15 @@ func (d *Dumper) PreflightRestore(ctx context.Context, cfg *config.Config, plan 
 
 	g := dumper.Check{Name: "grants", Status: dumper.CheckOK}
 	e := dumper.Check{Name: "empty", Status: dumper.CheckOK}
+	if plan.LargeObjects != nil {
+		l := dumper.Check{Name: "large objects", Status: dumper.CheckOK, Detail: fmt.Sprintf("no number of a large object in the dump is taken in database %q", plan.Database)}
+		if err := d.CheckLargeObjects(ctx, cfg, plan.Database, plan.LargeObjects); exitcode.Of(err) == exitcode.Refused {
+			l.Status, l.Detail = dumper.CheckFail, err.Error()
+		} else if err != nil {
+			return nil, err
+		}
+		checks = append(checks, l)
+	}
 	switch {
 	case !exists && !plan.AppliesSchema:
 		g.Status = dumper.CheckFail

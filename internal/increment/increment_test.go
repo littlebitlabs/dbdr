@@ -176,3 +176,51 @@ func TestTakesEscapedNames(t *testing.T) {
 		t.Error(err)
 	}
 }
+
+// Bug 0033: which archive of a chain has the large objects.
+func TestPlanLarge(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		says []Large
+		want int
+		err  exitcode.Class
+	}{
+		{"none ever", []Large{LargeUnsaid, LargeUnsaid}, -1, exitcode.OK},
+		{"held once", []Large{LargeHeld, LargeUnchanged, LargeUnchanged}, 0, exitcode.OK},
+		{"held again", []Large{LargeHeld, LargeUnchanged, LargeHeld, LargeUnchanged}, 2, exitcode.OK},
+		{"the first ones later", []Large{LargeUnsaid, LargeHeld}, 1, exitcode.OK},
+		{"all gone", []Large{LargeHeld, LargeGone}, -1, exitcode.OK},
+		{"gone, and no word after", []Large{LargeHeld, LargeGone, LargeUnsaid}, -1, exitcode.OK},
+		{"gone, and new ones", []Large{LargeHeld, LargeGone, LargeUnsaid, LargeHeld}, 3, exitcode.OK},
+		{"not said", []Large{LargeHeld, LargeUnsaid}, -1, exitcode.Refused},
+		{"not said, then held", []Large{LargeHeld, LargeUnsaid, LargeHeld}, -1, exitcode.Refused},
+		{"unchanged from nothing", []Large{LargeUnsaid, LargeUnchanged}, -1, exitcode.Archive},
+	} {
+		var chain []Archive
+		for _, s := range c.says {
+			chain = append(chain, Archive{Large: s})
+		}
+		if got, err := PlanLarge(chain); got != c.want || exitcode.Of(err) != c.err {
+			t.Errorf("%s: %d %v", c.name, got, err)
+		}
+	}
+}
+
+func TestBaseWithLargeObjectsOnly(t *testing.T) {
+	run := func(l *report.LargeObjects) *report.Run {
+		return &report.Run{Engine: "postgres", Format: "native", DumpID: "x", Databases: []report.Database{{Name: "db", LargeObjects: l}}}
+	}
+	b, err := NewBase("m", run(&report.LargeObjects{Count: 1, Fingerprint: "f"}), "postgres")
+	if err != nil || !b.Has("db") || b.LargeObjects("db") == nil || b.LargeObjects("other") != nil {
+		t.Fatalf("%v %v", b, err)
+	}
+	if _, err := NewBase("m", run(&report.LargeObjects{Count: 1}), "postgres"); exitcode.Of(err) != exitcode.Refused {
+		t.Errorf("without a fingerprint: %v", err)
+	}
+	if b, err := NewBase("m", run(&report.LargeObjects{}), "postgres"); err != nil || b.Has("db") || b.LargeObjects("db") != nil {
+		t.Errorf("a base that says they are gone: %v %v", b, err)
+	}
+	if (*Base)(nil).LargeObjects("db") != nil {
+		t.Error("a full dump has a base")
+	}
+}

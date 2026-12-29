@@ -59,6 +59,13 @@ type resultDatabase struct {
 	Name    string        `json:"name"`
 	Tables  []resultTable `json:"tables"`
 	LeftOut []string      `json:"left_out"`
+	// LargeObjects are those the run wrote or loaded, or compared.
+	LargeObjects *resultLarge `json:"large_objects,omitempty"`
+}
+
+type resultLarge struct {
+	Count int64 `json:"count"`
+	Bytes int64 `json:"bytes"`
 }
 
 type result struct {
@@ -145,6 +152,9 @@ func buildResult(args []string, started, finished time.Time, err error) *result 
 			rd := resultDatabase{Name: db.Name, Tables: []resultTable{}, LeftOut: db.LeftOut}
 			if rd.LeftOut == nil {
 				rd.LeftOut = []string{}
+			}
+			if l := db.LargeObjects; l != nil {
+				rd.LargeObjects = &resultLarge{Count: l.Count, Bytes: l.Bytes}
 			}
 			for _, t := range db.Tables {
 				rt := resultTable{Name: t.Name, Bytes: t.Bytes, DurationMS: t.DurationMS, Checksum: t.Checksum}

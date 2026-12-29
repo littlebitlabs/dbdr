@@ -43,6 +43,7 @@ import (
 	"github.com/littlebitlabs/dbdr/internal/formatver"
 	"github.com/littlebitlabs/dbdr/internal/safe"
 	"io"
+	"maps"
 	"slices"
 	"strconv"
 	"strings"
@@ -96,7 +97,14 @@ func (d *Dumper) DumpNative(ctx context.Context, zipPath string, cfg *config.Con
 	}
 	members := entities
 	entities = withoutMembers(entities, true)
-	if len(entities) == 0 && !cfg.Base.Has(cfg.Database) {
+	largeDone := cfg.Resume.LargeObjectsFinished(cfg.Database)
+	var large *largeReader
+	if !largeDone {
+		if large, err = planLarge(ctx, conn, cfg); err != nil {
+			return nil, err
+		}
+	}
+	if len(entities) == 0 && large == nil && !largeDone && !cfg.Base.Has(cfg.Database) {
 		return nil, nil
 	}
 
@@ -105,9 +113,6 @@ func (d *Dumper) DumpNative(ctx context.Context, zipPath string, cfg *config.Con
 		return nil, err
 	}
 
-	if err := reportLargeObjects(ctx, conn, cfg); err != nil {
-		return nil, err
-	}
 	if err := reportMemberRows(ctx, conn, cfg, members); err != nil {
 		return nil, err
 	}
@@ -115,9 +120,12 @@ func (d *Dumper) DumpNative(ctx context.Context, zipPath string, cfg *config.Con
 	if err := cfg.Resume.CheckTables(cfg.Database, shapes(ordered)); err != nil {
 		return nil, err
 	}
+	if err := cfg.Resume.CheckNoneNew(cfg.Database, slices.Sorted(maps.Keys(shapes(ordered)))); err != nil {
+		return nil, err
+	}
 
-	version := nativeVersion(cfg.Database, ordered)
-	if version == formatver.EscapedNames {
+	version, escaped := nativeVersion(cfg.Database, ordered, large != nil || largeDone)
+	if escaped {
 		if err := cfg.Base.TakesEscapedNames(cfg.Database); err != nil {
 			return nil, err
 		}
@@ -205,6 +213,15 @@ func (d *Dumper) DumpNative(ctx context.Context, zipPath string, cfg *config.Con
 		columns.Tables[e.key()] = cols
 		layer = append(layer, held)
 	}
+	// Last, so that no row that was read refers to an object created since.
+	if large != nil {
+		if archive.Whole() {
+			return written, exitcode.Wrap(exitcode.Refused, errors.New("the first large objects of the database were created after its data had been written; delete the --resume file to start from the beginning"))
+		}
+		if err := large.dump(ctx, cfg, archive); err != nil {
+			return written, err
+		}
+	}
 	if err := archive.Layer(cfg, cfg.Database, layer); err != nil {
 		return written, err
 	}
@@ -228,12 +245,19 @@ func (d *Dumper) DumpNative(ctx context.Context, zipPath string, cfg *config.Con
 	return written, archive.Close()
 }
 
-// nativeVersion is the format version of a native archive of these tables.
-func nativeVersion(database string, entities []*entity) int {
-	if tablekey.EscapedDatabase(database) || slices.ContainsFunc(entities, func(e *entity) bool { return e.hasData() && tablekey.EscapedSchema(e.Schema) }) {
-		return formatver.EscapedNames
+// nativeVersion is the format version of a native archive of these tables, and
+// of large objects if there are any. escaped says that a name in it is not as
+// it is in the database.
+func nativeVersion(database string, entities []*entity, large bool) (version int, escaped bool) {
+	version = formatver.Current
+	escaped = tablekey.EscapedDatabase(database) || slices.ContainsFunc(entities, func(e *entity) bool { return e.hasData() && tablekey.EscapedSchema(e.Schema) })
+	if escaped {
+		version = formatver.EscapedNames
 	}
-	return formatver.Current
+	if large {
+		version = formatver.LargeObjects
+	}
+	return version, escaped
 }
 
 // escapedNames has the manifest say that a table's name in it is a key

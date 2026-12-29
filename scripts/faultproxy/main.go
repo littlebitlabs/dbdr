@@ -14,6 +14,8 @@
 //	            client never learns it.
 //	drop-copy   The same for PostgreSQL: the first connection that ends a
 //	            COPY FROM STDIN.
+//	drop-commit The same for the first COMMIT that a client sends on its own,
+//	            after a statement that has created a large object.
 //	cut-mid     The first connection that carries an INSERT: both sides are
 //	            closed once -after request bytes have been passed on. The
 //	            server has stored part of the rows.
@@ -40,19 +42,19 @@ import (
 func main() {
 	listen := flag.Int("listen", 0, "port to listen on (127.0.0.1)")
 	upstream := flag.Int("upstream", 0, "port to forward to (127.0.0.1)")
-	mode := flag.String("mode", "", "drop-reply | drop-copy | cut-mid | http10")
+	mode := flag.String("mode", "", "drop-reply | drop-copy | drop-commit | cut-mid | http10")
 	after := flag.Int64("after", 0, "cut-mid: request bytes to pass on before cutting")
 	flag.Parse()
 
 	switch *mode {
-	case "drop-reply", "drop-copy", "http10":
+	case "drop-reply", "drop-copy", "drop-commit", "http10":
 	case "cut-mid":
 		if *after <= 0 {
 			fmt.Fprintln(os.Stderr, "faultproxy: -mode=cut-mid needs -after")
 			os.Exit(2)
 		}
 	default:
-		fmt.Fprintln(os.Stderr, "faultproxy: -mode must be drop-reply, drop-copy, cut-mid or http10")
+		fmt.Fprintln(os.Stderr, "faultproxy: -mode must be drop-reply, drop-copy, drop-commit, cut-mid or http10")
 		os.Exit(2)
 	}
 	if *listen == 0 || *upstream == 0 {
@@ -81,6 +83,8 @@ type proxy struct {
 	mode     string
 	after    int64
 
+	created atomic.Bool // drop-commit: a large object was created
+
 	mu   sync.Mutex
 	used bool // the one fault of drop-reply / drop-copy / cut-mid has been spent
 }
@@ -94,6 +98,11 @@ func (p *proxy) claim(chunk []byte) bool {
 	case "drop-copy":
 		// The CopyDone message.
 		return bytes.HasSuffix(chunk, []byte{'c', 0, 0, 0, 4}) && p.spend()
+	case "drop-commit":
+		if bytes.Contains(chunk, []byte("lo_from_bytea")) {
+			p.created.Store(true)
+		}
+		return p.created.Load() && bytes.Contains(chunk, []byte("COMMIT\x00")) && p.spend()
 	case "drop-reply", "cut-mid":
 	default:
 		return false
@@ -182,7 +191,7 @@ func (p *proxy) handle(client net.Conn) {
 		for {
 			n, err := server.Read(reply)
 			if n > 0 {
-				if faulty.Load() && (p.mode == "drop-reply" || p.mode == "drop-copy") {
+				if faulty.Load() && (p.mode == "drop-reply" || p.mode == "drop-copy" || p.mode == "drop-commit") {
 					log.Printf("faultproxy: dropped the server's reply")
 					client.Close()
 					server.Close()

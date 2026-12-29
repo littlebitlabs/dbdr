@@ -254,6 +254,14 @@ func (a *Archive) TableDone(ctx context.Context, database, table string, t resum
 	return a.dump.TableDone(ctx, a.kept, database, table, t)
 }
 
+// LargeObjectsDone is TableDone for the large objects of database.
+func (a *Archive) LargeObjectsDone(database string) error {
+	if a.dump == nil {
+		return nil
+	}
+	return a.dump.LargeObjectsDone(a.kept, database)
+}
+
 // Close writes the archive's directory and closes the file.
 func (a *Archive) Close() error {
 	if a.Whole() {

@@ -20,8 +20,6 @@ import (
 type leftOut struct {
 	Kind  string
 	Names []string
-	// Count is how many there are, where naming each would help nobody.
-	Count int
 	// Usual: every database has it, so --strict-schema does not fail on it.
 	Usual bool
 }
@@ -192,21 +190,7 @@ func introspectLeftOut(ctx context.Context, conn *pgx.Conn, keep func(key, plain
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
-	large, err := largeObjects(ctx, conn)
-	return append(out, large...), err
-}
-
-// largeObjects counts the large objects. They are rows, not schema, and
-// no format of dbdr has them, so a dump of the data says so too.
-func largeObjects(ctx context.Context, conn *pgx.Conn) ([]leftOut, error) {
-	var n int
-	if err := conn.QueryRow(ctx, "SELECT count(*) FROM pg_largeobject_metadata").Scan(&n); err != nil {
-		return nil, fmt.Errorf("count large objects: %w", err)
-	}
-	if n == 0 {
-		return nil, nil
-	}
-	return []leftOut{{Kind: "large object", Count: n}}, nil
+	return out, nil
 }
 
 // unreadSequences lists the sequences written without their value.
@@ -233,29 +217,11 @@ func reportLeftOut(cfg *config.Config, what string, items []leftOut) {
 	}
 }
 
-// reportLargeObjects is for a dump of the data alone. With a schema file
-// in the same run, that has the line.
-func reportLargeObjects(ctx context.Context, conn *pgx.Conn, cfg *config.Config) error {
-	if cfg.SchemaOutput != "" && cfg.Format == config.FormatNative {
-		return nil
-	}
-	large, err := largeObjects(ctx, conn)
-	if err != nil || len(large) == 0 {
-		return err
-	}
-	reportLeftOut(cfg, "rows this dump does not hold", large)
-	return nil
-}
-
 // leftOutLines is the report of what is left out, one line per kind,
 // each object by name: "trigger (2): public.orders.audit, public.t.x".
 func leftOutLines(items []leftOut) []string {
 	lines := make([]string, 0, len(items))
 	for _, it := range items {
-		if it.Count > 0 {
-			lines = append(lines, fmt.Sprintf("%s (%d)", it.Kind, it.Count))
-			continue
-		}
 		lines = append(lines, fmt.Sprintf("%s (%d): %s", it.Kind, len(it.Names), strings.Join(it.Names, ", ")))
 	}
 	return lines

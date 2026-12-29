@@ -155,7 +155,7 @@ func (d *Dumper) DumpPortableData(ctx context.Context, outputBase string, cfg *c
 		return nil, err
 	}
 
-	if err := reportLargeObjects(ctx, conn, cfg); err != nil {
+	if err := reportLarge(ctx, conn, cfg); err != nil {
 		return nil, err
 	}
 

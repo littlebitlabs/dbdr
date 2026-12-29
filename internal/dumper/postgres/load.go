@@ -230,8 +230,10 @@ func switchTriggersOn(ctx context.Context, conn *pgx.Conn, trigs []loadTrigger) 
 // CheckRoles reports which of the roles a schema file names cannot be
 // used by a restore: missing are the ones this server does not have,
 // and notMember the owner roles the login could not give an object to
-// (it is neither a superuser nor a member of them). Roles belong to the
-// server, not to a database, so no dump creates them.
+// (it is neither a superuser nor a member of them; from PostgreSQL 16 on a
+// member needs the SET option too, which a login that created the role does
+// not get by that). Roles belong to the server, not to a database, so no
+// dump creates them.
 func (d *Dumper) CheckRoles(ctx context.Context, roles, owners []string) (missing, notMember []string, err error) {
 	conn, err := d.ensureDB(ctx, maintenanceDatabase)
 	if err != nil {
@@ -251,7 +253,8 @@ func (d *Dumper) CheckRoles(ctx context.Context, roles, owners []string) (missin
 		rows, err := conn.Query(ctx, `SELECT r FROM unnest($1::text[]) AS r
 			WHERE EXISTS (SELECT 1 FROM pg_roles WHERE rolname = r)
 			  AND NOT (SELECT rolsuper FROM pg_roles WHERE rolname = current_user)
-			  AND NOT pg_has_role(current_user, r, 'MEMBER')
+			  AND NOT pg_has_role(current_user, r,
+			        CASE WHEN current_setting('server_version_num')::int >= 160000 THEN 'SET' ELSE 'MEMBER' END)
 			ORDER BY 1`, owners)
 		if err != nil {
 			return nil, nil, fmt.Errorf("look up role membership: %w", err)

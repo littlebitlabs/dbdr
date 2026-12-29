@@ -53,6 +53,9 @@ func init() {
 		if fakeResumes {
 			return resumableFake{lastFake}
 		}
+		if fakeHasLarge {
+			return largeFake{lastFake}
+		}
 		return lastFake
 	})
 }
@@ -172,6 +175,15 @@ var (
 	fakeCheckErr      error           // returned by CheckLoad
 	fakeElsewhere     map[string]bool // CheckLoad: not to be loaded if empty
 	fakeAfterErr      error           // returned by the function BeforeLoad hands back
+)
+
+// largeFake is the fake with large objects.
+type largeFake struct{ *fakeDumper }
+
+var (
+	fakeHasLarge  bool
+	fakeTaken     error    // returned by CheckLargeObjects
+	fakeNotMember []string // returned by CheckRoles
 )
 
 // resumableFake is the fake with what --resume needs of a backend.

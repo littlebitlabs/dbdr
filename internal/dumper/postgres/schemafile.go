@@ -413,6 +413,22 @@ func (d *Dumper) dumpSchema(ctx context.Context, w io.Writer, cfg *config.Config
 		fmt.Fprintf(w, "--\n")
 	}
 
+	// Large objects are rows, not schema. With --schema-output the data that
+	// the same run dumps has them, or says that it has not.
+	n, err := countLarge(ctx, conn)
+	if err != nil {
+		return err
+	}
+	if n > 0 {
+		if cfg.SchemaOutput == "" {
+			if err := reportLarge(ctx, conn, cfg); err != nil {
+				return err
+			}
+		}
+		fmt.Fprintf(w, "-- NOT IN THIS FILE, for they are rows: large object (%d). A dump with\n", n)
+		fmt.Fprintf(w, "-- --only=data and --format=native has them.\n--\n")
+	}
+
 	// How the database compares text, for `dbdr restore` to say if the
 	// destination does it another way.
 	fmt.Fprintf(w, "-- dbdr:locale %s\n", safe.Line(c.locale))

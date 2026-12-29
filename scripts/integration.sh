@@ -54,6 +54,7 @@
 #        ch-sql-types pg-dotted-names pg-schema-complete
 #        pg-reported                                   (bug 0026)
 #        pg-extension                                  (bug 0032)
+#        pg-large-objects                              (bug 0033)
 #        pg-not-owner                                  (bugs 0026, 0032)
 #        pg-vector   (needs pgvector in the Postgres image; issue #32)
 #
@@ -110,7 +111,7 @@ CASES=()
 for arg in "$@"; do
   case "$arg" in
     --keep) KEEP=1 ;;
-    -h|--help) sed -n '2,78p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,79p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) CASES+=("$arg") ;;
   esac
 done
@@ -122,7 +123,7 @@ ALL_CASES=(ch-sql ch-native ch-portable-ch ch-portable-pg pg-native pg-portable-
   s3-formats s3-failures resume-dump resume-restore ch-incremental pg-incremental
   portable-missing-file portable-schemas ch-mv-inner ch-mv-target hostile-names
   portable-values pg-not-valid ch-materialized
-  ch-sql-types pg-dotted-names pg-schema-complete pg-reported pg-extension pg-not-owner
+  ch-sql-types pg-dotted-names pg-schema-complete pg-reported pg-extension pg-not-owner pg-large-objects
   ch-view-through ch-view-refresh ch-view-renamed ch-detached ch-engines portable-views portable-again)
 [ ${#CASES[@]} -eq 0 ] && CASES=("${ALL_CASES[@]}")
 for c in "${CASES[@]}"; do
@@ -4546,7 +4547,6 @@ case_pg-reported() {
     rc_is "pg-reported" 4 "$what" dbdr_pg_src -db=it_rep --only=schema --strict-schema -o="$WORK/strict.sql"
     pg_q $IT_NAME-pg-src it_rep "$undo" >/dev/null
   done 3<<'LIST'
-large object (2)|SELECT lo_create(0), lo_create(0)|SELECT lo_unlink(oid) FROM pg_largeobject_metadata
 table in a tablespace (1): public.x in it_ts|ALTER TABLE x SET TABLESPACE it_ts|ALTER TABLE x SET TABLESPACE pg_default
 index in a tablespace (1): public.x_i in it_ts|CREATE INDEX x_i ON x (id) TABLESPACE it_ts|DROP INDEX x_i
 subscription (1): it_sub|CREATE SUBSCRIPTION it_sub CONNECTION 'host=localhost password=sesame' PUBLICATION p WITH (connect = false, slot_name = NONE)|DROP SUBSCRIPTION it_sub
@@ -4565,7 +4565,7 @@ access method (1): it_heap|CREATE ACCESS METHOD it_heap TYPE TABLE HANDLER heap_
 setting of the database (2): search_path for role it_rep_role, work_mem|ALTER DATABASE it_rep SET work_mem = '5MB'; ALTER ROLE it_rep_role IN DATABASE it_rep SET search_path = sesame|ALTER DATABASE it_rep RESET ALL; ALTER ROLE it_rep_role IN DATABASE it_rep RESET ALL
 property of the database (2): connection limit 5, privileges|ALTER DATABASE it_rep CONNECTION LIMIT 5; GRANT CREATE ON DATABASE it_rep TO it_rep_role|ALTER DATABASE it_rep CONNECTION LIMIT -1
 LIST
-  expect_eq "pg-reported (kinds)" 18 "$n"
+  expect_eq "pg-reported (kinds)" 17 "$n"
   pg_q $IT_NAME-pg-src postgres "DROP DATABASE it_rep WITH (FORCE)" >/dev/null; pg_q $IT_NAME-pg-src postgres "CREATE DATABASE it_rep OWNER it_rep_role" >/dev/null
 
   # The owner of the database is named. Every database has one, so that is
@@ -4575,11 +4575,6 @@ LIST
   pg_q $IT_NAME-pg-src it_rep "CREATE TABLE t (id int); CREATE TABLE x (id int) TABLESPACE it_ts; CREATE RULE r AS ON DELETE TO x DO NOTHING; COMMENT ON TABLE x IS 'gone'" >/dev/null
   dbdr_pg_src -db=it_rep --only=schema --strict-schema --exclude-table=x -o="$WORK/rep.sql"
   expect_eq "pg-reported (a table left out)" 0 "$(grep -c "gone\|it_ts\|rule" "$WORK/rep.sql")"
-  # Large objects are rows: a dump of the data alone names them too.
-  pg_q $IT_NAME-pg-src it_rep "SELECT lo_create(0)" >/dev/null
-  local f; for f in native portable; do
-    rc_is "pg-reported ($f data)" 0 "large object (1)" dbdr_pg_src -db=it_rep --only=data -fmt=$f -o="$WORK/rep.$f"
-  done
   pg_done it_rep it_rep_role
   pg_q $IT_NAME-pg-src postgres "DROP TABLESPACE it_ts" >/dev/null
 }
@@ -5408,6 +5403,342 @@ SQL
   pg_done it_own it_own_app it_own_reader it_own_cloud
 }
 
+# Bug 0033: large objects. A row has the number of one and no more, so each
+# must come back with its own number, with the bytes the server gives for it
+# (not what dbdr reads), its owner, privileges and comment.
+lo_sum() { # lo_sum <container> <database> -- as the server has the content
+  pg_q "$1" "$2" "SELECT count(*), coalesce(sum(length(d)), 0), md5(coalesce(string_agg(oid || ' ' || encode(sha256(d), 'hex'), ',' ORDER BY oid), '')) FROM (SELECT oid, lo_get(oid) AS d FROM pg_largeobject_metadata) t"
+}
+lo_meta() { # lo_meta <container> <database> -- owner, privileges, comment
+  pg_q "$1" "$2" "SELECT oid || ' ' || pg_get_userbyid(lomowner) || ' [' || coalesce((SELECT string_agg(CASE WHEN a.grantee = 0 THEN 'public' ELSE quote_ident(pg_get_userbyid(a.grantee)) END || ' ' || a.privilege_type || ' ' || a.is_grantable, ', ' ORDER BY a.grantee = 0, pg_get_userbyid(a.grantee) COLLATE \"C\", a.privilege_type) FROM aclexplode(coalesce(lomacl, acldefault('L', lomowner))) a), '') || '] ' || coalesce(obj_description(oid, 'pg_largeobject'), '-') FROM pg_largeobject_metadata WHERE oid < 100000 OR oid > 2000000000 ORDER BY oid"
+}
+lo_drop_dst() { local d; for d in "$@"; do pg_q $IT_NAME-pg-dst postgres "DROP DATABASE IF EXISTS $d WITH (FORCE)" >/dev/null; done; }
+# lo_flip <zip> <entry> <offset in its content> -- changes one byte of an
+# entry that is stored as it is.
+lo_flip() { python3 - "$@" <<'PY'
+import struct, sys, zipfile
+path, name, at = sys.argv[1], sys.argv[2], int(sys.argv[3])
+i = zipfile.ZipFile(path).getinfo(name)
+assert i.compress_type == zipfile.ZIP_STORED
+f = open(path, "r+b"); f.seek(i.header_offset + 26); n, x = struct.unpack("<HH", f.read(4))
+p = i.header_offset + 30 + n + x + (at if at >= 0 else i.file_size + at); f.seek(p); b = f.read(1); f.seek(p); f.write(bytes([b[0] ^ 1]))
+PY
+}
+# lo_manifest <manifest> <expression on m, its first database's large objects>
+lo_manifest() { python3 -c 'import json, sys; m = json.load(open(sys.argv[1])); l = m["databases"][0].get("large_objects"); print(eval(sys.argv[2]))' "$1" "$2"; }
+# lo_stop <state file> <command...> -- runs a dump and kills it when its state
+# says that the large objects are written and the database is not finished.
+# That is a short moment, so it is tried again.
+lo_stop() { python3 - "$@" <<'PY'
+import glob, json, os, signal, subprocess, sys
+state, cmd = sys.argv[1], sys.argv[2:]
+def read():
+    try: return json.load(open(state))
+    except (FileNotFoundError, ValueError): return {}
+for _ in range(20):
+    for f in glob.glob(state + "*"): os.remove(f)
+    p = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    while p.poll() is None and not read().get("finished_large_objects"): pass
+    if p.poll() is None: p.send_signal(signal.SIGKILL)
+    p.wait(); s = read()
+    if s.get("finished_large_objects") and not s.get("finished_databases"): sys.exit()
+sys.exit("the dump was never caught between its large objects and its end")
+PY
+}
+lo_as() { local r="$1" p="$2"; shift 2; "$WORK/dbdr" -e=postgres -un="$r" -pn="$p" --tls=disable "$@"; }
+lo_restore_as() { local r="$1"; shift; "$WORK/dbdr" restore -e=postgres -un="$r" -pn="$PG_DST" --tls=disable "$@"; }
+
+case_pg-large-objects() {
+  local d="$WORK/lo" k="$WORK/lo-keys" all want meta n dst18 roles="it_lo_app it_lo_reader it_lo_heir it_lo_apart it_lo_all it_lo_maker"
+  rm -rf "$d"; mkdir -p "$d"; enc_keys "$k"
+  pg_done it_lo; pg_done it_lo2; pg_done it_lo3 $roles '"it lo ""x"'
+  pg_fresh it_lo; pg_roles_fresh $roles
+  for n in $IT_NAME-pg-src $IT_NAME-pg-dst; do pg_q $n postgres 'CREATE ROLE "it lo ""x"; GRANT it_lo_app TO it_lo_heir WITH INHERIT TRUE, SET FALSE; GRANT it_lo_app TO it_lo_apart WITH INHERIT FALSE, SET TRUE; GRANT pg_read_all_data TO it_lo_all; ALTER ROLE it_lo_maker CREATEROLE CREATEDB' >/dev/null; done
+  dst18="$(pg_q $IT_NAME-pg-dst postgres "SELECT current_setting('server_version_num')::int >= 180000")"
+  # What a page, a piece of 1 MiB and a transaction can get wrong: no bytes,
+  # fewer than a page, gaps in front, between and as whole pieces, zeros at
+  # the end, exactly a piece, more than a transaction, the highest numbers.
+  pg_load $IT_NAME-pg-src it_lo <<'SQL'
+CREATE TABLE docs (id int PRIMARY KEY, body oid, note text);
+SELECT lo_create(20001);
+SELECT lo_from_bytea(20002, '\x0001020304');
+SELECT lo_from_bytea(20003, '\x0102030405'), lo_put(20003, 5000, 'after a gap');
+SELECT lo_create(20004), lo_put(20004, 3000000, 'x');
+SELECT lo_from_bytea(20005, decode(repeat('00', 2097162), 'hex'));
+SELECT lo_from_bytea(20006, 'x' || decode(repeat('00', 1048580), 'hex'));
+SELECT lo_from_bytea(20007, decode(repeat('ab', 1048576), 'hex'));
+SELECT lo_from_bytea(20008, decode(repeat('cd', 2048), 'hex'));
+SELECT lo_from_bytea(20009, (SELECT string_agg(sha512(g::text::bytea), '' ORDER BY g) FROM generate_series(1, 400000) g));
+SELECT lo_from_bytea(2147483648, 'high'), lo_from_bytea(4294967295, 'highest');
+-- Truncated in the middle of a page.
+SELECT lo_from_bytea(20010, decode(repeat('ef', 10000), 'hex'));
+DO $$ DECLARE f int; BEGIN f := lo_open(20010, 131072 | 262144); PERFORM lo_truncate(f, 5000); PERFORM lo_close(f); END $$;
+SELECT count(lo_from_bytea(100000 + g, sha256(g::text::bytea))) FROM generate_series(1, 2500) g;
+INSERT INTO docs SELECT row_number() OVER (ORDER BY oid), oid FROM pg_largeobject_metadata;
+ALTER LARGE OBJECT 20001 OWNER TO it_lo_app; ALTER LARGE OBJECT 20002 OWNER TO it_lo_app; ALTER LARGE OBJECT 20003 OWNER TO "it lo ""x"; ALTER LARGE OBJECT 20009 OWNER TO it_lo_app; ALTER LARGE OBJECT 4294967295 OWNER TO it_lo_app;
+GRANT SELECT ON LARGE OBJECT 20001 TO PUBLIC; GRANT SELECT, UPDATE ON LARGE OBJECT 20002 TO it_lo_reader WITH GRANT OPTION; GRANT UPDATE ON LARGE OBJECT 20003 TO it_lo_reader;
+GRANT SELECT ON LARGE OBJECT 20009 TO "it lo ""x"; REVOKE ALL ON LARGE OBJECT 20004 FROM postgres; REVOKE UPDATE ON LARGE OBJECT 20005 FROM postgres;
+COMMENT ON LARGE OBJECT 20001 IS 'it''s
+two \ lines'; COMMENT ON LARGE OBJECT 20006 IS 'plain';
+SQL
+  want="$(lo_sum $IT_NAME-pg-src it_lo)"; meta="$(lo_meta $IT_NAME-pg-src it_lo)"
+  local dump=(dbdr_pg_src -db=it_lo --only=data -fmt=native) back=(restore_pg_dst -s="$d/s.sql")
+  "${dump[@]}" --manifest-checksums --schema-output="$d/s.sql" -o="$d/a.zip" --result-json="$d/r.json" 2>"$d/err"
+  expect_eq "pg-large-objects (manifest)" "7 2 2512 False" "$(lo_manifest "$d/a.zip.manifest.json" "m['format_version'], m['manifest_version'], l['count'], 'large object' in str(m['databases'][0].get('left_out'))" | tr -d '(),')"
+  grep -q '"large_objects"' "$d/r.json"; ! grep -q "large object (" "$d/err"
+  "${back[@]}" -d="$d/a.zip"
+  compare "pg-large-objects (content, as the server has it)" "$want" "$(lo_sum $IT_NAME-pg-dst it_lo)"
+  compare "pg-large-objects (owners, privileges, comments)" "$meta" "$(lo_meta $IT_NAME-pg-dst it_lo)"
+  expect_eq "pg-large-objects (every row has its object)" 0 "$(pg_q $IT_NAME-pg-dst it_lo "SELECT count(*) FROM docs WHERE body NOT IN (SELECT oid FROM pg_largeobject_metadata)")"
+  local v=(verify_ "$d/a.zip.manifest.json" -pn="$PG_DST" --tls=disable)
+  rc_is "pg-large-objects (verify)" 0 "ok   large objects of it_lo: 2512 with" "${v[@]}" -un=postgres
+  rc_is "pg-large-objects (verify, a member of pg_read_all_data)" 0 "checksum as recorded" "${v[@]}" -un=it_lo_all
+  pg_q $IT_NAME-pg-dst it_lo "GRANT SELECT ON ALL TABLES IN SCHEMA public TO it_lo_reader" >/dev/null
+  rc_is "pg-large-objects (verify by a login that may not read all)" 7 "large objects of it_lo: not compared: the login may not read" "${v[@]}" -un=it_lo_reader
+  pg_q $IT_NAME-pg-dst it_lo "SELECT lo_put(20005, 2000000, '\\x01')" >/dev/null
+  rc_is "pg-large-objects (verify: one byte changed)" 7 "the content differs" "${v[@]}" -un=postgres
+  if [ -n "${IT_OLD_DBDR:-}" ]; then
+    rc_is "pg-large-objects (an older dbdr restores)" 6 "version" "$IT_OLD_DBDR" restore -e=postgres -un=postgres -pn="$PG_DST" --tls=disable -d="$d/a.zip"
+    rc_is "pg-large-objects (an older dbdr verifies)" 6 "manifest version" "$IT_OLD_DBDR" verify "$d/a.zip.manifest.json" -un=postgres -pn="$PG_DST" --tls=disable
+    rc_is "pg-large-objects (an older dbdr makes an increment)" 1 "manifest version" "$IT_OLD_DBDR" -e=postgres -un=postgres -pn="$PG_SRC" --tls=disable -db=it_lo --only=data -fmt=native --base="$d/a.zip.manifest.json" -o="$d/no.zip"
+  else echo "skip pg-large-objects (an older dbdr, IT_OLD_DBDR): not given"; fi
+
+  # Dropping the tables leaves the objects. What the refusal advises works.
+  pg_q $IT_NAME-pg-dst it_lo "DROP TABLE docs" >/dev/null
+  rc_is "pg-large-objects (a second restore, tables dropped)" 4 "2512 large object(s) with a number that the dump also has: 20001, 20002" "${back[@]}" -d="$d/a.zip"
+  expect_eq "pg-large-objects (nothing was changed)" "0" "$(pg_q $IT_NAME-pg-dst it_lo "SELECT count(*) FROM pg_class WHERE relname = 'docs'")"
+  n=0; while [ -n "$(pg_q $IT_NAME-pg-dst it_lo "SELECT lo_unlink(oid) FROM (SELECT oid FROM pg_largeobject_metadata LIMIT 1000) AS o")" ]; do n=$((n + 1)); done
+  expect_eq "pg-large-objects (lo_unlink in steps)" 3 "$n"
+  pg_q $IT_NAME-pg-dst it_lo "SELECT lo_from_bytea(1234567, 'somebody else''s')" >/dev/null
+  rc_is "pg-large-objects (dry run of a restore)" 0 "no number of a large object" "${back[@]}" -d="$d/a.zip" --dry-run
+  "${back[@]}" -d="$d/a.zip"
+  expect_eq "pg-large-objects (beside others)" 2513 "$(pg_q $IT_NAME-pg-dst it_lo "SELECT count(*) FROM pg_largeobject_metadata")"
+  rc_is "pg-large-objects (dry run, numbers taken)" 4 "2512 large object(s)" restore_pg_dst -d="$d/a.zip" --append --dry-run
+  lo_drop_dst it_lo
+
+  # Who may read. The two ways to read give the same.
+  pg_q $IT_NAME-pg-src it_lo "GRANT SELECT ON docs TO PUBLIC" >/dev/null
+  rc_is "pg-large-objects (a member that does not inherit)" 4 "may not read 2511 of the 2512" lo_as it_lo_apart "$PG_SRC" -db=it_lo --only=data -fmt=native -o="$d/no.zip"
+  rc_is "pg-large-objects (a member that inherits)" 4 "may not read 2508 of the 2512" lo_as it_lo_heir "$PG_SRC" -db=it_lo --only=data -fmt=native -o="$d/no.zip"
+  rc_is "pg-large-objects (dry run)" 4 "may not read 2508 of the 2512" lo_as it_lo_heir "$PG_SRC" -db=it_lo --only=data -fmt=native -o="$d/no.zip" --dry-run
+  [ -z "$(ls "$d"/no.zip* 2>/dev/null)" ] || { echo "FAIL pg-large-objects: a refused dump wrote a file" >&2; return 1; }
+  lo_as it_lo_all "$PG_SRC" -db=it_lo --only=data -fmt=native --manifest-checksums -o="$d/all.zip"
+  pg_q $IT_NAME-pg-src it_lo "DO \$\$ DECLARE o oid; BEGIN FOR o IN SELECT oid FROM pg_largeobject_metadata LOOP EXECUTE 'GRANT SELECT ON LARGE OBJECT ' || o || ' TO it_lo_heir'; END LOOP; END \$\$" >/dev/null
+  lo_as it_lo_heir "$PG_SRC" -db=it_lo --only=data -fmt=native --manifest-checksums -o="$d/heir.zip"
+  for n in all heir; do expect_eq "pg-large-objects (checksum, read as $n)" "$(lo_manifest "$d/a.zip.manifest.json" "l['checksum'], l['bytes']")" "$(lo_manifest "$d/$n.zip.manifest.json" "l['checksum'], l['bytes']")"; done
+  pg_q $IT_NAME-pg-src it_lo "DO \$\$ DECLARE o oid; BEGIN FOR o IN SELECT oid FROM pg_largeobject_metadata LOOP EXECUTE 'REVOKE SELECT ON LARGE OBJECT ' || o || ' FROM it_lo_heir'; END LOOP; END \$\$" >/dev/null
+  pg_q $IT_NAME-pg-src postgres "ALTER DATABASE it_lo SET lo_compat_privileges = on" >/dev/null
+  lo_as it_lo_reader "$PG_SRC" -db=it_lo --only=data -fmt=native --manifest-checksums -o="$d/compat.zip"
+  expect_eq "pg-large-objects (lo_compat_privileges)" "$(lo_manifest "$d/a.zip.manifest.json" "l['checksum']")" "$(lo_manifest "$d/compat.zip.manifest.json" "l['checksum']")"
+  pg_q $IT_NAME-pg-src postgres "ALTER DATABASE it_lo RESET lo_compat_privileges" >/dev/null
+  echo "ok   pg-large-objects (every way to read gives the same)"
+
+  # Who may create: a member without the SET option may not, whatever it
+  # inherits, and a role that made another is such a member.
+  pg_load $IT_NAME-pg-src it_lo <<'SQL'
+CREATE TABLE one (id int); INSERT INTO one VALUES (1);
+SQL
+  pg_fresh it_lo2; pg_q $IT_NAME-pg-src it_lo2 "SELECT lo_from_bytea(30001, 'app''s'); ALTER LARGE OBJECT 30001 OWNER TO it_lo_app; REVOKE ALL ON LARGE OBJECT 30001 FROM it_lo_app; GRANT SELECT ON LARGE OBJECT 30001 TO it_lo_reader; COMMENT ON LARGE OBJECT 30001 IS 'c'" >/dev/null
+  dbdr_pg_src -db=it_lo2 --only=data -fmt=native -o="$d/two.zip"
+  pg_q $IT_NAME-pg-dst postgres "CREATE DATABASE it_lo2" >/dev/null
+  rc_is "pg-large-objects (restore by a member without SET)" 4 "it_lo_app" lo_restore_as it_lo_heir -d="$d/two.zip"
+  lo_restore_as it_lo_apart -d="$d/two.zip"
+  expect_eq "pg-large-objects (restore by a member that does not inherit)" "$(lo_meta $IT_NAME-pg-src it_lo2)" "$(lo_meta $IT_NAME-pg-dst it_lo2)"
+  lo_drop_dst it_lo2; pg_q $IT_NAME-pg-dst postgres "CREATE DATABASE it_lo2" >/dev/null
+  pg_q $IT_NAME-pg-dst postgres "DROP ROLE it_lo_app" >/dev/null
+  rc_is "pg-large-objects (the owner is no role of the server)" 4 "it_lo_app" restore_pg_dst -d="$d/two.zip"
+  docker exec $IT_NAME-pg-dst psql -X -v ON_ERROR_STOP=1 -U it_lo_maker -d it_lo2 -Atc "CREATE ROLE it_lo_app LOGIN" >/dev/null
+  rc_is "pg-large-objects (restore by a CREATEROLE login that made the owner)" 4 "it_lo_app" lo_restore_as it_lo_maker -d="$d/two.zip"
+  expect_eq "pg-large-objects (none is there)" 0 "$(pg_q $IT_NAME-pg-dst it_lo2 "SELECT count(*) FROM pg_largeobject_metadata")"
+  lo_restore_as it_lo_maker -d="$d/two.zip" --no-owner
+  expect_eq "pg-large-objects (--no-owner)" "30001 it_lo_maker [it_lo_maker SELECT false, it_lo_maker UPDATE false, it_lo_reader SELECT false] c" "$(lo_meta $IT_NAME-pg-dst it_lo2)"
+  pg_q $IT_NAME-pg-dst it_lo2 "SELECT lo_unlink(30001)" >/dev/null
+  lo_restore_as it_lo_maker -d="$d/two.zip" --no-owner --no-privileges
+  expect_eq "pg-large-objects (--no-owner --no-privileges)" "30001 it_lo_maker [it_lo_maker SELECT false, it_lo_maker UPDATE false] c" "$(lo_meta $IT_NAME-pg-dst it_lo2)"
+  lo_drop_dst it_lo2
+  echo "ok   pg-large-objects (restores by logins that are no superuser)"
+
+  # Default privileges for large objects (PostgreSQL 18), those of the
+  # owner itself among them, do not show in what is restored.
+  if [ $dst18 = t ]; then
+    pg_q $IT_NAME-pg-dst postgres "CREATE DATABASE it_lo" >/dev/null
+    pg_q $IT_NAME-pg-dst it_lo "ALTER DEFAULT PRIVILEGES FOR ROLE it_lo_app GRANT ALL ON LARGE OBJECTS TO it_lo_reader, PUBLIC; ALTER DEFAULT PRIVILEGES FOR ROLE it_lo_app REVOKE ALL ON LARGE OBJECTS FROM it_lo_app; ALTER DEFAULT PRIVILEGES FOR ROLE postgres GRANT SELECT ON LARGE OBJECTS TO it_lo_reader" >/dev/null
+    restore_pg_dst -s="$d/s.sql" -d="$d/a.zip" 2>"$d/err" || { cat "$d/err" >&2; return 1; }
+    compare "pg-large-objects (default privileges, content)" "$want" "$(lo_sum $IT_NAME-pg-dst it_lo)"
+    compare "pg-large-objects (default privileges, privileges)" "$meta" "$(lo_meta $IT_NAME-pg-dst it_lo)"
+    lo_drop_dst it_lo
+  else echo "skip pg-large-objects (default privileges for large objects): PostgreSQL 18 has them"; fi
+
+  # What is left out is named, everywhere.
+  rc_is "pg-large-objects (--include-table)" 0 "large object (2512): not with --include-table, unless --large-objects=all" "${dump[@]}" --include-table=docs -o="$d/t.zip"
+  expect_eq "pg-large-objects (left out, manifest)" "None True" "$(lo_manifest "$d/t.zip.manifest.json" "str(l) + ' ' + str('large object (2512)' in str(m['databases'][0]['left_out']))")"
+  rc_is "pg-large-objects (restore names what the dump left out)" 0 "large object (2512)" restore_pg_dst -s="$d/s.sql" -d="$d/t.zip"; lo_drop_dst it_lo
+  rc_is "pg-large-objects (--large-objects=none)" 0 "large object (2512) (--large-objects=none)" "${dump[@]}" --large-objects=none -o="$d/t.zip"
+  rc_is "pg-large-objects (portable)" 0 "large object (2512): --format=native" dbdr_pg_src -db=it_lo --only=data -fmt=portable -o="$d/p.dbdata"
+  rc_is "pg-large-objects (schema alone, --strict-schema)" 0 "large object (2512): rows" dbdr_pg_src -db=it_lo --only=schema --strict-schema -o="$d/only.sql"
+  grep -q "they are rows: large object (2512)" "$d/only.sql"
+  rc_is "pg-large-objects (dry run)" 0 "may read all 2512" "${dump[@]}" -o="$d/t2.zip" --dry-run
+  rc_is "pg-large-objects (dry run, portable)" 0 "large object (2512)" dbdr_pg_src -db=it_lo --only=data -fmt=portable -o="$d/p2.dbdata" --dry-run
+  rc_is "pg-large-objects (restore without them)" 0 "2512 large object(s) of database" "${back[@]}" -d="$d/a.zip" --large-objects=none
+  expect_eq "pg-large-objects (none loaded)" 0 "$(pg_q $IT_NAME-pg-dst it_lo "SELECT count(*) FROM pg_largeobject_metadata")"
+  lo_drop_dst it_lo
+
+  # A database without a table; and several, one of them with objects.
+  pg_q $IT_NAME-pg-dst postgres "CREATE DATABASE it_lo2" >/dev/null
+  restore_pg_dst -d="$d/two.zip"
+  compare "pg-large-objects (no tables)" "$(lo_sum $IT_NAME-pg-src it_lo2)" "$(lo_sum $IT_NAME-pg-dst it_lo2)"
+  lo_drop_dst it_lo2; pg_q $IT_NAME-pg-dst postgres "CREATE DATABASE it_lo2" >/dev/null
+  rc_is "pg-large-objects (no tables, portable)" 0 "large object (1)" dbdr_pg_src -db=it_lo2 --only=data -fmt=portable -o="$d/p3.dbdata"
+  rc_is "pg-large-objects (no tables, left out)" 0 "large object (1)" dbdr_pg_src -db=it_lo2 --only=data -fmt=native --large-objects=none -o="$d/n3.zip"
+  pg_fresh it_lo3; pg_q $IT_NAME-pg-src it_lo3 "CREATE TABLE t (id int); INSERT INTO t VALUES (1)" >/dev/null
+  dbdr_pg_src -db=it_lo2,it_lo3 --only=data -fmt=native --schema-output="$d/m.sql" -o="$d/m.zip"
+  lo_drop_dst it_lo2; for n in it_lo2 it_lo3; do restore_pg_dst -s="$d/m_$n.sql" -d="$d/m_$n.zip"; done
+  compare "pg-large-objects (two databases)" "$(lo_sum $IT_NAME-pg-src it_lo2)" "$(lo_sum $IT_NAME-pg-dst it_lo2)"
+  expect_eq "pg-large-objects (two databases, the other)" "0 1 1" "$(pg_q $IT_NAME-pg-dst it_lo3 "SELECT (SELECT count(*) FROM pg_largeobject_metadata) || ' ' || (SELECT count(*) FROM t)") $(python3 -c 'import json, sys, zipfile; print(json.loads(zipfile.ZipFile(sys.argv[1]).comment)["format_version"])' "$d/m_it_lo3.zip")"
+  lo_drop_dst it_lo2 it_lo3
+
+  # Encrypted: no checksum of the content is to be read in the manifest.
+  "${dump[@]}" --manifest-checksums --compress=zip --encrypt-to="$k/pub/backup.pub" -o="$d/e.zip" --schema-output="$d/e.sql"
+  expect_eq "pg-large-objects (encrypted: what the manifest says)" "bytes count" "$(lo_manifest "$d/e.zip.manifest.json" "' '.join(sorted(l))")"
+  restore_pg_dst -s="$d/e.sql.enc" -d="$d/e.zip.enc" --decrypt-key="$k/backup.key"
+  compare "pg-large-objects (encrypted, compressed)" "$want" "$(lo_sum $IT_NAME-pg-dst it_lo)"
+  rc_is "pg-large-objects (encrypted, verify)" 0 "2512 with" verify_ "$d/e.zip.manifest.json" --decrypt-key="$k/backup.key" -un=postgres -pn="$PG_DST" --tls=disable
+  lo_drop_dst it_lo
+
+  # A byte that changed on disk, in the last object. All that was loaded
+  # before its transaction is there, and going on finds it again.
+  local st="$WORK/res.state"; rm -f "$st"*
+  cp "$d/a.zip" "$d/bad.zip"; lo_flip "$d/bad.zip" it_lo/largeobjects.data -5
+  rc_is "pg-large-objects (a flipped byte)" 6 "checksum" "${back[@]}" -d="$d/bad.zip" --resume="$st"
+  expect_eq "pg-large-objects (a flipped byte: the last one is not there)" 0 "$(pg_q $IT_NAME-pg-dst it_lo "SELECT count(*) FROM pg_largeobject_metadata WHERE oid = 4294967295")"
+  rc_is "pg-large-objects (a flipped byte, on resume)" 6 "checksum" "${back[@]}" -d="$d/bad.zip" --resume="$st"
+  lo_drop_dst it_lo; rm -f "$st"*
+
+  # A short statement_timeout of the database, with reads that take longer.
+  pg_q $IT_NAME-pg-src postgres "ALTER DATABASE it_lo SET statement_timeout = '700ms'" >/dev/null
+  "${dump[@]}" --max-rate=15MB -o="$d/slow.zip"
+  pg_q $IT_NAME-pg-src postgres "ALTER DATABASE it_lo RESET statement_timeout" >/dev/null
+  pg_q $IT_NAME-pg-dst postgres "CREATE DATABASE it_lo" >/dev/null; pg_q $IT_NAME-pg-dst postgres "ALTER DATABASE it_lo SET statement_timeout = '700ms'" >/dev/null
+  restore_pg_dst -d="$d/slow.zip" --exclude-table=docs,one
+  compare "pg-large-objects (a short statement_timeout)" "$want" "$(lo_sum $IT_NAME-pg-dst it_lo)"
+  lo_drop_dst it_lo
+
+  # The reply to a COMMIT is lost: the server is asked, and nothing is loaded
+  # twice or left out.
+  start_proxy "$PG_DST" drop-commit
+  "$WORK/dbdr" restore -e=postgres -un=postgres -pn="$PROXY" --tls=disable -s="$d/s.sql" -d="$d/a.zip" 2>"$d/err" || { cat "$d/err" >&2; return 1; }
+  stop_proxy; grep -q "the connection was lost" "$d/err" || { echo "FAIL pg-large-objects: no COMMIT was cut" >&2; cat "$d/err" "$WORK/faultproxy.log" >&2; return 1; }
+  compare "pg-large-objects (the reply to a COMMIT is lost)" "$want" "$(lo_sum $IT_NAME-pg-dst it_lo)"
+  lo_drop_dst it_lo
+
+  # Increments.
+  local inc=(dbdr_pg_src --only=data -fmt=native) base="$d/f.zip.manifest.json"
+  "${dump[@]}" --manifest-checksums -o="$d/f.zip"
+  rc_is "pg-large-objects (an increment without them)" 4 "add --large-objects=all, or take a full dump" "${inc[@]}" -db=it_lo --base="$base" --large-objects=none -o="$d/no.zip"
+  "${inc[@]}" -db=it_lo --base="$base" -o="$d/i1.zip" --schema-output="$d/i1.sql"
+  expect_eq "pg-large-objects (increment, unchanged)" "none 2512" "$(lo_manifest "$d/i1.zip.manifest.json" "l['held'] + ' ' + str(l['count'])")"
+  inc_size "$d/i1.zip" "$d/f.zip" "pg-large-objects (increment, unchanged)"
+  restore_pg_dst -s="$d/i1.sql" -d="$d/f.zip" --increment="$d/i1.zip"
+  compare "pg-large-objects (increment, unchanged)" "$want" "$(lo_sum $IT_NAME-pg-dst it_lo)"; lo_drop_dst it_lo
+  pg_q $IT_NAME-pg-src it_lo "SELECT lo_unlink(20008); COMMENT ON LARGE OBJECT 20006 IS 'other'" >/dev/null
+  "${inc[@]}" -db=it_lo --base="$d/i1.zip.manifest.json" -o="$d/i2.zip"
+  restore_pg_dst -s="$d/i1.sql" -d="$d/f.zip" --increment="$d/i1.zip" --increment="$d/i2.zip"
+  compare "pg-large-objects (increment, changed)" "$(lo_sum $IT_NAME-pg-src it_lo; lo_meta $IT_NAME-pg-src it_lo)" "$(lo_sum $IT_NAME-pg-dst it_lo; lo_meta $IT_NAME-pg-dst it_lo)"
+  rc_is "pg-large-objects (increment, verify)" 0 "2511 with" verify_ "$d/i2.zip.manifest.json" -un=postgres -pn="$PG_DST" --tls=disable; lo_drop_dst it_lo
+  pg_q $IT_NAME-pg-src it_lo "COMMENT ON LARGE OBJECT 20006 IS 'only this'" >/dev/null
+  "${inc[@]}" -db=it_lo --base="$d/i2.zip.manifest.json" -o="$d/i3.zip"
+  expect_eq "pg-large-objects (increment, a comment changed)" "True" "$(lo_manifest "$d/i3.zip.manifest.json" "l.get('held') != 'none'")"
+  # Only objects in the base, and then none.
+  "${inc[@]}" -db=it_lo2 --manifest-checksums -o="$d/b.zip"
+  pg_q $IT_NAME-pg-src it_lo2 "SELECT lo_unlink(30001); CREATE TABLE late (id int)" >/dev/null
+  "${inc[@]}" -db=it_lo2 --base="$d/b.zip.manifest.json" -o="$d/b1.zip" --schema-output="$d/b1.sql"
+  expect_eq "pg-large-objects (increment, all gone)" 0 "$(lo_manifest "$d/b1.zip.manifest.json" "l['count']")"
+  restore_pg_dst -s="$d/b1.sql" -d="$d/b.zip" --increment="$d/b1.zip"
+  expect_eq "pg-large-objects (increment, all gone, restored)" 0 "$(pg_q $IT_NAME-pg-dst it_lo2 "SELECT count(*) FROM pg_largeobject_metadata")"; lo_drop_dst it_lo2
+  echo "ok   pg-large-objects (increments)"
+
+  # Interrupted. The dump: while large objects are read, and after they are
+  # written. The restore: before, in and after a transaction.
+  pg_load $IT_NAME-pg-src it_lo <<'SQL'
+DROP TABLE one; CREATE TABLE wide (id int, v text); INSERT INTO wide SELECT g, repeat(md5(g::text), 30) FROM generate_series(1, 20000) g;
+SELECT count(lo_from_bytea(200000 + g, (SELECT string_agg(sha512((g * 100000 + i)::text::bytea), '') FROM generate_series(1, 16000) i))) FROM generate_series(1, 40) g;
+SQL
+  want="$(lo_sum $IT_NAME-pg-src it_lo)"; meta="$(lo_meta $IT_NAME-pg-src it_lo)"
+  local cmd=("$WORK/dbdr" -e=postgres -un=postgres -pn="$PG_SRC" --tls=disable -db=it_lo --only=data -fmt=native --resume="$st" -o="$d/k.zip" --schema-output="$d/k.sql")
+  res_kill "pg-large-objects (dump killed in the large objects)" KILL "$st" "len(s['finished_tables']) == 2" "${cmd[@]}" --max-rate=15MB
+  rc_is "pg-large-objects (going on with another --large-objects)" 4 "started differently" "${cmd[@]}" --large-objects=none
+  "${cmd[@]}" 2>"$d/err" || { cat "$d/err" >&2; return 1; }
+  # A table that is new, though the large objects are written already.
+  pg_q $IT_NAME-pg-src it_lo3 "SELECT lo_from_bytea(5, 'five')" >/dev/null
+  local late=("$WORK/dbdr" -e=postgres -un=postgres -pn="$PG_SRC" --tls=disable -db=it_lo3 --only=data -fmt=native --resume="$st" -o="$d/l.zip")
+  lo_stop "$st" "${late[@]}"
+  pg_q $IT_NAME-pg-src it_lo3 "CREATE TABLE since (id int, body oid)" >/dev/null
+  rc_is "pg-large-objects (a table created before the resume)" 4 "since was created since" "${late[@]}"
+  pg_q $IT_NAME-pg-src it_lo3 "DROP TABLE since" >/dev/null
+  "${late[@]}"; pg_q $IT_NAME-pg-dst it_lo3 "DROP TABLE t" >/dev/null 2>&1 || pg_q $IT_NAME-pg-dst postgres "CREATE DATABASE it_lo3" >/dev/null
+  pg_q $IT_NAME-pg-dst it_lo3 "CREATE TABLE t (id int)" >/dev/null; restore_pg_dst -d="$d/l.zip"
+  compare "pg-large-objects (a dump killed after the large objects)" "$(lo_sum $IT_NAME-pg-src it_lo3)" "$(lo_sum $IT_NAME-pg-dst it_lo3)"
+  local load=("$WORK/dbdr" restore -e=postgres -un=postgres -pn="$PG_DST" --tls=disable -s="$d/k.sql" -d="$d/k.zip" --resume="$st")
+  "${load[@]}"
+  compare "pg-large-objects (a dump killed in the large objects)" "$want" "$(lo_sum $IT_NAME-pg-dst it_lo)"
+  lo_drop_dst it_lo
+
+  res_kill "pg-large-objects (restore killed in the tables)" KILL "$st" "'current' in s or len(s['finished_tables']) > 0" "${load[@]}" --max-rate=15MB
+  res_kill "pg-large-objects (restore killed in the large objects)" KILL "$st" "len(s.get('large_objects', {})) > 0" "${load[@]}" --max-rate=15MB
+  rc_is "pg-large-objects (restore going on with another --large-objects)" 4 "started differently" "${load[@]}" --large-objects=none
+  "${load[@]}"
+  compare "pg-large-objects (a restore killed twice)" "$want" "$(lo_sum $IT_NAME-pg-dst it_lo)"
+  compare "pg-large-objects (a restore killed twice, owners, privileges, comments)" "$meta" "$(lo_meta $IT_NAME-pg-dst it_lo)"
+  lo_drop_dst it_lo
+
+  # A number that something else takes between the check and the load, with
+  # an object of the same size: it is not ours, now or when going on.
+  "${load[@]}" --max-rate=15MB >"$WORK/res.log" 2>&1 & local pid=$! rc=0
+  while [ "$(res_state "$st" "'current' in s or len(s['finished_tables']) > 0")" != True ]; do kill -0 $pid || { cat "$WORK/res.log" >&2; return 1; }; sleep 0.05; done
+  pg_q $IT_NAME-pg-dst it_lo "SELECT lo_from_bytea(20003, decode(repeat('77', 5011), 'hex'))" >/dev/null
+  wait $pid || rc=$?
+  expect_eq "pg-large-objects (taken after the check: exit status)" 4 $rc
+  grep -q "was created here while the restore ran" "$WORK/res.log"
+  rc_is "pg-large-objects (taken after the check, on resume)" 4 "1 large object(s) with a number that the dump also has: 20003" "${load[@]}"
+  expect_eq "pg-large-objects (taken after the check: it is as it was)" t "$(pg_q $IT_NAME-pg-dst it_lo "SELECT lo_get(20003) = decode(repeat('77', 5011), 'hex')")"
+  pg_q $IT_NAME-pg-dst it_lo "SELECT lo_unlink(20003)" >/dev/null
+  "${load[@]}"
+  compare "pg-large-objects (after it was removed)" "$want" "$(lo_sum $IT_NAME-pg-dst it_lo)"
+  lo_drop_dst it_lo
+  # Something else removes one that was loaded.
+  res_kill "pg-large-objects (restore killed)" KILL "$st" "any(l['last_oid'] > 0 for l in s.get('large_objects', {}).values())" "${load[@]}" --max-rate=15MB
+  pg_q $IT_NAME-pg-dst it_lo "SELECT lo_unlink(20002)" >/dev/null
+  rc_is "pg-large-objects (a loaded one was removed)" 4 "are no longer there" "${load[@]}"
+  rm -f "$st"*; lo_drop_dst it_lo
+
+  # Others change and remove objects while the dump runs: it is of one moment.
+  dbdr_pg_src -db=it_lo --only=data -fmt=native --max-rate=15MB -o="$d/one.zip" 2>"$d/err" & pid=$!
+  while ! grep -q "(native)" "$d/err" 2>/dev/null; do kill -0 $pid; sleep 0.05; done; sleep 1
+  pg_q $IT_NAME-pg-src it_lo "SELECT lo_put(200040, 5, 'changed'), lo_unlink(4294967295), lo_unlink(200039); COMMENT ON LARGE OBJECT 200038 IS 'new'; SELECT lo_from_bytea(6, 'new')" >/dev/null
+  kill -0 $pid || { echo "FAIL pg-large-objects: the dump ended before the changes" >&2; return 1; }
+  wait $pid
+  restore_pg_dst -s="$d/k.sql" -d="$d/one.zip"
+  compare "pg-large-objects (changed while the dump ran)" "$want" "$(lo_sum $IT_NAME-pg-dst it_lo)"
+  compare "pg-large-objects (changed while the dump ran, owners, privileges, comments)" "$meta" "$(lo_meta $IT_NAME-pg-dst it_lo)"
+  lo_drop_dst it_lo; pg_done it_lo2
+
+  # Many with an owner, privileges and a comment, which take locks; and one
+  # that is much larger than the memory of dbdr may be.
+  pg_fresh it_lo2
+  pg_q $IT_NAME-pg-src it_lo2 "SELECT count(lo_from_bytea(50000 + g, g::text::bytea)) FROM generate_series(1, 20000) g" >/dev/null
+  for n in 0 1 2 3 4 5 6 7 8 9; do pg_q $IT_NAME-pg-src it_lo2 "DO \$\$ DECLARE o int; BEGIN FOR o IN SELECT 50001 + $n * 2000 + g FROM generate_series(0, 1999) g LOOP EXECUTE format('COMMENT ON LARGE OBJECT %s IS ''c %s''; GRANT SELECT ON LARGE OBJECT %s TO it_lo_reader; ALTER LARGE OBJECT %s OWNER TO it_lo_app', o, o, o, o); END LOOP; END \$\$" >/dev/null; done
+  pg_q $IT_NAME-pg-src it_lo2 "SELECT lo_create(8); INSERT INTO pg_largeobject SELECT 8, g, decode(repeat(lpad(to_hex(g % 65536), 4, '0'), 1024), 'hex') FROM generate_series(0, 204799) g" >/dev/null
+  pg_q $IT_NAME-pg-dst postgres "CREATE DATABASE it_lo2" >/dev/null
+  local up down
+  up="$(peak_mib "$WORK/dbdr" -e=postgres -un=postgres -pn="$PG_SRC" --tls=disable -db=it_lo2 --only=data -fmt=native --manifest-checksums -o="$d/big.zip")"
+  down="$(peak_mib "$WORK/dbdr" restore -e=postgres -un=postgres -pn="$PG_DST" --tls=disable -d="$d/big.zip")"
+  [ "$up" -lt 120 ] && [ "$down" -lt 120 ] || { echo "FAIL pg-large-objects: 400 MiB took $up MiB of memory to dump and $down MiB to load" >&2; return 1; }
+  expect_eq "pg-large-objects (many, and a large one)" "$(lo_sum $IT_NAME-pg-src it_lo2)" "$(lo_sum $IT_NAME-pg-dst it_lo2)"
+  expect_eq "pg-large-objects (many: owners, privileges, comments)" "$(lo_meta $IT_NAME-pg-src it_lo2 | md5sum)" "$(lo_meta $IT_NAME-pg-dst it_lo2 | md5sum)"
+  echo "ok   pg-large-objects (20,000 with owner, privileges and comment, and one of 400 MiB, in $up and $down MiB of memory)"
+  pg_done it_lo; pg_done it_lo2; pg_done it_lo3 $roles '"it lo ""x"'
+}
+
 # ---------------------------------------------------------------- main
 
 build_dbdr
@@ -5430,7 +5761,7 @@ for c in "${CASES[@]}"; do
   stop_proxy
   if [ $rc -eq 0 ]; then PASSED+=("$c"); else FAILED+=("$c")
     # A case can stop on a command whose output went to a file.
-    l="$(ls -t "$WORK"/v?/*.log 2>/dev/null | head -1)"; [ -z "$l" ] || { echo "the last output in ${l##*/}:"; tail -5 "$l"; } >&2; fi
+    l="$(ls -t "$WORK"/v?/*.log 2>/dev/null | head -1 || true)"; [ -z "$l" ] || { echo "the last output in ${l##*/}:"; tail -5 "$l"; } >&2; fi
 done
 
 echo

@@ -170,14 +170,15 @@ func TestLocaleNote(t *testing.T) {
 	}
 }
 
-func TestLeftOutCountAndUsual(t *testing.T) {
-	items := []leftOut{{Kind: "owner of the database", Names: []string{"app"}, Usual: true}, {Kind: "large object", Count: 3}}
-	if got := leftOutLines(items); !reflect.DeepEqual(got, []string{"owner of the database (1): app", "large object (3)"}) {
+func TestLeftOutUsual(t *testing.T) {
+	items := []leftOut{{Kind: "owner of the database", Names: []string{"app"}, Usual: true}}
+	if got := leftOutLines(items); !reflect.DeepEqual(got, []string{"owner of the database (1): app"}) {
 		t.Errorf("got %q", got)
 	}
-	if err := leftOutError("shop", items[:1]); err != nil {
+	if err := leftOutError("shop", items); err != nil {
 		t.Errorf("every database has an owner: %v", err)
 	}
+	items = append(items, leftOut{Kind: "event trigger", Names: []string{"audit"}})
 	if err := leftOutError("shop", items); err == nil || strings.Contains(err.Error(), "owner") {
 		t.Errorf("got %v", err)
 	}

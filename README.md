@@ -123,6 +123,7 @@ need to touch them):
 | `--dry-run` | Connect, write nothing, and report whether the dump could run -- see [Dry run](#dry-run---dry-run). Also on `restore` |
 | `--result-json` | Write one JSON result of the run to this file (`-` for stdout) -- see [Result JSON and exit status](#result-json-and-exit-status). Also on `restore`, `verify` and `list-databases` |
 | `--include-table`, `--exclude-table` | Dump only, or leave out, the tables whose name matches a shell pattern; also on `restore` -- see [Choosing tables](#choosing-tables---include-table-and---exclude-table) |
+| `--large-objects` | Postgres with `--format=native`: `all` or `none` of the database's large objects; also on `restore` -- see [Large objects (Postgres)](#large-objects-postgres) |
 | `--strict-schema` | Postgres: fail, before writing anything, if the database has objects a schema dump leaves out (see [Known limitations](#known-limitations)); by default they are listed by name and the dump goes on |
 | `--password-file` | Read the password from this file; see **Password** above |
 | `--split-insert-size` | Rows per multi-row `INSERT` statement; unset (or `0`) means single-row `INSERT`s, any positive value groups that many rows per statement |
@@ -390,6 +391,10 @@ dbdr restore -un=loader -d=shop.zip --include-table=orders
   view's target can be loaded from the archive afterwards without being
   doubled. The same goes for a view that reads `orders` and writes to
   another database.
+- **Large objects.** PostgreSQL does not record which table one belongs to.
+  With `--include-table` they are therefore left out, on a dump and on a
+  restore, and the run says so; `--large-objects=all` takes them all. With
+  `--exclude-table` alone they are kept. `pg_dump` does the same.
 
 ## The manifest and `dbdr verify`
 
@@ -446,6 +451,11 @@ of a portable dump reads it to notice a file that is missing.
   object a schema dump does not write (see Known limitations), and on
   ClickHouse what is
   [detached, or in a table that cannot be read](#what-a-clickhouse-dump-leaves-out).
+- **`large_objects`**, on a Postgres database that has any, is their `count` and
+  `bytes`, and with `--manifest-checksums` a `checksum` of every number, size and
+  content, which dbdr computes while it reads them. A manifest that has this has
+  `manifest_version` 2, so that a dbdr before v0.25.1 refuses it and does not
+  call the dump verified without looking at them.
 - **`extension_rows`** is on a Postgres table that an extension makes: the
   condition by which the extension says which rows are yours, empty for all
   of them. `rows` and `checksum` are of those rows.
@@ -480,6 +490,12 @@ is of the same engine, the recorded checksum. `--database` names the
 database if it was restored under another name. A count the manifest
 marks as not exact is reported as a note when it differs, and as a
 failure with `--strict`.
+
+Of Postgres large objects the number and the total size are compared, and with
+a recorded checksum every number and all content, for which `verify` reads them
+all. If the login may not read every one of them, the line is a `FAIL` that says
+`not compared`. Owners, privileges and comments are not compared, neither of
+tables nor of large objects.
 
 `verify` prints one line per file set and per table (`ok`, `FAIL` or
 `note`) and exits 0 only if nothing differs; a difference exits 7.
@@ -533,7 +549,8 @@ dbdr: dry run: 1 check(s) failed; no file was written
 | `grants` | Postgres: `SELECT` on every selected table, `USAGE` on its schema, and no row-level security policy that would filter the login's rows. Sequences it may not read are a note of their own. ClickHouse: `SELECT` on every table the login can see | Postgres: may create the database if it is not there, `CREATE` on it if a schema is applied, `INSERT` on the tables to load, and ownership of those that have triggers to switch off. ClickHouse: `CREATE DATABASE`, `CREATE TABLE` and `INSERT` on the database, as the run needs |
 | `tables` | fails when `--require-table`, `--include-table` or `--exclude-table` would refuse the dump | |
 | `disk` | the selected tables' size on the server against the free space where the output would go, plus the largest spool file of a native dump | ClickHouse: the uncompressed size to load against the server's free disk. PostgreSQL does not tell a client its free disk, so the line is a note |
-| `roles` | | Postgres: the server has every role the schema file names, and the login may make its owner roles an owner |
+| `large objects` | Postgres: the login may read every one, and how many there are; or that they are not in the dump | Postgres: no number of one in the dump is taken in the database |
+| `roles` | | Postgres: the server has every role the schema file and the large objects name, and the login may make its owner roles an owner |
 | `empty` | | every table to be loaded is empty, native or portable; with `--append`, tables that hold rows are a note |
 | `encrypt`, `decrypt` | the public keys load; their ids | every encrypted file opens with the key and is authentic from start to end (if not, the run ends with exit status 6 before it connects) |
 
@@ -715,7 +732,9 @@ no sections and is applied whole before the rows, as it was.
 **Roles are not dumped.** They belong to the server, not to a database.
 The file lists the roles it names, and restore checks them before it
 changes anything: a role the destination lacks, or an owner the login
-is not a member of, is refused (exit 4). Create the roles first, or
+is not a member of, is refused (exit 4). From PostgreSQL 16 on the
+membership needs the `SET` option, which a login that created the role
+does not have by that alone: `GRANT owner_role TO login WITH SET TRUE`. Create the roles first, or
 restore with `--no-owner` and `--no-privileges`. A grant is made by the
 role that restores; who made it at the source is not carried.
 
@@ -1717,7 +1736,8 @@ run goes on. It is deleted when the run has succeeded. It holds names of
 databases, tables and columns, no row, no password and no key.
 
 **A dump** skips the tables that are finished, and reads the one that was
-under way again from its start.
+under way again from its start. All large objects of a database count as one
+table.
 
 - It is for `--only=data` with `--format=native`, or with
   `--format=portable` without `--compress`, and needs `--output`. SQL text
@@ -1746,6 +1766,8 @@ has loaded, empties the table it was loading, and loads it again.
 - Each table's rows are counted after its load, and compared with the
   dump's count where that is exact. On resume they are counted again: if
   something else changed a loaded table, the restore is refused.
+- Large objects are never emptied or removed. The state has the last one that
+  is stored, and the load goes on behind it.
 - The dump's files, the server and the options must be the same.
 
 The design is in [`docs/design/0036-resume.md`](docs/design/0036-resume.md).
@@ -1775,7 +1797,9 @@ dbdr restore -un=restorer -s=tue.sql -d=full.zip --increment=mon.zip --increment
   table. It makes the dump and its transfer smaller, not the work of the
   server, which reads every table to compute its checksum. Take the full
   dump with `--manifest-checksums`. The increment is of one moment, like
-  any dump.
+  any dump. Large objects are in an increment all, or not at all if nothing
+  about any of them changed. If the base has them, the increment cannot be
+  made without them.
 - **Encrypted PostgreSQL dumps** also need `--fingerprint-key=FILE`, on the
   full dump and on every increment. The manifest is readable by whoever
   gets the dump, and without a secret it would let them test guesses at
@@ -1800,6 +1824,45 @@ twice. It works with `--resume`, `--encrypt-to` and `s3://`. Every archive made 
 v0.20.2 or later can be a base; older versions refuse to load an increment.
 
 The design is in [`docs/design/0035-incremental.md`](docs/design/0035-incremental.md).
+
+## Large objects (Postgres)
+
+A large object is a value that PostgreSQL stores outside the tables; a row has
+its number, in a column of type `oid`, `lo`, or any other. A dump with
+`--only=data --format=native` holds all of the database, each with its number,
+content, owner, privileges and comment, from the same snapshot as the rows. It
+also does if the database has no table.
+
+- **Older dumps do not have them**: up to v0.24.1 no dump of dbdr did. If a
+  database has any (`SELECT count(*) FROM pg_largeobject_metadata`), take its
+  dumps again.
+- **The dump is refused** (exit 4), before it writes anything, if the login may
+  not read every one. It needs to be a superuser, a member of
+  `pg_read_all_data` (PostgreSQL 14 and later) or of the roles that own them; or
+  leave them all out with `--large-objects=none`. Such a dump says how many it
+  left out, and so does a restore of it, if the manifest is beside it.
+- **Each gets its own number back.** If one of the numbers is taken in the
+  destination, the restore is refused before it changes anything, also with
+  `--append`. `DROP TABLE` and `DROP SCHEMA` leave large objects in place, so
+  this is what a second restore into one database runs into. Create the
+  database anew; or, if none of its large objects is needed, repeat this until
+  it returns no row (one statement for all of them can run out of locks):
+
+  ```sql
+  SELECT lo_unlink(oid) FROM (SELECT oid FROM pg_largeobject_metadata LIMIT 1000) AS o;
+  ```
+- **Owners.** Each is created by the role that owned it, so the login must be able
+  to become that role, as for the schema file. With `--no-owner` they belong to
+  the login, and `--no-privileges` leaves out their grants. Both work without
+  `--schema` for this.
+- **They are loaded after the tables**, in transactions of up to 1,000 objects or
+  16 MiB. Each object comes whole or not at all. A lost connection is taken up
+  again, `--fetch-retries` times.
+- A `--format=portable` dump and a schema file have none, and say how many the
+  database has.
+
+The design is in
+[`docs/bugs/0033-large-objects-design.md`](docs/bugs/0033-large-objects-design.md).
 
 ## Names with a dot or a slash
 
@@ -1856,7 +1919,7 @@ which dbdr wrote it:
 | `.dbdata` | a header: the bytes `DBDR`, the version, the dbdr version |
 | encrypted file (`.enc`) | the 8th byte of the file is the container's own version, 1; the file inside has its version as above |
 
-The format version of the first three is **1**, except for four kinds
+The format version of the first three is **1**, except for these kinds
 of dump that an older dbdr would restore wrongly:
 
 - **2**: the archive of an [incremental dump](#incremental-backups---base-and---increment) (v0.20.2).
@@ -1874,6 +1937,9 @@ of dump that an older dbdr would restore wrongly:
   or a `numeric` column without a precision (v0.24.1). An older dbdr wrote
   the first of these as other dates, without a message. Its files name each
   table with its schema, like those of version 3.
+- **7**: a native archive with [large objects](#large-objects-postgres), or an
+  increment on a dump that had some (v0.25.1). An older dbdr would restore the
+  rows without them.
 
 A file has the highest version that it needs. The manifest has the highest
 one of the run: of several archives, one beside it can have a lower one.
@@ -1891,7 +1957,8 @@ The promise:
   not by itself change it.
 
 A native archive of format version 1 still restores with an older dbdr.
-One of version 4 needs v0.23.1, and one of version 5 or 6 needs v0.24.1, so
+One of version 4 needs v0.23.1, one of version 5 or 6 needs v0.24.1, and one of
+version 7 needs v0.25.1, so
 upgrade the hosts you restore on first:
 v0.13.1 and later refuse it, but v0.12 and earlier do not look at the
 version. `.dbdata` and `.dbschema` files
@@ -1992,13 +2059,10 @@ by hand is 24.8.
   - the database's own privileges and connection limit, and settings made
     with `ALTER DATABASE ... SET` or `ALTER ROLE ... IN DATABASE ... SET`;
   - the value of a sequence that the login may not read (it needs `SELECT`
-    on it);
-  - **large objects**. No format of dbdr has them, so a dump of the data
-    alone says so too. `pg_dump` writes them.
+    on it).
 
   Each of these that the source has is printed on the terminal and written
-  into the schema file's header and the manifest, by name (large objects by
-  their number). A password, as in a subscription or a user mapping, and the
+  into the schema file's header and the manifest, by name. A password, as in a subscription or a user mapping, and the
   value of a setting are neither read nor written. `--strict-schema` makes
   their presence an error, and nothing is written (exit 4). With
   `--exclude-table`, what belongs to that table is not on the list.
@@ -2006,6 +2070,10 @@ by hand is 24.8.
   The owner of the database is on the list too, unless it is the server's
   first superuser. Every database has one, so `--strict-schema` lets it pass.
   The database restored belongs to the login that creates it.
+
+  Large objects are rows, not schema: a native dump of the data
+  [has them](#large-objects-postgres). A schema file without one says how many
+  there are, and `--strict-schema` lets them pass.
 
   Not written and **not** reported: the roles themselves (`pg_dumpall` writes
   them; `dbdr restore` checks that those the file names are there), and that

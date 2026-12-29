@@ -46,7 +46,15 @@ func dumpSettings(cfg *config.Config, keyID, serverID string) resume.Settings {
 		"--fingerprint-key":    keyID,
 		"--rebuild-mv-data":    strconv.FormatBool(!cfg.DumpMVData),
 		"--manifest-checksums": strconv.FormatBool(cfg.ManifestChecksums),
+		"--large-objects":      allOrNone(cfg),
 	}
+}
+
+func allOrNone(cfg *config.Config) string {
+	if cfg.WantsLargeObjects() {
+		return "all"
+	}
+	return "none"
 }
 
 // serverID identifies the server, or is empty if it does not say.
@@ -194,6 +202,7 @@ func resumeRestore(ctx context.Context, d dumper.Dumper, cfg *config.Config, rar
 		"--no-owner":           strconv.FormatBool(rargs.NoOwner),
 		"--no-privileges":      strconv.FormatBool(rargs.NoPrivileges),
 		"--fire-triggers":      strconv.FormatBool(rargs.FireTriggers),
+		"--large-objects":      allOrNone(cfg),
 	}
 	var err error
 	if rargs.SchemaPath != "" {

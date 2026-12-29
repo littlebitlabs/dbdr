@@ -126,6 +126,7 @@ the first request is 3.
 | `--result-json` | | | write one JSON result of the run to this file, `-` for stdout; on every command |
 | `--include-table` | | | keep only the tables whose name matches this shell pattern; repeatable or comma-separated; a pattern that matches nothing is an error; also on `restore` |
 | `--exclude-table` | | | leave out the tables whose name matches; what is left out is listed; also on `restore` |
+| `--large-objects` | | `all`; `none` with `--include-table` | Postgres, `-fmt=native`: `all` or `none` of the database's large objects; a login that may not read every one is refused (exit 4); also on `restore` |
 | `--strict-schema` | | `false` | Postgres: fail, before writing anything, if the database has objects a schema dump leaves out |
 | `--password-file` | | | read the password from this file (A.2); also on `restore` and `list-databases` |
 | `--fetch-batch-size` | | `100000` | rows per piece or range for large tables |
@@ -225,10 +226,11 @@ A database that the base does not have gets a full archive.
 | `--append` | | off | load a native archive into tables that already hold rows |
 | `--resume` | | | state file of a restore that can be gone on with (A.3a) |
 | `--section` | | all | Postgres: apply only `pre-data` or `post-data` of the schema file (`post-data` includes owners and grants; not with `--data`) |
-| `--no-owner` | | off | Postgres: leave out `ALTER ... OWNER TO`; the restoring login owns everything |
-| `--no-privileges` | `--no-acl` | off | Postgres: leave out `GRANT` and `REVOKE` |
+| `--no-owner` | | off | Postgres: leave out `ALTER ... OWNER TO`; the restoring login owns everything, large objects too |
+| `--no-privileges` | `--no-acl` | off | Postgres: leave out `GRANT` and `REVOKE`, and privileges on large objects |
 | `--fire-triggers` | | off | Postgres: load rows with the destination's triggers firing; by default they are switched off for the load |
 | `--include-table`, `--exclude-table` | | | as for a dump; on `--data` only |
+| `--large-objects` | | as for a dump | Postgres: `all` or `none` of the large objects in `--data`; a number that is taken at the destination refuses the restore (exit 4) |
 | `--dry-run` | | off | connect, change nothing, report whether the restore could run (login, version pair, grants, empty destination, ClickHouse free disk); exit 4 if a check fails |
 | `--result-json` | | | as for a dump |
 | `--password-file` | | | as for a dump (A.2) |
@@ -252,7 +254,7 @@ recorded size, with the recorded SHA-256. It needs no server.
 
 | Flag | Alias | Default | Meaning |
 |---|---|---|---|
-| `--username` | `-un` | | connect, and also check a database restored from the dump: each table present, with the recorded rows and (same engine, if recorded) checksum |
+| `--username` | `-un` | | connect, and also check a database restored from the dump: each table present, with the recorded rows and (same engine, if recorded) checksum, and the large objects; not owners, privileges or comments |
 | `--hostname`, `--port-number`, `--tls`..., `--password-file` | | as for a dump | |
 | `--max-threads`, `--max-memory`, `--max-rate` | | | as for a dump |
 | `--engine` | `-e` | the dump's own | the engine of that server |
@@ -267,7 +269,7 @@ recorded size, with the recorded SHA-256. It needs no server.
 |---|---|---|
 | `.sql` | `CREATE` and/or `INSERT` text | `<db>_<ts>.sql` (one database), `dbdr_<ts>_<db>.sql` (several) |
 | `.sql.gz`, `.sql.zip` | the same, compressed as written | the extension is added to whatever name is used |
-| `.zip` (native) | one `<db>/<table>.native` entry per table with data; for Postgres the table part is `<schema>.<table>` | `dbdr_native_<ts>.zip` |
+| `.zip` (native) | one `<db>/<table>.native` entry per table with data; for Postgres the table part is `<schema>.<table>`; `<db>/largeobjects.list` and `<db>/largeobjects.data` if the database has large objects | `dbdr_native_<ts>.zip` |
 | `.zip` (increment) | as above, for the tables and partitions that changed, and `<db>/increment.json` (A.3b) | the same |
 | `.dbschema` | the schema IR as JSON (A.9) | `dbdr_portable_<ts>.dbschema` |
 | `.dbdata` | portable rows (A.10); small tables grouped | `dbdr_portable_<ts>.dbdata` |
@@ -296,7 +298,7 @@ file.
 | Extensions, collations, functions, triggers, enum/domain/range/composite types, row-level policies, grants, owners (PG) | n/a | yes; roles themselves are not | n/a | **omitted** |
 | Objects of an extension (PG) | n/a | not written, `CREATE EXTENSION` makes them; privileges, sequence values and your own triggers on them are | the rows the extension marks as yours; tables with others are named | every table, as any other |
 | Rules, casts, operators and their classes, statistics, event triggers, publications, subscriptions, text search objects, foreign tables, default privileges, tablespaces, settings of the database, indexes on materialized views (PG) | n/a | **not written**; listed by name at dump time and in the file's header; `--strict-schema` fails instead | n/a | **omitted** |
-| Large objects (PG) | n/a | **not written**; their number is listed as above | **not written**; listed too | **not written**; listed too |
+| Large objects (PG) | n/a | **not written**; the file says how many there are | yes, with number, owner, privileges and comment | **not written**; the dump says how many |
 | Restorable into | same engine | same engine | same engine | any engine |
 
 ## A.8 SQL dump layout (ClickHouse)

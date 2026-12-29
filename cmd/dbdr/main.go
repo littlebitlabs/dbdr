@@ -182,7 +182,7 @@ func run(args []string) (err error) {
 	left := 0
 	for _, db := range rep.Databases {
 		for _, l := range db.LeftOut {
-			if !strings.HasSuffix(l, " (table filter)") { // asked for
+			if !strings.HasSuffix(l, " (table filter)") && !strings.HasSuffix(l, report.AskedLarge) { // asked for
 				left++
 			}
 		}

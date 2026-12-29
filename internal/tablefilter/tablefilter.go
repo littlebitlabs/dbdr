@@ -72,6 +72,9 @@ func (f *Filter) Active() bool {
 	return f != nil && (len(f.include) > 0 || len(f.exclude) > 0)
 }
 
+// Includes reports whether an include pattern was given.
+func (f *Filter) Includes() bool { return f != nil && len(f.include) > 0 }
+
 // slash stands for / in a match: path.Match lets no * or ? match a /.
 var slash = strings.NewReplacer("/", "\x00")
 

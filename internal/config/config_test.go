@@ -379,3 +379,33 @@ func TestParse_TableFilter(t *testing.T) {
 		t.Error("a malformed pattern must be refused")
 	}
 }
+
+// Bug 0033: which runs have the large objects of a PostgreSQL database.
+func TestLargeObjectsFlag(t *testing.T) {
+	t.Setenv("DBDR_PASSWORD", "x")
+	native := []string{"-e=postgres", "-un=u", "-db=a", "--only=data", "-fmt=native"}
+	for _, c := range []struct {
+		args []string
+		want bool
+	}{
+		{nil, true}, {[]string{"--exclude-table=t"}, true}, {[]string{"--include-table=t"}, false},
+		{[]string{"--include-table=t", "--large-objects=all"}, true}, {[]string{"--large-objects=NONE"}, false},
+	} {
+		cfg, err := Parse(append(append([]string{}, native...), c.args...))
+		if err != nil {
+			t.Errorf("%v: %v", c.args, err)
+		} else if got := cfg.WantsLargeObjects(); got != c.want {
+			t.Errorf("%v: %v", c.args, got)
+		}
+	}
+	for _, args := range [][]string{
+		append(append([]string{}, native...), "--large-objects=some"),
+		{"-e=postgres", "-un=u", "-db=a", "--only=schema", "--large-objects=all"},
+		{"-e=postgres", "-un=u", "-db=a", "--only=data", "-fmt=portable", "--large-objects=all"},
+		{"-un=u", "-db=a", "--only=data", "-fmt=native", "--large-objects=none"},
+	} {
+		if _, err := Parse(args); err == nil {
+			t.Errorf("%v: accepted", args)
+		}
+	}
+}

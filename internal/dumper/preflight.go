@@ -62,10 +62,14 @@ type RestorePlan struct {
 	SourceVersion string
 
 	// Roles is the roles the schema file names in the statements this
-	// restore would run, and OwnerRoles the ones among them it would
-	// make an owner.
+	// restore would run, and those of the large objects it would load;
+	// OwnerRoles are the ones among them it would make an owner.
 	Roles      []string
 	OwnerRoles []string
+
+	// LargeObjects opens the list of the large objects that would be
+	// loaded; nil if there are none.
+	LargeObjects Opener
 }
 
 // Preflighter is implemented by a backend that can check, without

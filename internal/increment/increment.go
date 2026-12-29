@@ -83,6 +83,12 @@ func NewBase(path string, run *report.Run, engine string) (*Base, error) {
 					known++
 				}
 			}
+			if d.LargeObjects != nil && d.LargeObjects.Count > 0 {
+				tables++
+				if d.LargeObjects.Fingerprint != "" {
+					known++
+				}
+			}
 		}
 		if tables > 0 && known == 0 {
 			return refuse("it does not say what its tables held. For PostgreSQL, take the full dump with --manifest-checksums, and with --encrypt-to also with --fingerprint-key")
@@ -99,10 +105,24 @@ func (b *Base) ID() string {
 	return b.run.DumpID
 }
 
-// Has reports whether the base holds tables of database. If not, the
-// database is dumped as in a full dump.
+// Has reports whether the base holds tables or large objects of database. If
+// not, the database is dumped as in a full dump.
 func (b *Base) Has(database string) bool {
-	return b != nil && len(b.tables(database)) > 0
+	return b != nil && (len(b.tables(database)) > 0 || b.LargeObjects(database) != nil)
+}
+
+// LargeObjects returns what the base recorded of the large objects of
+// database, or nil if it has none.
+func (b *Base) LargeObjects(database string) *report.LargeObjects {
+	if b == nil {
+		return nil
+	}
+	for _, d := range b.run.Databases {
+		if d.Name == database && d.LargeObjects != nil && d.LargeObjects.Count > 0 {
+			return d.LargeObjects
+		}
+	}
+	return nil
 }
 
 // TakesEscapedNames refuses a base whose archive names a table "a.b.c",
@@ -211,6 +231,39 @@ type Archive struct {
 	BaseID    string // "" for a full dump
 	Databases []string
 	Tables    []Table // of a full dump, all whole
+	// Large is what the archive says of the database's large objects.
+	Large Large
+}
+
+// Large is what an archive says of the large objects of a database.
+type Large int
+
+const (
+	LargeUnsaid    Large = iota // it has nothing about them
+	LargeHeld                   // it has them all
+	LargeUnchanged              // they are as in the dump before
+	LargeGone                   // there are none any more
+)
+
+// PlanLarge returns the archive of a chain that has the large objects to
+// load, or -1 if there are none. An archive that says nothing, after one that
+// has some, was made by a dbdr that did not know them: they may be old, or
+// gone.
+func PlanLarge(chain []Archive) (int, error) {
+	at := -1
+	for i, a := range chain {
+		switch {
+		case a.Large == LargeHeld:
+			at = i
+		case a.Large == LargeGone:
+			at = -1
+		case a.Large == LargeUnchanged && at < 0:
+			return -1, exitcode.Wrap(exitcode.Archive, fmt.Errorf("%s says that the large objects did not change, and no archive before it holds them", a.Path))
+		case a.Large == LargeUnsaid && at >= 0:
+			return -1, exitcode.Wrap(exitcode.Refused, fmt.Errorf("%s holds large objects, and %s, made on top of it, does not say what became of them. Take a full dump, or restore without them (--large-objects=none). Nothing was changed", chain[at].Path, a.Path))
+		}
+	}
+	return at, nil
 }
 
 // CheckChain refuses archives that are not a full dump followed by its

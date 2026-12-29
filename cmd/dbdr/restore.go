@@ -24,6 +24,7 @@ import (
 	"github.com/littlebitlabs/dbdr/internal/envelope"
 	"github.com/littlebitlabs/dbdr/internal/exitcode"
 	"github.com/littlebitlabs/dbdr/internal/formatver"
+	"github.com/littlebitlabs/dbdr/internal/largeobject"
 	"github.com/littlebitlabs/dbdr/internal/limit"
 	"github.com/littlebitlabs/dbdr/internal/portable"
 	"github.com/littlebitlabs/dbdr/internal/report"
@@ -86,6 +87,8 @@ type restoreArgs struct {
 	NoPrivileges bool
 	// FireTriggers loads rows with the destination's triggers firing.
 	FireTriggers bool
+	// LargeObjects is --large-objects.
+	LargeObjects string
 }
 
 // lastData is the archive whose state is restored: the last increment, or
@@ -127,6 +130,9 @@ func runRestore(args []string) (err error) {
 		Database:     rargs.Database,
 		Tables:       rargs.Tables,
 		FireTriggers: rargs.FireTriggers,
+		LargeObjects: rargs.LargeObjects,
+		NoOwner:      rargs.NoOwner,
+		NoPrivileges: rargs.NoPrivileges,
 	}
 	rep := &report.Run{DbdrVersion: buildVersion(), Engine: string(rargs.DatabaseType), Started: time.Now().UTC()}
 	connCfg.Report = rep
@@ -155,6 +161,7 @@ func runRestore(args []string) (err error) {
 	// for every one of them is before the server is connected to.
 	files := newDumpFiles(rargs.Key)
 	files.engine = rargs.DatabaseType
+	files.wantsLarge = connCfg.WantsLargeObjects()
 	defer files.close()
 
 	// A same-engine schema file names its database in its own text, and
@@ -177,8 +184,9 @@ func runRestore(args []string) (err error) {
 			return usageError(fmt.Errorf("--section, --no-owner and --no-privileges need a schema file that is in sections, and %s has none (it is a ClickHouse schema, or was written by a dbdr older than v0.15.1)", rargs.SchemaPath))
 		}
 	}
-	if (rargs.Section != "" || rargs.NoOwner || rargs.NoPrivileges) && sqlSchema == nil {
-		return usageError(fmt.Errorf("--section, --no-owner and --no-privileges apply to a same-engine schema file; pass one with --schema"))
+	// The last two also apply to large objects, if --data has some.
+	if (rargs.Section != "" || (rargs.NoOwner || rargs.NoPrivileges) && (portableData || rargs.DataPath == "")) && sqlSchema == nil {
+		return usageError(errNeedsSchemaFile)
 	}
 	if rargs.Section == sectionPostData && rargs.DataPath != "" {
 		return usageError(fmt.Errorf("--section=post-data applies what comes after the rows; run it without --data, once the rows are loaded"))
@@ -206,7 +214,14 @@ func runRestore(args []string) (err error) {
 		}
 		connCfg.PlainNames = data.plain
 		connCfg.ExtensionRows = extensionRows(data, rargs)
+		if err := files.chooseLarge(d, connCfg, data, rargs); err != nil {
+			return err
+		}
+		if (rargs.NoOwner || rargs.NoPrivileges) && sqlSchema == nil && len(files.large) == 0 {
+			return usageError(errNeedsSchemaFile)
+		}
 	}
+	noteLeftOut(rargs)
 
 	fmt.Fprintf(safe.Stderr, "connecting to %s at %s:%d as %q...\n", rargs.DatabaseType, rargs.Hostname, rargs.Port, rargs.Username)
 	// Connect only has to prove the server is reachable with these
@@ -259,7 +274,12 @@ func runRestore(args []string) (err error) {
 		}
 	}
 
+	largeOwners, largeGranted, err := files.largeRoles(connCfg)
+	if err != nil {
+		return err
+	}
 	if rargs.DryRun {
+		schemaRoles, ownerRoles = union(schemaRoles, largeOwners, largeGranted), union(ownerRoles, largeOwners)
 		return dryRunRestore(ctx, d, connCfg, rargs, files, schemaStmts, schemaRoles, ownerRoles, portableSchema, portableData)
 	}
 
@@ -273,6 +293,15 @@ func runRestore(args []string) (err error) {
 			return err
 		}
 		if err := rolesError(rargs.SchemaPath, missing, notMember); err != nil {
+			return err
+		}
+	}
+	if rc, ok := d.(dumper.RoleChecker); ok && len(largeOwners)+len(largeGranted) > 0 {
+		missing, notMember, err := rc.CheckRoles(ctx, union(largeOwners, largeGranted), largeOwners)
+		if err != nil {
+			return err
+		}
+		if err := rolesError("a large object in "+rargs.DataPath, missing, notMember); err != nil {
 			return err
 		}
 	}
@@ -294,6 +323,14 @@ func runRestore(args []string) (err error) {
 				connCfg.Loaded.Succeed()
 			}
 		}()
+	}
+
+	// The numbers of the large objects must be free. Here an earlier run's
+	// state is known, and nothing is changed yet.
+	for _, l := range files.large {
+		if err := d.(dumper.LargeObjectStore).CheckLargeObjects(ctx, connCfg, l.Database, l.list.Open); err != nil {
+			return err
+		}
 	}
 
 	if rargs.SchemaPath != "" {
@@ -356,6 +393,9 @@ func runRestore(args []string) (err error) {
 			if err := restoreData(ctx, d, connCfg, files, rargs); err != nil {
 				return notApplied(err)
 			}
+			if err := restoreLarge(ctx, d, connCfg, files, rargs); err != nil {
+				return notApplied(err)
+			}
 		}
 	}
 
@@ -377,6 +417,115 @@ func runRestore(args []string) (err error) {
 	}
 
 	return afterRows()
+}
+
+var errNeedsSchemaFile = errors.New("--section, --no-owner and --no-privileges apply to a same-engine schema file; pass one with --schema (the last two also apply to large objects, if --data has some to load)")
+
+// chooseLarge sets files.large, the large objects that this run loads, each in
+// the database it goes to. If the archive has some that are not loaded, it
+// says so.
+func (fs *dumpFiles) chooseLarge(d dumper.Dumper, cfg *config.Config, data *nativeData, rargs *restoreArgs) error {
+	fs.large = nil
+	if !fs.wantsLarge {
+		for _, l := range data.large {
+			fmt.Fprintf(safe.Stderr, "note: %d large object(s) of database %q are in the dump and are not loaded; --large-objects=all loads them\n", l.Count, l.Database)
+		}
+		if len(data.entries) == 0 {
+			return usageError(fmt.Errorf("%s has large objects only, and this run leaves them out: there is nothing to load", rargs.lastData()))
+		}
+		return nil
+	}
+	if len(data.large) == 0 {
+		return nil
+	}
+	if _, ok := d.(dumper.LargeObjectStore); !ok {
+		return exitcode.Wrap(exitcode.Refused, fmt.Errorf("%s holds large objects of PostgreSQL, which %s does not have. Nothing was changed", rargs.lastData(), cfg.DatabaseType))
+	}
+	all := slices.Clone(data.entries)
+	for _, l := range data.large {
+		all = append(all, nativeEntry{Database: l.Database})
+	}
+	if err := retargetEntries(all, rargs.Database, rargs.lastData()); err != nil {
+		return err
+	}
+	for _, l := range data.large {
+		if rargs.Database != "" {
+			l.Database = rargs.Database
+		}
+		fs.large = append(fs.large, l)
+	}
+	return nil
+}
+
+// largeRoles returns the owners of the large objects to load, and the roles
+// with privileges on them, as far as this run needs them.
+func (fs *dumpFiles) largeRoles(cfg *config.Config) (owners, granted []string, err error) {
+	if cfg.NoOwner && cfg.NoPrivileges {
+		return nil, nil, nil
+	}
+	for _, l := range fs.large {
+		r, err := l.list.Open()
+		if err != nil {
+			return nil, nil, exitcode.Wrap(exitcode.Archive, err)
+		}
+		o, g, err := largeobject.Roles(r)
+		_ = r.Close()
+		if err != nil {
+			return nil, nil, exitcode.Wrap(exitcode.Archive, fmt.Errorf("%s: %w", l.Database, err))
+		}
+		if !cfg.NoOwner {
+			owners = append(owners, o...)
+		}
+		if !cfg.NoPrivileges {
+			granted = append(granted, g...)
+		}
+	}
+	return union(owners), union(granted), nil
+}
+
+// union returns the names in any of the lists, each once.
+func union(lists ...[]string) []string {
+	all := slices.Concat(lists...)
+	slices.Sort(all)
+	return slices.Compact(all)
+}
+
+// restoreLarge creates the large objects.
+func restoreLarge(ctx context.Context, d dumper.Dumper, cfg *config.Config, files *dumpFiles, rargs *restoreArgs) error {
+	for _, l := range files.large {
+		fmt.Fprintf(safe.Stderr, "loading %d large object(s) of %s, %s...", l.Count, l.Database, human(l.Bytes))
+		start := time.Now()
+		if err := d.(dumper.LargeObjectStore).LoadLargeObjects(ctx, cfg, l.Database, l.list.Open, l.data.Open); err != nil {
+			fmt.Fprintln(safe.Stderr)
+			return fmt.Errorf("%s: %w", rargs.lastData(), err)
+		}
+		if err := cfg.Report.SetLargeObjects(l.Database, report.LargeObjects{Count: l.Count, Bytes: l.Bytes}, "", ""); err != nil {
+			return err
+		}
+		fmt.Fprintf(safe.Stderr, " done in %s\n", time.Since(start).Round(time.Millisecond))
+	}
+	return nil
+}
+
+// noteLeftOut repeats what the dump left out, if its manifest is beside it:
+// who restores it need not be who took it.
+func noteLeftOut(rargs *restoreArgs) {
+	if rargs.DataPath == "" {
+		return
+	}
+	m, err := report.Load(plainName(rargs.lastData()) + report.ManifestSuffix)
+	if err != nil {
+		return
+	}
+	for _, db := range m.Databases {
+		if len(db.LeftOut) == 0 {
+			continue
+		}
+		fmt.Fprintf(safe.Stderr, "note: the manifest says that the dump of database %q was made without:\n", db.Name)
+		for _, l := range db.LeftOut {
+			fmt.Fprintf(safe.Stderr, "  %s\n", l)
+		}
+	}
 }
 
 // rolesError is the refusal of a restore whose schema file names roles
@@ -713,7 +862,7 @@ func restoreData(ctx context.Context, d dumper.Dumper, cfg *config.Config, files
 	// only, and the target can be loaded from the archive later without
 	// doubling.
 	archive := entries
-	if entries, err = filterNativeEntries(entries, cfg.Tables, cfg.DatabaseType, zipPath); err != nil {
+	if entries, err = filterNativeEntries(entries, cfg.Tables, cfg.DatabaseType, zipPath, len(files.large) > 0); err != nil {
 		return err
 	}
 
@@ -721,6 +870,9 @@ func restoreData(ctx context.Context, d dumper.Dumper, cfg *config.Config, files
 		return slices.Contains(files.leaveOut, dumper.TableRef{Database: e.Database, Table: e.Table})
 	}
 	archive, entries = slices.DeleteFunc(slices.Clone(archive), left), slices.DeleteFunc(entries, left)
+	if len(archive) == 0 && len(files.large) > 0 {
+		return nil // a database without a table
+	}
 
 	guard, guarded := d.(dumper.LoadGuard)
 	if guarded {
@@ -827,8 +979,9 @@ func tableNames(schemaName, table string, engine config.DatabaseType) []string {
 
 // filterNativeEntries returns the archive entries --include-table and
 // --exclude-table keep, and says which were left out. An include pattern
-// that matches no entry is an error, before anything is loaded.
-func filterNativeEntries(entries []nativeEntry, f *tablefilter.Filter, engine config.DatabaseType, zipPath string) ([]nativeEntry, error) {
+// that matches no entry is an error, before anything is loaded. large says
+// that there are large objects to load as well.
+func filterNativeEntries(entries []nativeEntry, f *tablefilter.Filter, engine config.DatabaseType, zipPath string, large bool) ([]nativeEntry, error) {
 	if !f.Active() {
 		return entries, nil
 	}
@@ -848,7 +1001,7 @@ func filterNativeEntries(entries []nativeEntry, f *tablefilter.Filter, engine co
 	if len(left) > 0 {
 		fmt.Fprintf(safe.Stderr, "left out by --include-table/--exclude-table (%d): %s\n", len(left), strings.Join(left, ", "))
 	}
-	if len(kept) == 0 {
+	if len(kept) == 0 && !large {
 		return nil, fmt.Errorf("--exclude-table leaves nothing of %s to load", zipPath)
 	}
 	return kept, nil
@@ -1221,6 +1374,7 @@ func parseRestoreArgs(args []string) (*restoreArgs, error) {
 	limits := limit.RegisterFlags(fs)
 	storage := store.RegisterFlags(fs, false)
 	tableFilter := config.RegisterTableFilterFlags(fs)
+	largeObjects := config.RegisterLargeObjectsFlag(fs)
 	loadKey := config.RegisterDecryptKeyFlag(fs)
 
 	var appendRows bool
@@ -1277,6 +1431,12 @@ func parseRestoreArgs(args []string) (*restoreArgs, error) {
 		return nil, terr
 	}
 	ra.Tables = tables
+	if ra.LargeObjects, lerr = largeObjects(); lerr != nil {
+		return nil, lerr
+	}
+	if ra.LargeObjects != "" && (ra.DatabaseType != config.Postgres || ra.DataPath == "" || isPortableData(ra.DataPath)) {
+		return nil, fmt.Errorf("--large-objects is for --engine=postgres and a native archive as --data")
+	}
 	ra.Port = port
 	if port2 != 0 {
 		ra.Port = port2
@@ -1407,6 +1567,10 @@ Flags:
                            for a portable .dbschema; not for a same-engine schema.sql
   --exclude-table          Leave out the tables whose name matches; same patterns.
                            What is left out is listed
+  --large-objects          Postgres: load all or none of the large objects in --data.
+                           By default all, or none with --include-table. Each gets its
+                           own number back. If one is taken in the database, nothing
+                           is loaded, also with --append
   --decrypt-key            Private key, a PEM file readable by its owner only, for a
                            dump made with --encrypt-to (files named .enc). Every
                            file is checked from start to end before the server is
@@ -1442,9 +1606,10 @@ Flags:
                            it a restore applies the first, loads --data, and applies
                            the second
   --no-owner               Postgres: leave out the ALTER ... OWNER TO statements; the
-                           login that restores owns everything
+                           login that restores owns everything, large objects too
   --no-privileges, --no-acl
-                           Postgres: leave out the GRANT and REVOKE statements
+                           Postgres: leave out the GRANT and REVOKE statements,
+                           and the privileges on large objects
   --fire-triggers          Postgres: load rows with the destination tables' triggers
                            firing. By default they are switched off for the load,
                            which takes the table's owner or a superuser

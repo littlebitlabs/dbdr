@@ -2,6 +2,7 @@ package dumper
 
 import (
 	"context"
+	"io"
 
 	"github.com/littlebitlabs/dbdr/internal/config"
 )
@@ -111,6 +112,31 @@ type ExtensionTeller interface {
 	// Refused reports whether err is the server's answer to a statement,
 	// after which the next one can be sent.
 	Refused(err error) bool
+}
+
+// LargeObjectStore is implemented by a backend whose databases have large
+// objects (PostgreSQL; bug 0033). The functions that open the two entries of
+// an archive (see package largeobject) can be called several times.
+type LargeObjectStore interface {
+	// CheckLargeObjects refuses if the number of an object in the list is
+	// taken in database, by one that this restore did not load. Nothing is
+	// taken in a database that is not there yet.
+	CheckLargeObjects(ctx context.Context, cfg *config.Config, database string, list Opener) error
+	// LoadLargeObjects creates the objects.
+	LoadLargeObjects(ctx context.Context, cfg *config.Config, database string, list, data Opener) error
+	// ProfileLargeObjects says what database has, and, if checksum is set,
+	// their checksum. unread is how many of them the login may not read;
+	// there is nothing to compare then.
+	ProfileLargeObjects(ctx context.Context, cfg *config.Config, database string, checksum bool) (have LargeProfile, unread int64, err error)
+}
+
+// Opener opens an entry of an archive.
+type Opener = func() (io.ReadCloser, error)
+
+// LargeProfile is what ProfileLargeObjects finds.
+type LargeProfile struct {
+	Count, Bytes int64
+	Checksum     string
 }
 
 // PartitionDropper is implemented by a backend whose increments hold

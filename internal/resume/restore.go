@@ -34,6 +34,21 @@ type restoreState struct {
 	Detached []string `json:"detached,omitempty"`
 	// Stopped are refreshable views that the run stopped for the load.
 	Stopped []StoppedView `json:"stopped,omitempty"`
+	// LargeObjects is how far the load of each database's large objects got.
+	LargeObjects map[string]LargeLoad `json:"large_objects,omitempty"`
+}
+
+// LargeLoad is how far a load of large objects got. They are created in the
+// order of their numbers, in transactions.
+type LargeLoad struct {
+	// Last is the last object of the last transaction that is known to be
+	// committed. That one and those before it are there; any later one that
+	// is there is not this restore's.
+	Last uint32 `json:"last_oid"`
+	// TxID is the ID of a transaction whose COMMIT was about to be sent, and
+	// TxLast its last object. What became of it, the server says.
+	TxID   int64  `json:"txid,omitempty"`
+	TxLast uint32 `json:"txid_last_oid,omitempty"`
 }
 
 // StoppedView is a ClickHouse view whose schedule is off.
@@ -165,7 +180,7 @@ func (r *Restore) SetDetached(views []string) error {
 
 // Begun reports whether a run has begun to load rows.
 func (r *Restore) Begun() bool {
-	return r != nil && (len(r.state.Tables) > 0 || r.state.Current != "")
+	return r != nil && (len(r.state.Tables) > 0 || r.state.Current != "" || len(r.state.LargeObjects) > 0)
 }
 
 // Stopped are the views an earlier run stopped and did not start again.
@@ -182,6 +197,26 @@ func (r *Restore) SetStopped(views []StoppedView) error {
 		return nil
 	}
 	r.state.Stopped = slices.Clone(views)
+	return r.save()
+}
+
+// LargeObjects returns how far the load of database's large objects got.
+func (r *Restore) LargeObjects(database string) LargeLoad {
+	if r == nil {
+		return LargeLoad{}
+	}
+	return r.state.LargeObjects[database]
+}
+
+// SetLargeObjects records it. The file says so before this returns.
+func (r *Restore) SetLargeObjects(database string, l LargeLoad) error {
+	if r == nil {
+		return nil
+	}
+	if r.state.LargeObjects == nil {
+		r.state.LargeObjects = map[string]LargeLoad{}
+	}
+	r.state.LargeObjects[database] = l
 	return r.save()
 }
 

@@ -55,7 +55,7 @@ after it.
 | Postgres rules, casts, operators and their classes, statistics, event triggers, publications, subscriptions, text search objects, foreign tables, default privileges, tablespaces, settings of the database, indexes on materialized views | n/a | **left out**; the dump lists the ones the source has, by name, on the terminal and in the file's header, and `--strict-schema` fails instead | n/a | **left out** |
 | Constraints and indexes | as declared | as declared | n/a | sort key only, as a plain index |
 | Column defaults | as declared | as declared | n/a | only `now()`, `true`, `false`, `0`, `1`; the rest are dropped with a warning |
-| Postgres large objects | n/a | **left out**; the dump says how many there are | **left out**, and said | **left out**, and said |
+| Postgres large objects | n/a | **left out**; the dump says how many there are | yes; each keeps its number | **left out**, and said |
 | Comments | as declared | as declared | n/a | of columns |
 
 The portable format moves *tables and their data*. If the destination

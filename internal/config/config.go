@@ -118,6 +118,27 @@ func (c *Config) MarkExtensionRows(database, table, condition string) {
 	c.ExtensionRows = append(c.ExtensionRows, ExtensionRows{Database: database, Table: table, Condition: condition})
 }
 
+// WantsLargeObjects reports whether the large objects of a PostgreSQL database
+// are part of a native dump or of its restore. Which table refers to one is
+// not recorded, so a run that asks for some tables only leaves them out, like
+// pg_dump does.
+func (c *Config) WantsLargeObjects() bool {
+	return c.LargeObjects == "all" || c.LargeObjects == "" && !c.Tables.Includes()
+}
+
+// RegisterLargeObjectsFlag adds --large-objects to fs and returns a function
+// that checks its value once fs is parsed.
+func RegisterLargeObjectsFlag(fs *flag.FlagSet) func() (string, error) {
+	v := fs.String("large-objects", "", "PostgreSQL, --format=native: all or none of the database's large objects (default all, or none with --include-table)")
+	return func() (string, error) {
+		switch s := strings.ToLower(*v); s {
+		case "", "all", "none":
+			return s, nil
+		}
+		return "", fmt.Errorf("invalid --large-objects value %q: must be all or none", *v)
+	}
+}
+
 type Config struct {
 	// Database is the database currently being dumped. For a multi-database
 	// run, the caller sets this to each entry of Databases in turn before
@@ -160,6 +181,13 @@ type Config struct {
 	// Tables is --include-table / --exclude-table: which tables a dump
 	// holds, or a restore loads. nil keeps every table.
 	Tables *tablefilter.Filter
+
+	// LargeObjects is --large-objects: "all", "none", or "" for what goes
+	// with the other flags. See WantsLargeObjects.
+	LargeObjects string
+	// NoOwner and NoPrivileges are for a restore: large objects are made as
+	// the login's own, and without what the archive has of privileges.
+	NoOwner, NoPrivileges bool
 
 	// Report collects what the run dumps, for the manifest. nil records
 	// nothing.
@@ -318,6 +346,7 @@ func Parse(args []string) (*Config, error) {
 	passwordFile := RegisterPasswordFileFlag(fs)
 
 	tableFilter := RegisterTableFilterFlags(fs)
+	largeObjects := RegisterLargeObjectsFlag(fs)
 
 	// Read by main before the command line is parsed, so that a command
 	// line that does not parse still gets its result written; registered
@@ -480,6 +509,10 @@ func Parse(args []string) (*Config, error) {
 		return nil, err
 	}
 
+	if cfg.LargeObjects, err = largeObjects(); err != nil {
+		return nil, err
+	}
+
 	cfg.FetchBatchSize = fetchBatchSize
 	if cfg.FetchBatchSize == 0 {
 		cfg.FetchBatchSize = 100_000
@@ -549,6 +582,9 @@ func (c *Config) applyDefaultsAndValidate() error {
 		return fmt.Errorf("--format=portable requires --only=schema or --only=data (schema and data are separate files in this format, same as --format=native)")
 	}
 
+	if c.LargeObjects != "" && (c.DatabaseType != Postgres || c.Format != FormatNative) {
+		return fmt.Errorf("--large-objects is for a dump of PostgreSQL with --only=data and --format=native, the only one that can hold large objects")
+	}
 	if c.BaseFile != "" {
 		if !c.DataOnly || c.Format != FormatNative {
 			return fmt.Errorf("--base goes with --only=data and --format=native (add --schema-output for the schema)")
@@ -792,6 +828,12 @@ need to touch them):
   --exclude-table          Leave out the tables (and views) whose name matches; same
                            patterns. What is left out is listed. A schema dump is
                            refused if something kept depends on something left out
+  --large-objects          Postgres, --format=native: all or none of the database's
+                           large objects. By default all, also with --exclude-table;
+                           with --include-table none, since no database records
+                           which table an object belongs to. If the login may not
+                           read one of them, the dump stops before it writes
+                           anything. What is left out is listed
   --strict-schema          Postgres: fail, before writing anything, if the database has
                            objects a schema dump leaves out (rules, casts, operators,
                            foreign tables, default privileges and others; the README

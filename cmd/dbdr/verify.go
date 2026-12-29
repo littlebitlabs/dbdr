@@ -242,11 +242,45 @@ func compareTables(ctx context.Context, w io.Writer, tp tableProfiler, cfg *conf
 				fmt.Fprintf(w, "ok   table %s: %d rows\n", name, rows)
 			}
 		}
+		if db.LargeObjects != nil {
+			ok, line := compareLarge(ctx, tp, cfg, target, db.LargeObjects, sameEngine)
+			if !ok {
+				failures++
+			}
+			fmt.Fprintln(w, line)
+		}
 		for _, l := range db.LeftOut {
 			fmt.Fprintf(w, "note %s: not in the dump: %s\n", db.Name, l)
 		}
 	}
 	return failures
+}
+
+// compareLarge compares the large objects of database with what the manifest
+// has of them, and returns the line to print. That they were not compared is
+// a failure: the rest would be called verified without them.
+func compareLarge(ctx context.Context, tp tableProfiler, cfg *config.Config, database string, want *report.LargeObjects, sameEngine bool) (ok bool, line string) {
+	what := "large objects of " + database
+	s, has := tp.(dumper.LargeObjectStore)
+	if !has || !sameEngine {
+		return false, fmt.Sprintf("FAIL %s: not compared: %s has none, and the dump holds %d", what, cfg.DatabaseType, want.Count)
+	}
+	have, unread, err := s.ProfileLargeObjects(ctx, cfg, database, want.Checksum != "")
+	switch {
+	case err != nil:
+		return false, fmt.Sprintf("FAIL %s: %v", what, err)
+	case have.Count != want.Count:
+		return false, fmt.Sprintf("FAIL %s: %d, the manifest says %d", what, have.Count, want.Count)
+	case unread > 0:
+		return false, fmt.Sprintf("FAIL %s: not compared: the login may not read %d of the %d. Verify as a superuser, or as a member of pg_read_all_data or of their owners", what, unread, have.Count)
+	case have.Bytes != want.Bytes:
+		return false, fmt.Sprintf("FAIL %s: %d with %d bytes, the manifest says %d bytes", what, have.Count, have.Bytes, want.Bytes)
+	case have.Checksum != want.Checksum:
+		return false, fmt.Sprintf("FAIL %s: %d with %d bytes as recorded, but a number or the content differs (checksum %s, the manifest says %s)", what, have.Count, have.Bytes, have.Checksum, want.Checksum)
+	case want.Checksum != "":
+		return true, fmt.Sprintf("ok   %s: %d with %d bytes, checksum as recorded", what, have.Count, have.Bytes)
+	}
+	return true, fmt.Sprintf("ok   %s: %d with %d bytes", what, have.Count, have.Bytes)
 }
 
 func parseVerifyArgs(args []string) (*verifyArgs, error) {
@@ -342,7 +376,10 @@ SHA-256. It needs no database and no password.
 With --username, verify also connects to a server the dump was restored to and
 checks that every table of the manifest is there with the recorded number of
 rows, and, if the dump was taken with --manifest-checksums, with the recorded
-checksum of its content.
+checksum of its content. Of large objects (PostgreSQL) the number and the size
+are compared, and with a checksum each number and all content, for which verify
+reads them all. Owners, privileges and comments are not compared, neither of
+tables nor of large objects.
 
 The files of an encrypted dump are checked as they are, so no key is needed.
 With --decrypt-key, verify also checks that this key opens each of them and

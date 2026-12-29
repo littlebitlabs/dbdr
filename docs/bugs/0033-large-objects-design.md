@@ -1,8 +1,63 @@
 # 0033 — PostgreSQL: large objects are in no dump (design)
 
 Research: [0033 research](0033-large-objects-research.md).
-**Waits for approval.** Nothing is implemented. Each decision has a
-recommendation; where one was measured, the numbers are in the research.
+**Approved with changes** (three reviews, 2026-12-29). All sixteen decisions
+are (a). The next section has the changes; where they differ from the parts
+below, they apply.
+
+## Changes the reviews require
+
+**Restore**
+
+1. *Decision 5.* Each object is created under `SET LOCAL ROLE <owner>`, not with
+   `ALTER ... OWNER` after it: 50,001 creations in one transaction held 6 locks.
+   The limit of a batch stays for grants and comments. From PostgreSQL 16 on the
+   check of the roles tests `SET`, before that `MEMBER`.
+2. *Default privileges (PostgreSQL 18).* Everything is revoked first, and then the
+   archived privileges are granted, also when there are none.
+3. *Decision 4.* The refusal says that `DROP SCHEMA` and `DROP TABLE` leave large
+   objects in place, and the ways out: a new database, or `lo_unlink` in steps.
+4. *Decision 9.* "It is there after the check, so it is ours" is out. The state
+   has the last oid that is committed (in memory without `--resume`), and before
+   each `COMMIT` the ID of the transaction. `txid_status` settles a batch that is
+   in doubt. Only objects up to that oid are skipped; any other that is taken is
+   a refusal.
+5. The check for taken numbers is between reading the `--resume` state and applying
+   the schema.
+6. The data entry is always read to its end, also if everything in it is skipped, so
+   that the checksum of the zip entry is checked.
+7. *The list in the archive is hostile input.* Privileges are fields, `SELECT` and
+   `UPDATE` only; `PUBLIC` is not a role called "PUBLIC"; names go through
+   `quoteIdent`; the length of a line and of a piece is bounded before memory is
+   taken, and the dump keeps to the same bounds; oids ascend; offset and length
+   stay within the size, and the size within 4 TiB.
+
+**Dump**
+
+8. *Decision 14.* The right to read goes by `USAGE` of a role, not `MEMBER`.
+9. `statement_timeout` is 0 while large objects are read, and while they are
+   loaded.
+10. A resumed dump in which a table is new although the large objects are finished
+    is refused, or reads them again.
+11. A page that is short or missing inside a piece counts as zeros. The test
+    compares with the server's `sha256(lo_get())`, not with what dbdr reads.
+12. *Decision 8.* `Base.Has` counts large objects. If the base has some and the run
+    leaves them out, the dump is refused, not the restore.
+13. The new flag is among the settings that a resumed run compares, for a dump and
+    for a restore. The large objects are not in the list of tables.
+
+**Manifest and `verify`**
+
+14. *Decision 10.* One running SHA-256 over number, size and content, by oid, not
+    a sum. Sealing the checksums covers it.
+15. `verify` with a login that cannot read every object says "not compared", not
+    "verified". It does not compare owners, privileges and comments, and says so.
+
+**Silent cases**
+
+16. A database without tables, and `--dry-run`, name the objects.
+
+Cut: the names of `oid` and `lo` columns in the message of a portable dump.
 
 ## The rule
 
@@ -339,3 +394,38 @@ image; the logins above come close.
 About 1,050 lines of Go, 450 of unit tests, 250 of the integration script and 120
 of documentation. Most is in a new file for reading, writing and loading them;
 the rest is in the restore, `verify`, the manifest, increments and the dry run.
+
+## As implemented
+
+- **The checksum (change 14)** takes number and size of every object first, and then
+  number, offset, length and bytes of every piece, because the list comes before
+  the content. It needs no second read. It does not depend on how the login reads,
+  nor on holes.
+- **Change 10** is a refusal.
+- **One transaction** holds at most 1,000 objects or 16 MiB, and at most 200 with
+  privileges or a comment. The last one is committed after both entries were read
+  to their end.
+- **An owner that default privileges keep from its own object** gets a `GRANT`
+  before the content is written; the `REVOKE` after it takes that back.
+- **A restore that goes on also counts what it had loaded.** If something else
+  removed one of these, it is refused.
+- **`--strict-schema`** no longer fails on large objects. A schema file without
+  `--schema-output`'s data dump names them on the terminal and in the manifest; the
+  file itself always has a line about them.
+- **`GRANT` that changes nothing in effect**, such as one that is taken back, turns
+  the default privileges of an object into a list. An increment takes that for a
+  change, and holds all objects.
+- **Size**: about 2,300 lines of Go, 1,100 of unit tests and 340 of the integration
+  script. The estimate was 1,050, 450 and 250.
+- **Measured** in the test: 20,000 objects with owner, privileges and comment, and
+  one of 400 MiB: 26 MiB of memory to dump, 46 MiB to load.
+- **An object with a byte at the highest place, just below 4 TiB, and a hole before
+  it** is dumped, restored and verified in under a second by a login that may
+  read `pg_largeobject`. With `lo_get` the server sends the zeros of the hole: 10 GiB
+  took 30 seconds, so 4 TiB would take over three hours.
+- 200,000 objects of 32 bytes took 1.2 seconds to dump and 2.2 to load.
+- **Not tried**: PostgreSQL before 17, a managed service, an object of 100 GiB of
+  content, large objects in a dump to object storage (they go through the same
+  writer as tables).
+- That a table is new after the large objects are written is tried by killing a
+  dump in that moment. It is short, so the test tries up to 20 times.

@@ -32,26 +32,29 @@ func TestFilterNativeEntries(t *testing.T) {
 	archive := func() []nativeEntry {
 		return []nativeEntry{{Database: "shop", Table: "public.orders"}, {Database: "shop", Table: "public.items"}, {Database: "shop", Table: "audit.orders"}}
 	}
-	got, err := filterNativeEntries(archive(), mustFilter(t, []string{"items"}, nil), config.Postgres, "a.zip")
+	got, err := filterNativeEntries(archive(), mustFilter(t, []string{"items"}, nil), config.Postgres, "a.zip", false)
 	if err != nil || entryNames(got) != "public.items" {
 		t.Errorf("one table of the archive: got %q, %v", entryNames(got), err)
 	}
-	got, err = filterNativeEntries(archive(), mustFilter(t, []string{"orders"}, []string{"audit.*"}), config.Postgres, "a.zip")
+	got, err = filterNativeEntries(archive(), mustFilter(t, []string{"orders"}, []string{"audit.*"}), config.Postgres, "a.zip", false)
 	if err != nil || entryNames(got) != "public.orders" {
 		t.Errorf("got %q, %v", entryNames(got), err)
 	}
-	if got, err := filterNativeEntries(archive(), nil, config.Postgres, "a.zip"); err != nil || len(got) != 3 {
+	if got, err := filterNativeEntries(archive(), nil, config.Postgres, "a.zip", false); err != nil || len(got) != 3 {
 		t.Errorf("no filter: got %d, %v", len(got), err)
 	}
-	if _, err := filterNativeEntries(archive(), mustFilter(t, []string{"nope"}, nil), config.Postgres, "a.zip"); err == nil || !strings.Contains(err.Error(), "a.zip") {
+	if _, err := filterNativeEntries(archive(), mustFilter(t, []string{"nope"}, nil), config.Postgres, "a.zip", false); err == nil || !strings.Contains(err.Error(), "a.zip") {
 		t.Errorf("unmatched include: got %v", err)
 	}
-	if _, err := filterNativeEntries(archive(), mustFilter(t, nil, []string{"*"}), config.Postgres, "a.zip"); err == nil {
+	if _, err := filterNativeEntries(archive(), mustFilter(t, nil, []string{"*"}), config.Postgres, "a.zip", false); err == nil {
 		t.Error("excluding everything must be an error")
 	}
 	// ClickHouse has no schemas: a dot is part of the table's name.
 	ch := []nativeEntry{{Database: "shop", Table: "a.b"}}
-	if _, err := filterNativeEntries(ch, mustFilter(t, []string{"b"}, nil), config.ClickHouse, "a.zip"); err == nil {
+	if got, err := filterNativeEntries(archive(), mustFilter(t, nil, []string{"*"}), config.Postgres, "a.zip", true); err != nil || len(got) != 0 {
+		t.Errorf("no table, and large objects: %v %v", got, err)
+	}
+	if _, err := filterNativeEntries(ch, mustFilter(t, []string{"b"}, nil), config.ClickHouse, "a.zip", false); err == nil {
 		t.Error("ClickHouse: b must not match the table a.b")
 	}
 }

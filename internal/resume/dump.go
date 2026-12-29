@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -39,11 +40,13 @@ type Dump struct {
 
 type dumpState struct {
 	head
-	Report    *report.Run            `json:"report"`
-	Databases []string               `json:"finished_databases,omitempty"`
-	Files     []string               `json:"files,omitempty"` // of the finished databases
-	Tables    map[string]*Finished   `json:"finished_tables"`
-	Outputs   map[string]outputState `json:"outputs"`
+	Report    *report.Run          `json:"report"`
+	Databases []string             `json:"finished_databases,omitempty"`
+	Files     []string             `json:"files,omitempty"` // of the finished databases
+	Tables    map[string]*Finished `json:"finished_tables"`
+	// LargeObjects are the databases whose large objects are written.
+	LargeObjects []string               `json:"finished_large_objects,omitempty"`
+	Outputs      map[string]outputState `json:"outputs"`
 	// Whole is true when all outputs are, and the run was giving them
 	// their names.
 	Whole bool `json:"whole,omitempty"`
@@ -141,7 +144,7 @@ func (d *Dump) Begun(database string) bool {
 			return true
 		}
 	}
-	return false
+	return d.LargeObjectsFinished(database)
 }
 
 // CheckTables compares the finished tables of database with the tables
@@ -227,6 +230,40 @@ func (d *Dump) TableDone(ctx context.Context, o *Output, database, table string,
 		return err
 	}
 	return d.save()
+}
+
+// LargeObjectsDone is TableDone for the large objects of database, which are
+// written after all of its tables.
+func (d *Dump) LargeObjectsDone(o *Output, database string) error {
+	if d == nil {
+		return nil
+	}
+	d.state.LargeObjects = append(d.state.LargeObjects, database)
+	if ok, err := o.settle(); err != nil || !ok {
+		return err
+	}
+	return d.save()
+}
+
+// LargeObjectsFinished reports whether the large objects of database are
+// written.
+func (d *Dump) LargeObjectsFinished(database string) bool {
+	return d != nil && slices.Contains(d.state.LargeObjects, database)
+}
+
+// CheckNoneNew refuses to go on if a table of database is still to be read
+// though its large objects are written: it was created since, and its rows can
+// refer to objects that the dump does not have.
+func (d *Dump) CheckNoneNew(database string, tables []string) error {
+	if !d.LargeObjectsFinished(database) {
+		return nil
+	}
+	for _, t := range tables {
+		if d.Finished(database, t) == nil {
+			return refuse("--resume=%s cannot be continued: %s.%s was created since, and the large objects of the database, which its rows may refer to, are in the dump already. Delete the file to start from the beginning", d.f.path, database, t)
+		}
+	}
+	return nil
 }
 
 // DatabaseDone records that database is finished: its outputs are closed,
