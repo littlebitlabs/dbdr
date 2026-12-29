@@ -1,9 +1,8 @@
 # 0026 — Dumps that leave something out, or change it, without a word (research)
 
 Researched on 2026-12-29 with dbdr built from `8cde15d`, against ClickHouse
-26.10.40.7 and PostgreSQL 17.10. Line numbers are of that commit. No issue
-is open yet. The proposed fix is in the
-[0026 design](0026-silent-omissions-design.md).
+26.10.40.7 and PostgreSQL 17.10. Line numbers are of that commit. The
+fix is in the [0026 design](0026-silent-omissions-design.md).
 
 ## Summary
 

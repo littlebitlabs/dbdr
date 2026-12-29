@@ -1989,9 +1989,10 @@ scripts/build.sh --clean --archive    # wipe dist/ first
 VERSION=v1.2.3 scripts/build.sh       # pin the embedded version string
 ```
 
-Every run writes `dist/checksums.txt` (sha256, verifiable with `shasum -a
-256 -c checksums.txt` or `sha256sum -c checksums.txt`). Check the embedded
-version of any binary with `dbdr --version`.
+Every run writes `dist/checksums.txt`, the sha256 of each binary. Check it in
+`dist/` with `shasum -a 256 -c checksums.txt` or `sha256sum -c checksums.txt`.
+With `--archive` the binaries are packed and removed, so unpack the archives
+beside it first. Check the embedded version of any binary with `dbdr --version`.
 
 ## License
 

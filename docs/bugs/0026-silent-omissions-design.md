@@ -1,7 +1,43 @@
 # 0026 — Dumps that leave something out, or change it, without a word (design)
 
 Research: [0026 research](0026-silent-omissions-research.md).
-**Not approved yet.** Five decisions are marked below.
+**Approved on 2026-12-29** by three independent reviews, with the recommended
+option of each of the five decisions marked below and the changes listed next,
+and implemented the same day; see "As implemented" at the end.
+
+## Changes the reviews require
+
+1. **Values (part 1).** Every output setting that changes the text is set for
+   the query, and a login's own setting cannot change it. A login with
+   `readonly = 1` may not set one: only if it needs to, the dump is refused,
+   exit 4, before anything is written, and `--dry-run` says it too. `Variant`,
+   `Dynamic`, `JSON` and `Geometry` are refused in this format, since the
+   text of a value does not say its type. `SET date_time_input_format` is in
+   every file with rows and on dbdr's own connection.
+2. **Names (part 3).** One function makes a table's key everywhere: the state
+   file, `columns.json`, the increments and the restore. The names in an
+   archive are unescaped from version 5 on only. A database's name can have a
+   `/`. The state file gets a new version. An increment is refused if a schema
+   has a `.` or `%` and the base was made before. The documentation says what
+   the manifest and the result JSON show.
+3. **PostgreSQL, written.** Also: `EXCLUDE` constraints, and unique indexes
+   that a foreign key uses, both of which vanished; the name of an identity
+   sequence and its grants; options of the TOAST table, of columns and of
+   indexes; access methods of extensions; the names and `NO INHERIT` of `NOT
+   NULL` in PostgreSQL 18; the comment on the database. Collations of every
+   provider, with owner, drop and comment. `SET STORAGE` and `SET COMPRESSION`
+   come before the rows. Comments that every database or extension starts with
+   are not written.
+4. **PostgreSQL, reported.** Also: foreign-data wrappers, user mappings by
+   server and role, and the owner, privileges and connection limit of the
+   database. Settings by name only. The locale and encoding are in the file,
+   and a restore says if they differ. A line about a table follows
+   `--include-table` and `--exclude-table`.
+5. **Rights.** The right to read a sequence is looked at before it is read: an
+   error would end the snapshot. A standby has no value of an unlogged one.
+6. **Tests.** `pg_dump --schema-only` of source and restored database, on 17
+   and 18, also after a restore by a login that is not a superuser; an archive
+   made before; an older dbdr refuses version 5.
 
 The rule behind all parts: a dump holds what the source has, or says by name
 what it does not hold, or fails.
@@ -209,9 +245,8 @@ By a person, about ten minutes:
 3. Compare `pg_dump --schema-only` of source and restored database.
 4. Follow the new `checksums.txt` text after `build.sh --local --archive`.
 
-Not covered by a test: security labels, unless a label provider can be put
-into the test image. The query is tested against an empty catalog. This needs
-the reviewer's consent.
+Not covered by a test: security labels, since no test image has a label
+provider. The query runs against an empty catalog.
 
 ## Documentation
 
@@ -227,3 +262,44 @@ the reviewer's consent.
   SQL dumps of ClickHouse with binary strings, `Time`, `Variant`, `Dynamic`,
   `JSON` or wide integers should be taken again; PostgreSQL dumps never held
   large objects; check sequences after restoring an older dump.
+
+## As implemented
+
+- A `NOT NULL` with a name of its own, the link of a typed table (`OF type`)
+  and statistics targets of indexed expressions are written as well: `pg_dump`
+  showed them as differences.
+- **The owner of the database does not fail `--strict-schema`.** It is named,
+  unless it is the server's first superuser. Every database has an owner, so
+  with a failure the flag could not pass for most databases.
+- Privileges given on an extension's own objects are reported. They were on no
+  list.
+- A sequence that the login may use but not read has its value from
+  `pg_sequences`, if it was used. If not, it is reported.
+- `--dry-run` no longer fails for a sequence that may not be read, since the
+  dump does not either. It names it.
+- The comment on the database is set with `current_database()`, so that a
+  schema file edited for another name still applies.
+- Two refusals of [bug 0029](0029-name-quoting-design.md) are gone, because
+  the escaped names make them needless: two PostgreSQL tables that read the
+  same as `schema.table`, and a native dump of a database with a `/` in its
+  name. An archive by an older dbdr does not say where the schema's name ends.
+  If the destination has no table with the first dot as the end, the restore
+  takes the one that reads the same.
+- `testdata/catalogs.txt` is the list of catalogs. A unit test compares it with
+  the queries, and `pg-schema-complete` with the server.
+
+Integration cases: `ch-sql-types`, `pg-dotted-names`, `pg-schema-complete` and
+`pg-reported`.
+
+Not tested: ClickHouse 24.8, of which no image was at hand; security labels; a
+standby.
+
+Found on the way, and not part of this fix:
+
+- A view or table that belongs to an extension, such as that of
+  `pg_stat_statements`, is written as well as `CREATE EXTENSION`, and the
+  restore stops: "already exists".
+- `--add-drop-statement` drops a materialized view with `DROP VIEW`, which the
+  server refuses.
+- The columns that a table made with `INHERITS` has from its parent become its
+  own. This is in "Known limitations".
