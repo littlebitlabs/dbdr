@@ -104,9 +104,38 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+  # A job of its own: the SBOM tool brings many modules with it, and here
+  # they never run beside the archives that ship. Only its *.cdx.json
+  # files go further.
+  sbom:
+    name: write SBOMs
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dbdr-${{ needs.build.outputs.version }}
+          path: dist
+      - run: scripts/sbom.sh dist
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sbom-${{ needs.build.outputs.version }}
+          path: dist/*.cdx.json
+          if-no-files-found: error
+          retention-days: 14
+
   publish:
     name: publish GitHub Release
-    needs: build
+    needs: [build, sbom]
     if: github.ref_type == 'tag'
     runs-on: ubuntu-latest
     # The only job that can write. It runs no repository code: it signs
@@ -120,6 +149,17 @@ jobs:
         with:
           name: dbdr-${{ needs.build.outputs.version }}
           path: dist
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: sbom-${{ needs.build.outputs.version }}
+          path: sbom
+
+      - name: add the SBOMs to the checksums
+        run: |
+          mv sbom/*.cdx.json dist/
+          cd dist
+          sha256sum *.cdx.json >> SHA256SUMS
+          sha256sum -c SHA256SUMS
 
       - name: attest build provenance
         if: github.event.repository.visibility == 'public'
@@ -128,6 +168,7 @@ jobs:
           subject-path: |
             dist/*.tar.gz
             dist/*.zip
+            dist/*.cdx.json
             dist/checksums.txt
             dist/SHA256SUMS
 
@@ -145,4 +186,4 @@ jobs:
             --verify-tag \
             --title "dbdr $VERSION" \
             --generate-notes \
-            dist/*.tar.gz dist/*.zip dist/checksums.txt dist/SHA256SUMS
+            dist/*.tar.gz dist/*.zip dist/*.cdx.json dist/checksums.txt dist/SHA256SUMS
