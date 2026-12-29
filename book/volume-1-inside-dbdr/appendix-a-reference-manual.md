@@ -108,6 +108,9 @@ key's SPKI DER form. The design note,
 | `--password-file` | | | read the password from this file (A.2); also on `restore` and `list-databases` |
 | `--fetch-batch-size` | | `100000` | rows per piece or range for large tables |
 | `--fetch-retries` | | `5` | retries per piece on a network error; `0` means none |
+| `--max-threads` | | server's | threads per query; on Postgres, processes counting parallel workers; also on `restore` and `verify` |
+| `--max-memory` | | server's | ClickHouse: memory per query, e.g. `500MiB`; also on `restore` and `verify` |
+| `--max-rate` | | none | bytes per second to and from the server, e.g. `20MB`, at least `256KiB`; also on `restore` and `verify` |
 
 Rules that `config.Parse` enforces:
 
@@ -117,6 +120,7 @@ Rules that `config.Parse` enforces:
   given. `--fetch-retries` must not be negative.
 - For Postgres, `--format=sql` requires `--only=schema`. The SQL data
   path isn't implemented yet.
+- `--max-memory` is refused for Postgres, which has no such limit.
 
 ## A.4 Restore flags
 
@@ -132,6 +136,7 @@ Rules that `config.Parse` enforces:
 | `--data` | `-d` | | a `.zip` or a `.dbdata` file |
 | `--database` | `-db` | the schema's name | destination database, created by a portable schema restore if it doesn't exist; required for a `.dbdata` given without a schema |
 | `--fetch-retries` | | `5` | |
+| `--max-threads`, `--max-memory`, `--max-rate` | | | as for a dump |
 | `--append` | | off | load a native archive into tables that already hold rows |
 | `--section` | | all | Postgres: apply only `pre-data` or `post-data` of the schema file (`post-data` includes owners and grants; not with `--data`) |
 | `--no-owner` | | off | Postgres: leave out `ALTER ... OWNER TO`; the restoring login owns everything |
@@ -163,6 +168,7 @@ recorded size, with the recorded SHA-256. It needs no server.
 |---|---|---|---|
 | `--username` | `-un` | | connect, and also check a database restored from the dump: each table present, with the recorded rows and (same engine, if recorded) checksum |
 | `--hostname`, `--port-number`, `--tls`..., `--password-file` | | as for a dump | |
+| `--max-threads`, `--max-memory`, `--max-rate` | | | as for a dump |
 | `--engine` | `-e` | the dump's own | the engine of that server |
 | `--database` | `-db` | the dump's own | the name the dump's one database was restored under |
 | `--decrypt-key` | | | also check that this key opens every encrypted file, and compare the encrypted checksums (A.2b) |

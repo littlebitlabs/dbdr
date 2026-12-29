@@ -89,7 +89,7 @@ ALL_CASES=(ch-sql ch-native ch-portable-ch ch-portable-pg pg-native pg-portable-
   ch-native-memory ch-native-failed-read ch-null-key pg-null-key ch-native-faults
   ch-mv-history ch-restore-beside pg-restore-beside pg-partitions
   pg-generated pg-fk-cycle pg-password-file pg-left-out ch-writes-during-dump table-filter pg-snapshot manifest-verify exit-codes dry-run
-  pg-objects pg-load-order pg-row-security pg-vector ch-encrypt pg-encrypt)
+  pg-objects pg-load-order pg-row-security load-limits pg-vector ch-encrypt pg-encrypt)
 [ ${#CASES[@]} -eq 0 ] && CASES=("${ALL_CASES[@]}")
 for c in "${CASES[@]}"; do
   [[ " ${ALL_CASES[*]} " == *" $c "* ]] || { echo "unknown case: $c" >&2; exit 2; }
@@ -1586,6 +1586,106 @@ PY
   echo "ok   dry-run (the JSON result lists the checks)"
   pg_q $IT_NAME-pg-src it_dry "DROP OWNED BY it_reader; DROP ROLE it_reader" >/dev/null
   pg_q $IT_NAME-pg-dst it_dry "DROP OWNED BY it_reader; DROP ROLE it_reader" >/dev/null
+}
+
+# Issue #30: --max-threads, --max-memory and --max-rate. dbdr runs under a
+# login of its own, so the servers' logs show its queries and no others.
+now_ms() { python3 -c 'import time; print(int(time.time() * 1000))'; }
+# lim_timed <file for the milliseconds> <command>...
+lim_timed() {
+  local f="$1" a rc=0; shift
+  a=$(now_ms); "$@" >"$WORK/lim.out" 2>&1 || rc=$?
+  echo $(($(now_ms) - a)) > "$f"
+  [ $rc -eq 0 ] || { cat "$WORK/lim.out" >&2; return $rc; }
+}
+# lim_check <label> <ms> <bytes> <bytes per second> -- were they moved
+# under the rate, and not absurdly far under it?
+lim_check() {
+  local got=$(($3 * 1000 / $2))
+  if [ "$got" -gt "$4" ] || [ "$got" -lt $(($4 / 4)) ]; then
+    echo "FAIL load-limits ($1): $3 bytes in $2 ms is $got a second, want at most $4 and at least a quarter of it" >&2; return 1
+  fi
+  echo "ok   load-limits ($1: $got bytes a second, cap $4)"
+}
+case_load-limits() {
+  local c n ms
+  ch_fresh it_lim
+  for c in $IT_NAME-ch-src $IT_NAME-ch-dst; do
+    ch_q "$c" "DROP USER IF EXISTS it_lim"
+    ch_q "$c" "CREATE USER it_lim IDENTIFIED BY '$PASSWORD'"
+    ch_q "$c" "GRANT CURRENT GRANTS ON *.* TO it_lim"
+  done
+  ch_multi $IT_NAME-ch-src <<'SQL'
+CREATE TABLE it_lim.t (id UInt64, pad String) ENGINE = MergeTree ORDER BY id;
+INSERT INTO it_lim.t SELECT number, repeat(toString(cityHash64(number)), 2) FROM numbers(600000);
+SQL
+  local q="SELECT count(), sum(cityHash64(id, pad)) FROM it_lim.t" want
+  want="$(ch_q $IT_NAME-ch-src "$q")"
+  local rate=5000000 caps=(--max-threads=1 --max-memory=300MiB --max-rate=5MB)
+  local src=(-un=it_lim -pn="$CH_SRC_TCP" --http-port="$CH_SRC_HTTP" --tls=disable -db=it_lim)
+  # lim_log <container> <columns> -- over dbdr's own queries, then forgets them
+  lim_log() {
+    ch_q "$1" "SYSTEM FLUSH LOGS"
+    ch_q "$1" "SELECT $2 FROM system.query_log WHERE user = 'it_lim' AND type != 'QueryStart' FORMAT TSV" | tr '\t' ' '
+    ch_q "$1" "TRUNCATE TABLE system.query_log"
+  }
+  local held="count() > 0, countIf(Settings['max_threads'] != '1'), countIf(Settings['max_memory_usage'] != '314572800'), max(memory_usage) <= 314572800"
+
+  # Without the cap the same dump must be faster than the cap allows, or
+  # the checks below would pass on a slow machine with no cap at all.
+  lim_timed "$WORK/lim.ms" "$WORK/dbdr" "${src[@]}" --only=data -fmt=native -o="$WORK/lim0.zip"
+  n="$(lim_log $IT_NAME-ch-src "sum(read_bytes)")"; ms="$(cat "$WORK/lim.ms")"
+  [ $((n * 1000 / ms)) -gt $rate ] || { echo "FAIL load-limits: the uncapped dump is already under $rate bytes a second ($n in $ms ms)" >&2; return 1; }
+
+  local f
+  for f in "native -fmt=native --manifest-checksums --schema-output=$WORK/lim.sql -o=$WORK/lim.zip" "sql -fmt=sql -o=$WORK/lim-data.sql"; do
+    local kind="${f%% *}" args; read -ra args <<<"${f#* }"
+    lim_timed "$WORK/lim.ms" "$WORK/dbdr" "${src[@]}" "${caps[@]}" --only=data "${args[@]}"
+    local log; log="$(lim_log $IT_NAME-ch-src "sum(read_bytes), $held")"
+    expect_eq "load-limits (clickhouse $kind dump: every query has the limits and stayed in them)" "1 0 0 1" "${log#* }"
+    lim_check "clickhouse $kind dump, bytes read" "$(cat "$WORK/lim.ms")" "${log%% *}" $rate
+  done
+
+  lim_timed "$WORK/lim.ms" "$WORK/dbdr" restore -un=it_lim -pn="$CH_DST_TCP" --http-port="$CH_DST_HTTP" --tls=disable "${caps[@]}" -s="$WORK/lim.sql" -d="$WORK/lim.zip"
+  expect_eq "load-limits (clickhouse restore: every query has the limits and stayed in them)" "1 0 0 1" "$(lim_log $IT_NAME-ch-dst "$held")"
+  n="$(unzip -l "$WORK/lim.zip" | awk '/\.native$/ {s += $1} END {print s}')"
+  lim_check "clickhouse restore, bytes loaded" "$(cat "$WORK/lim.ms")" "$n" $rate
+  expect_eq "load-limits (clickhouse: the rows)" "$want" "$(ch_q $IT_NAME-ch-dst "$q")"
+
+  expect_fail "load-limits (a memory limit the query cannot meet)" "memory limit exceeded" \
+    "$WORK/dbdr" "${src[@]}" --max-memory=1kB --only=data -fmt=native -o="$WORK/lim-no.zip"
+  ch_q $IT_NAME-ch-src "ALTER USER it_lim SETTINGS readonly = 1"
+  expect_fail "load-limits (a login that may not change settings)" "readonly mode" \
+    "$WORK/dbdr" "${src[@]}" --max-threads=1 --only=data -fmt=native -o="$WORK/lim-no.zip"
+  for c in $IT_NAME-ch-src $IT_NAME-ch-dst; do ch_q "$c" "DROP USER it_lim"; done
+
+  pg_fresh it_lim
+  pg_load $IT_NAME-pg-src it_lim <<'SQL'
+CREATE TABLE t (id int PRIMARY KEY, pad text);
+INSERT INTO t SELECT g, repeat(md5(g::text), 2) FROM generate_series(1, 300000) g;
+ANALYZE;
+SQL
+  for c in $IT_NAME-pg-src $IT_NAME-pg-dst; do
+    pg_q "$c" postgres "DROP ROLE IF EXISTS it_lim" >/dev/null
+    pg_q "$c" postgres "CREATE ROLE it_lim LOGIN SUPERUSER PASSWORD '$PASSWORD'" >/dev/null
+    pg_q "$c" postgres "ALTER ROLE it_lim SET log_statement = 'all'" >/dev/null
+  done
+  q="SELECT count(*) || ' ' || sum(hashtext(t::text)::bigint) FROM t"
+  want="$(pg_q $IT_NAME-pg-src it_lim "$q")"
+  local pg=(-e=postgres -un=it_lim --tls=disable --max-threads=1 --max-rate=5MB)
+  lim_timed "$WORK/lim.ms" "$WORK/dbdr" "${pg[@]}" -pn="$PG_SRC" -db=it_lim --only=data -fmt=native --schema-output="$WORK/limp.sql" -o="$WORK/limp.zip"
+  n="$(unzip -l "$WORK/limp.zip" | awk '/\.native$/ {s += $1} END {print s}')"
+  lim_check "postgres dump, bytes sent" "$(cat "$WORK/lim.ms")" "$n" $rate
+  lim_timed "$WORK/lim.ms" "$WORK/dbdr" restore "${pg[@]}" -pn="$PG_DST" -s="$WORK/limp.sql" -d="$WORK/limp.zip"
+  lim_check "postgres restore, bytes loaded" "$(cat "$WORK/lim.ms")" "$n" $rate
+  expect_eq "load-limits (postgres: the rows)" "$want" "$(pg_q $IT_NAME-pg-dst it_lim "$q")"
+  for c in $IT_NAME-pg-src $IT_NAME-pg-dst; do
+    # grep -c reads to the end: grep -q would break docker's pipe.
+    [ "$(docker logs "$c" 2>&1 | grep -c "least(setting::int, 0)")" -gt 0 ] || { echo "FAIL load-limits: $c was not told to use no parallel workers" >&2; return 1; }
+    pg_q "$c" postgres "DROP DATABASE it_lim WITH (FORCE)" >/dev/null
+    pg_q "$c" postgres "DROP ROLE it_lim" >/dev/null
+  done
+  echo "ok   load-limits (postgres: both servers were told to use no parallel workers)"
 }
 
 # Issue #32: a pgvector column, with an index on it. The schema file

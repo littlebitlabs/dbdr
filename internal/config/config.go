@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/littlebitlabs/dbdr/internal/envelope"
+	"github.com/littlebitlabs/dbdr/internal/limit"
 	"github.com/littlebitlabs/dbdr/internal/report"
 	"github.com/littlebitlabs/dbdr/internal/tablefilter"
 )
@@ -148,6 +149,9 @@ type Config struct {
 	// is encrypted to. Empty writes plain files.
 	EncryptTo []*envelope.PublicKey
 
+	// Limits is --max-threads, --max-memory and --max-rate.
+	Limits limit.Limits
+
 	Output      string
 	Compression Compression
 	Format      Format
@@ -216,6 +220,8 @@ func Parse(args []string) (*Config, error) {
 
 	var fetchRetries int
 	fs.IntVar(&fetchRetries, "fetch-retries", 0, "Retry attempts per chunk on a transient network/connection error before giving up (default 5)")
+
+	limits := limit.RegisterFlags(fs)
 
 	passwordFile := RegisterPasswordFileFlag(fs)
 
@@ -319,6 +325,9 @@ func Parse(args []string) (*Config, error) {
 	if cfg.TLS, err = resolveTLS(); err != nil {
 		return nil, err
 	}
+	if cfg.Limits, err = limits(); err != nil {
+		return nil, err
+	}
 	cfg.HTTPPort = httpPort
 	if cfg.HTTPPort == 0 {
 		cfg.HTTPPort = DefaultHTTPPort(cfg.TLS.Enabled())
@@ -405,6 +414,10 @@ func (c *Config) applyDefaultsAndValidate() error {
 		return fmt.Errorf("unsupported --engine %q: must be one of clickhouse, postgres, mysql", c.DatabaseType)
 	}
 
+	if err := CheckLimits(c.DatabaseType, c.Limits); err != nil {
+		return err
+	}
+
 	if c.Username == "" {
 		return fmt.Errorf("--username (or -un) is required")
 	}
@@ -481,6 +494,14 @@ func (c *Config) applyDefaultsAndValidate() error {
 		c.Database = c.Databases[0]
 	}
 
+	return nil
+}
+
+// CheckLimits refuses a limit engine has no way to hold.
+func CheckLimits(engine DatabaseType, l limit.Limits) error {
+	if engine == Postgres && l.Memory != 0 {
+		return fmt.Errorf("--max-memory is for --engine=clickhouse: PostgreSQL has no limit on the memory of a query")
+	}
 	return nil
 }
 
@@ -650,6 +671,12 @@ need to touch them):
                            instead of read in one unbounded query
   --fetch-retries          Retry attempts per chunk on a transient network/connection
                            error before giving up (default 5)
+  --max-threads            Threads the server may use for one query; on Postgres, that
+                           many processes counting parallel workers
+  --max-memory             ClickHouse: memory one query may use, e.g. 500MiB; the
+                           server fails a query that needs more
+  --max-rate               Bytes per second to exchange with the server, e.g. 20MB,
+                           over all connections together (at least 256KiB)
   --compress               Compress the output as it's written: none, gzip, zip (default "none")
   --encrypt-to             Encrypt every file, as it is written, to the public key in
                            this PEM file (EC P-256, or RSA of 2048 bits or more);

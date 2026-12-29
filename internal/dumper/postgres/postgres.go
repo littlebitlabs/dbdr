@@ -28,6 +28,7 @@ import (
 
 	"github.com/littlebitlabs/dbdr/internal/config"
 	"github.com/littlebitlabs/dbdr/internal/dumper"
+	"github.com/littlebitlabs/dbdr/internal/limit"
 )
 
 func init() {
@@ -46,6 +47,7 @@ type Dumper struct {
 	username string
 	password string
 	tls      config.TLS
+	limits   limit.Limits
 
 	conns map[string]*pgx.Conn // database name -> live connection
 
@@ -76,6 +78,7 @@ func (d *Dumper) Connect(ctx context.Context, cfg *config.Config) error {
 	d.username = cfg.Username
 	d.password = cfg.Password
 	d.tls = cfg.TLS
+	d.limits = cfg.Limits
 
 	initialDB := cfg.Database
 	if initialDB == "" {
@@ -106,8 +109,22 @@ func (d *Dumper) ensureDB(ctx context.Context, database string) (*pgx.Conn, erro
 		return nil, fmt.Errorf("postgres: connect to database %q: %w", database, err)
 	}
 
+	if n := d.limits.Threads; n > 0 {
+		if _, err := conn.Exec(ctx, limitWorkersSQL(n)); err != nil {
+			_ = conn.Close(ctx)
+			return nil, fmt.Errorf("postgres: --max-threads: %w", err)
+		}
+	}
+
 	d.conns[database] = conn
 	return conn, nil
+}
+
+// limitWorkersSQL caps the parallel workers of a session's queries and
+// index builds so that a query runs in at most threads processes: its own
+// and the workers. It never raises what the server or the login has set.
+func limitWorkersSQL(threads int) string {
+	return fmt.Sprintf(`SELECT set_config(name, least(setting::int, %d)::text, false) FROM pg_settings WHERE name IN ('max_parallel_workers_per_gather', 'max_parallel_maintenance_workers')`, threads-1)
 }
 
 // snapshot returns the connection a dump of database reads through, with
@@ -181,6 +198,9 @@ func (d *Dumper) connConfig(database string) (*pgx.ConnConfig, error) {
 		return nil, fmt.Errorf("postgres: %w", err)
 	}
 	cc.TLSConfig = tlsCfg
+	if rate := d.limits.Rate; rate != nil {
+		cc.DialFunc = pgconn.DialFunc(rate.Dial(cc.DialFunc))
+	}
 	for _, fb := range cc.Fallbacks {
 		fb.TLSConfig = tlsCfg
 	}

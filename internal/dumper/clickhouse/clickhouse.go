@@ -4,9 +4,12 @@ package clickhouse
 
 import (
 	"context"
+	"crypto/tls"
 	"fmt"
 	"io"
+	"net"
 	"os"
+	"strconv"
 	"time"
 
 	ch "github.com/ClickHouse/clickhouse-go/v2"
@@ -14,6 +17,7 @@ import (
 
 	"github.com/littlebitlabs/dbdr/internal/config"
 	"github.com/littlebitlabs/dbdr/internal/dumper"
+	"github.com/littlebitlabs/dbdr/internal/limit"
 )
 
 func init() {
@@ -67,7 +71,7 @@ func clientOptions(cfg *config.Config) (*ch.Options, error) {
 	if err != nil {
 		return nil, fmt.Errorf("clickhouse: %w", err)
 	}
-	return &ch.Options{
+	opts := &ch.Options{
 		Addr: []string{fmt.Sprintf("%s:%d", cfg.Hostname, cfg.Port)},
 		Auth: ch.Auth{
 			Database: cfg.Database,
@@ -75,8 +79,64 @@ func clientOptions(cfg *config.Config) (*ch.Options, error) {
 			Password: cfg.Password,
 		},
 		TLS:         tlsCfg,
-		DialTimeout: 10 * time.Second,
-	}, nil
+		DialTimeout: dialTimeout,
+		Settings:    ch.Settings{},
+	}
+	for _, s := range querySettings(cfg.Limits) {
+		opts.Settings[s.name] = s.value
+	}
+	if rate := cfg.Limits.Rate; rate != nil {
+		// The client leaves TLS to a DialContext it is given.
+		dial := rate.Dial((&net.Dialer{Timeout: dialTimeout}).DialContext)
+		opts.DialContext = func(ctx context.Context, addr string) (net.Conn, error) {
+			c, err := dial(ctx, "tcp", addr)
+			if err != nil || tlsCfg == nil {
+				return c, err
+			}
+			tc := tls.Client(c, tlsCfg)
+			hctx, cancel := context.WithTimeout(ctx, dialTimeout)
+			defer cancel()
+			if err := tc.HandshakeContext(hctx); err != nil {
+				_ = c.Close()
+				return nil, err
+			}
+			return tc, nil
+		}
+		// The client's read timeout (five minutes) is for a whole block,
+		// which may take longer at the rate asked for. TCP keepalive
+		// still ends a connection to a dead server.
+		opts.ReadTimeout = 24 * time.Hour
+	}
+	return opts, nil
+}
+
+const dialTimeout = 10 * time.Second
+
+type setting struct{ name, value string }
+
+// querySettings is what --max-threads, --max-memory and --max-rate add
+// to every query, over TCP and HTTP alike.
+func querySettings(l limit.Limits) []setting {
+	var s []setting
+	if l.Threads > 0 {
+		s = append(s, setting{"max_threads", strconv.Itoa(l.Threads)})
+	}
+	if l.Memory > 0 {
+		s = append(s, setting{"max_memory_usage", strconv.FormatInt(l.Memory, 10)})
+	}
+	if n := l.Rate.PerSecond(); n > 0 {
+		s = append(s,
+			// The connections are paced by dbdr. This paces reads that
+			// send nothing: range boundaries and checksums.
+			setting{"max_execution_speed_bytes", strconv.FormatInt(n, 10)},
+			// From the start of the query, not after ten seconds.
+			setting{"timeout_before_checking_execution_speed", "0"},
+			// A query slowed on purpose must not be ended for being slow.
+			setting{"min_execution_speed", "0"},
+			setting{"min_execution_speed_bytes", "0"},
+		)
+	}
+	return s
 }
 
 // Close releases the underlying connection.

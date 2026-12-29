@@ -138,6 +138,26 @@ This applies to SQL dumps only. It sets how many rows go into each
 fine for reading, but terrible to replay into ClickHouse. Use thousands
 or tens of thousands.
 
+## Sharing the server
+
+A backup of a busy server should not take all of it. Three flags, on
+`dbdr`, `dbdr restore` and `dbdr verify`, cap what a run may use:
+
+| Flag | What it caps |
+|---|---|
+| `--max-threads=1` | threads per query; on Postgres, parallel workers |
+| `--max-memory=500MiB` | memory per query (ClickHouse only). A query that needs more fails, and the dump with it, so leave room |
+| `--max-rate=20MB` | bytes per second to and from the server, all connections together |
+
+Work out the rate from the time you have: 200 GB of table data in an
+eight-hour night needs at least 7 MB a second. Leave a margin, and
+remember that a Postgres dump holds its snapshot, and so holds back
+vacuum, until it ends.
+
+A ClickHouse login with `readonly = 1` cannot use these flags; give it
+`readonly = 2`, or put `max_threads` and `max_memory_usage` in its
+settings profile, where they hold whatever the command line says.
+
 ## Choosing a sort key
 
 You rarely choose a sort key for `dbdr`'s sake. But when a table falls

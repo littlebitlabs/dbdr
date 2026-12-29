@@ -501,10 +501,11 @@ func httpFetchNativeOnce(ctx context.Context, f *nativeFetcher, database, query 
 		return false, err
 	}
 
-	u := fmt.Sprintf("%s/?database=%s", httpBaseURL(f.cfg), url.QueryEscape(database))
+	params := url.Values{"database": {database}}
 	if f.waitEnd {
-		u += "&wait_end_of_query=1"
+		params.Set("wait_end_of_query", "1")
 	}
+	u := queryURL(f.cfg, params)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, u, strings.NewReader(query))
 	if err != nil {
 		return false, err
@@ -563,7 +564,17 @@ func newHTTPClient(cfg *config.Config) (*http.Client, error) {
 	}
 	tr := http.DefaultTransport.(*http.Transport).Clone()
 	tr.TLSClientConfig = tlsCfg
+	tr.DialContext = cfg.Limits.Rate.Dial(tr.DialContext)
 	return &http.Client{Transport: tr}, nil
+}
+
+// queryURL is the address of a query with these parameters and the
+// settings that limit its load.
+func queryURL(cfg *config.Config, params url.Values) string {
+	for _, s := range querySettings(cfg.Limits) {
+		params.Set(s.name, s.value)
+	}
+	return httpBaseURL(cfg) + "/?" + params.Encode()
 }
 
 // httpBaseURL is the scheme, host and port of ClickHouse's HTTP(S)

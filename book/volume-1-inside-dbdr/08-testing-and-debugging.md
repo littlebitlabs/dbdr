@@ -86,10 +86,10 @@ Twelve more cases cover one fixed bug each, with their own small
 databases: `ch-null-key`, `pg-null-key`, `ch-native-memory`,
 `ch-native-failed-read`, `ch-native-faults`, `ch-mv-history`,
 `ch-restore-beside`, `pg-restore-beside`, `pg-partitions`,
-`pg-generated`, `pg-fk-cycle` and `pg-row-security`. Thirteen cover a feature each:
+`pg-generated`, `pg-fk-cycle` and `pg-row-security`. Fourteen cover a feature each:
 `pg-password-file`, `pg-left-out`, `ch-writes-during-dump`,
 `table-filter`, `pg-snapshot`, `manifest-verify`, `exit-codes`,
-`dry-run`, `pg-objects`, `pg-load-order`, `ch-encrypt`, `pg-encrypt`
+`dry-run`, `pg-objects`, `pg-load-order`, `load-limits`, `ch-encrypt`, `pg-encrypt`
 and `pg-vector`. The two `encrypt` cases stop a running dump and look for
 a marker value in every file it has on disk, then do the same after
 killing it; the same look at a plain dump must find the marker, or the

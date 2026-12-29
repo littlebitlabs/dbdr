@@ -27,6 +27,7 @@ type Config struct {
     DataCompact, DumpMVData       bool
     AddDropStatement              bool
     FetchBatchSize, FetchRetries  int
+    Limits                        limit.Limits // threads, memory, *limit.Rate
 
     Output      string
     Compression Compression

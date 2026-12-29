@@ -100,6 +100,17 @@ integration() {
     "$RUNNER" scripts/integration.sh $cases
 }
 
+# Fetch the servers' images first: a registry that drops one request
+# should not cost a shard.
+for image in "$(sed -n 's/^CH_IMAGE=.*:-\(.*\)}"$/\1/p' scripts/integration.sh)" "$(sed -n 's/^PG_IMAGE=.*:-\(.*\)}"$/\1/p' scripts/integration.sh)" "$PG18"; do
+  docker image inspect "$image" >/dev/null 2>&1 && continue
+  for try in 1 2 3 4; do
+    docker pull -q "$image" >/dev/null && break
+    [ $try -lt 4 ] || { echo "FAIL could not pull $image"; exit 1; }
+    sleep $((try * 5))
+  done
+done
+
 RUNS=("pg17a|19000||" "pg17b|19010||" "pg18a|19020|$PG18|1" "pg18b|19030|$PG18|1")
 for ((i = 0; i < ${#RUNS[@]}; i += JOBS)); do
   for run in "${RUNS[@]:i:JOBS}"; do

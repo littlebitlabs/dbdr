@@ -51,7 +51,7 @@ func (l *nativeLoader) wait(d time.Duration) {
 // response body. wait_end_of_query makes the server finish the statement
 // before it answers, so a failure is always an error status.
 func (l *nativeLoader) query(ctx context.Context, statement string) (string, error) {
-	u := fmt.Sprintf("%s/?wait_end_of_query=1", httpBaseURL(l.cfg))
+	u := queryURL(l.cfg, url.Values{"wait_end_of_query": {"1"}})
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, u, strings.NewReader(statement))
 	if err != nil {
 		return "", err
@@ -240,10 +240,11 @@ func httpInsertNative(ctx context.Context, client *http.Client, cfg *config.Conf
 	}
 	defer r.Close()
 
-	u := fmt.Sprintf("%s/?database=%s&query=%s", httpBaseURL(cfg), url.QueryEscape(database), url.QueryEscape(query))
+	params := url.Values{"database": {database}, "query": {query}}
 	if queryID != "" {
-		u += "&query_id=" + url.QueryEscape(queryID)
+		params.Set("query_id", queryID)
 	}
+	u := queryURL(cfg, params)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, u, r)
 	if err != nil {
 		return err

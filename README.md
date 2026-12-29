@@ -114,6 +114,7 @@ need to touch them):
 | `--dump-mv-data` | The default since v0.11; still accepted so older scripts keep working. `--dump-mv-data=false` means `--rebuild-mv-data` |
 | `--fetch-batch-size` | Rows fetched per query for tables with a usable sorting key (default 100000) -- see below |
 | `--fetch-retries` | Retry attempts per chunk on a network error before giving up (default 5). An error the server itself reports is never retried |
+| `--max-threads`, `--max-memory`, `--max-rate` | Limit the load on the server: threads per query, memory per query (ClickHouse), bytes per second. Also on `restore` and `verify` -- see [Limiting the load](#limiting-the-load---max-threads---max-memory---max-rate) |
 | `--compress` | Compress the output as it's written: `none`, `gzip`, `zip` (default `none`) |
 | `--encrypt-to` | Encrypt every file, as it is written, to the public key in this PEM file; repeatable -- see [Encrypted dumps](#encrypted-dumps---encrypt-to) |
 
@@ -1354,6 +1355,37 @@ Tables with no usable sorting key (Log-family engines, or an explicit
 `ORDER BY tuple()`) fall back to the original single-query read, since
 there's no key to paginate by.
 
+## Limiting the load: `--max-threads`, `--max-memory`, `--max-rate`
+
+By default a query may use whatever the login's settings allow. On a
+server that also answers production queries, cap it:
+
+```sh
+dbdr -db=analytics -un=dumper --only=data --format=native \
+     --max-threads=1 --max-memory=500MiB --max-rate=20MB
+```
+
+| Flag | ClickHouse | PostgreSQL |
+|---|---|---|
+| `--max-threads=N` | `max_threads` on every query | at most N-1 parallel workers beside each query's own process, index builds included; never raises the server's setting |
+| `--max-memory=SIZE` | `max_memory_usage` on every query; the server fails a query that needs more, and so the run | refused: PostgreSQL has no such limit |
+| `--max-rate=SIZE` | bytes per second exchanged with the server, over all connections together, and the speed of each query inside the server | bytes per second exchanged with the server, over all connections together |
+
+A size is a number of bytes, or a number with `kB`, `MB`, `GB` (powers of
+1000) or `KiB`, `MiB`, `GiB` (powers of 1024). The lowest rate is
+`256KiB`. All three work the same on `dbdr restore` and `dbdr verify`.
+
+- **ClickHouse logins with `readonly = 1`** may not change settings, so
+  the server refuses their queries when a limit is given. Give the login
+  `readonly = 2`, or put the limits in its settings profile.
+- **On ClickHouse, `--max-threads` and `--max-memory` replace the
+  profile's values**, upwards too. A constraint on the profile prevents
+  that.
+- **A slower Postgres dump holds its snapshot for longer**, and vacuum
+  cannot remove dead rows meanwhile.
+- **On Postgres, `--max-rate` does not slow work that stays inside the
+  server**: `--manifest-checksums`, `verify`'s checksums, index builds.
+
 ## Compressed output: `--compress`
 
 `--compress=gzip` or `--compress=zip` wraps the output file in a streaming
@@ -1564,8 +1596,10 @@ The workflow then:
    checks that the Linux binary reports that version.
 4. Publishes a GitHub Release named after the tag. Its notes are
    generated from the commits since the previous tag. It carries the six
-   archives, `checksums.txt` (the binaries inside them) and `SHA256SUMS`
-   (the archives themselves).
+   archives, an SBOM for each (`dbdr_<version>_<os>_<arch>.cdx.json`,
+   CycloneDX: every Go module in that binary, and the Go version),
+   `checksums.txt` (the binaries inside the archives) and `SHA256SUMS`
+   (the archives and the SBOMs).
 5. On a public repository, attaches signed build provenance. It proves
    which workflow run and commit produced each file:
 

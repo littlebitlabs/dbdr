@@ -23,6 +23,7 @@ import (
 	"github.com/littlebitlabs/dbdr/internal/envelope"
 	"github.com/littlebitlabs/dbdr/internal/exitcode"
 	"github.com/littlebitlabs/dbdr/internal/formatver"
+	"github.com/littlebitlabs/dbdr/internal/limit"
 	"github.com/littlebitlabs/dbdr/internal/portable"
 	"github.com/littlebitlabs/dbdr/internal/report"
 	"github.com/littlebitlabs/dbdr/internal/schema"
@@ -46,6 +47,7 @@ type restoreArgs struct {
 	Database   string // destination database name; required for a .dbdata-only restore (no --schema given)
 
 	FetchRetries int
+	Limits       limit.Limits
 
 	// Key is --decrypt-key: the private key the dump's files are read
 	// with. nil means they are plain.
@@ -100,6 +102,7 @@ func runRestore(args []string) error {
 		Password:     password,
 		DatabaseType: rargs.DatabaseType,
 		FetchRetries: rargs.FetchRetries,
+		Limits:       rargs.Limits,
 		Database:     rargs.Database,
 		Tables:       rargs.Tables,
 		FireTriggers: rargs.FireTriggers,
@@ -906,6 +909,7 @@ func parseRestoreArgs(args []string) (*restoreArgs, error) {
 	var fetchRetries int
 	fs.IntVar(&fetchRetries, "fetch-retries", 5, "Retry attempts per table/statement on a transient network error")
 
+	limits := limit.RegisterFlags(fs)
 	tableFilter := config.RegisterTableFilterFlags(fs)
 	loadKey := config.RegisterDecryptKeyFlag(fs)
 
@@ -948,6 +952,13 @@ func parseRestoreArgs(args []string) (*restoreArgs, error) {
 	}
 	if ra.DatabaseType != config.Postgres && (section != "" || noOwner || ra.NoPrivileges || fireTriggers) {
 		return nil, fmt.Errorf("--section, --no-owner, --no-privileges and --fire-triggers are for --engine=postgres")
+	}
+	var lerr error
+	if ra.Limits, lerr = limits(); lerr != nil {
+		return nil, lerr
+	}
+	if lerr = config.CheckLimits(ra.DatabaseType, ra.Limits); lerr != nil {
+		return nil, lerr
 	}
 	tables, terr := tableFilter()
 	if terr != nil {
@@ -1090,6 +1101,12 @@ Flags:
   --fetch-retries          Retry attempts per table on a network error (default 5).
                            A native load is retried only when the table was empty
                            before it, and is emptied again first
+  --max-threads            Threads the server may use for one query; on Postgres, that
+                           many processes counting parallel workers
+  --max-memory             ClickHouse: memory one query may use, e.g. 500MiB; the
+                           server fails a query that needs more
+  --max-rate               Bytes per second to exchange with the server, e.g. 20MB,
+                           over all connections together (at least 256KiB)
 
 At least one of --schema/--data is required; both may be given together. When
 both are given, they must both be same-engine (schema.sql/.zip) or both

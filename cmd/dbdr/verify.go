@@ -13,11 +13,13 @@ import (
 	"github.com/littlebitlabs/dbdr/internal/dumper"
 	"github.com/littlebitlabs/dbdr/internal/envelope"
 	"github.com/littlebitlabs/dbdr/internal/exitcode"
+	"github.com/littlebitlabs/dbdr/internal/limit"
 	"github.com/littlebitlabs/dbdr/internal/report"
 )
 
 // verifyArgs holds the parsed flags of `dbdr verify`.
 type verifyArgs struct {
+	Limits   limit.Limits
 	Manifest string
 
 	// Connection flags. Username empty means: check the files only.
@@ -154,9 +156,12 @@ func verifyDatabase(out io.Writer, va *verifyArgs, run *report.Run) (int, error)
 	if port == 0 {
 		port = config.DefaultPort(engine, va.TLS.Enabled())
 	}
+	if err := config.CheckLimits(engine, va.Limits); err != nil {
+		return 0, usageError(err)
+	}
 	cfg := &config.Config{
 		Hostname: va.Hostname, Port: port, Username: va.Username, Password: password,
-		DatabaseType: engine, TLS: va.TLS,
+		DatabaseType: engine, TLS: va.TLS, Limits: va.Limits,
 	}
 	if len(run.Databases) > 0 {
 		cfg.Database = targetDatabase(va, run.Databases[0].Name)
@@ -252,6 +257,7 @@ func parseVerifyArgs(args []string) (*verifyArgs, error) {
 	resolveTLS := config.RegisterTLSFlags(fs)
 	passwordFile := config.RegisterPasswordFileFlag(fs)
 	loadKey := config.RegisterDecryptKeyFlag(fs)
+	limits := limit.RegisterFlags(fs)
 
 	if len(args) == 0 {
 		fs.Usage()
@@ -289,6 +295,9 @@ func parseVerifyArgs(args []string) (*verifyArgs, error) {
 		return nil, err
 	}
 	if va.Key, err = loadKey(); err != nil {
+		return nil, err
+	}
+	if va.Limits, err = limits(); err != nil {
 		return nil, err
 	}
 	if va.Username == "" && (va.Database != "" || va.Strict || va.DatabaseType != "") {
@@ -338,6 +347,8 @@ Flags:
                            before the table was read)
   --decrypt-key            Private key (PEM, readable by its owner only) of an
                            encrypted dump: check that it opens every file
+  --max-threads, --max-memory, --max-rate
+                           Limit the load on the server, as for a dump
   --result-json            Write one JSON result to this file ("-" for stdout; the
                            lines above then go to stderr)
   --tls                    verify-full (default) | require | disable
