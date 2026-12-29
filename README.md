@@ -39,6 +39,23 @@ before it's published, and every asset carries signed build provenance:
 gh attestation verify dbdr_<version>_<os>_<arch>.tar.gz --repo littlebitlabs/dbdr
 ```
 
+To check it on a machine without a network, take two more files there:
+the release's `dbdr_<version>_provenance.sigstore.json` (since v0.21.1),
+and the keys GitHub and Sigstore sign with, which any machine with a
+network can fetch:
+
+```
+gh attestation trusted-root > trusted_root.jsonl      # with a network
+
+gh attestation verify dbdr_<version>_<os>_<arch>.tar.gz --repo littlebitlabs/dbdr \
+  --bundle dbdr_<version>_provenance.sigstore.json --custom-trusted-root trusted_root.jsonl
+```
+
+The second command needs the `gh` tool, but no login and no network. Get
+`trusted_root.jsonl` from GitHub yourself, not from whoever gave you the
+archive: everything rests on it. Fetch it again now and then; the keys
+change, and an old file does not know the new ones.
+
 `go install github.com/littlebitlabs/dbdr/cmd/dbdr@latest` also works,
 but it builds with your own Go, so your Go decides which standard-library
 fixes the binary gets. Use a supported Go release (one of the two newest).
@@ -1769,7 +1786,10 @@ The workflow then:
    `checksums.txt` (the binaries inside the archives) and `SHA256SUMS`
    (the archives and the SBOMs).
 5. On a public repository, attaches signed build provenance. It proves
-   which workflow run and commit produced each file:
+   which workflow run and commit produced each file, and it is also in
+   the release, as `dbdr_<version>_provenance.sigstore.json`, for a check
+   without a network (see [Install](#install)). That file is the one
+   `SHA256SUMS` does not cover: it signs `SHA256SUMS`.
 
    ```sh
    gh attestation verify dbdr_v0.8.1_linux_amd64.tar.gz --repo littlebitlabs/dbdr

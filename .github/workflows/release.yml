@@ -3,7 +3,8 @@ name: Release
 # Pushing a version tag (v<major>.<minor>.<super-minor>, minor and
 # super-minor 1-99) runs the full CI, cross-compiles every platform with
 # scripts/build.sh, and publishes a GitHub Release with the archives,
-# checksums and (on a public repository) signed build provenance.
+# checksums and (on a public repository) signed build provenance, also
+# as a file that can be checked without a network.
 #
 # Run it by hand (Actions -> Release -> Run workflow) for a dry run: the
 # same checks and build, with the files kept as a workflow artifact and
@@ -162,6 +163,7 @@ jobs:
           sha256sum -c SHA256SUMS
 
       - name: attest build provenance
+        id: attest
         if: github.event.repository.visibility == 'public'
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
@@ -172,6 +174,23 @@ jobs:
             dist/checksums.txt
             dist/SHA256SUMS
 
+      # The signed statement itself, as a file of the release: with it and
+      # GitHub's trusted root, the files can be checked without a network
+      # (issue #34). It cannot be in SHA256SUMS, which it signs.
+      - name: add the provenance bundle to the release
+        if: github.event.repository.visibility == 'public'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUNDLE: ${{ steps.attest.outputs.bundle-path }}
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          out="dbdr_${VERSION}_provenance.sigstore.json"
+          cp "$BUNDLE" "$out"
+          for f in dist/*.tar.gz dist/*.zip dist/*.cdx.json dist/checksums.txt dist/SHA256SUMS; do
+            gh attestation verify "$f" --repo "$GITHUB_REPOSITORY" --bundle "$out"
+          done
+          mv "$out" dist/
+
       - name: note missing provenance
         if: github.event.repository.visibility != 'public'
         run: echo "::warning::repository is not public, so no build provenance was attached (GitHub only offers attestations for private repositories on Enterprise Cloud)"
@@ -181,9 +200,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ needs.build.outputs.version }}
         run: |
+          shopt -s nullglob # no bundle if the repository is not public
           gh release create "$VERSION" \
             --repo "$GITHUB_REPOSITORY" \
             --verify-tag \
             --title "dbdr $VERSION" \
             --generate-notes \
-            dist/*.tar.gz dist/*.zip dist/*.cdx.json dist/checksums.txt dist/SHA256SUMS
+            dist/*.tar.gz dist/*.zip dist/*.cdx.json dist/*.sigstore.json dist/checksums.txt dist/SHA256SUMS
