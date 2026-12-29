@@ -622,12 +622,13 @@ func spoolRange(ctx context.Context, copyOut copyOuter, spool *compress.Spool, r
 	return lastErr
 }
 
-// tableOf finds the table with this key. A table of an archive from before
-// names were escaped may have the dot in its schema's name: if no table has
-// the key itself, one whose schema and name read the same is taken.
-func tableOf(ctx context.Context, conn *pgx.Conn, key string) (schema, name string, err error) {
+// tableOf finds the table with this key. A name in an archive from before
+// names were escaped does not say where the schema's ends: with a dot in
+// what follows the first one the server is asked, and two tables that read
+// the same are refused, since rows could go into the wrong one.
+func tableOf(ctx context.Context, conn *pgx.Conn, cfg *config.Config, key string) (schema, name string, err error) {
 	schema, name = tablekey.SplitPostgres(key)
-	if !strings.Contains(name, ".") || tablekey.EscapedSchema(schema) {
+	if !cfg.PlainNames || !strings.Contains(name, ".") {
 		return schema, name, nil
 	}
 	plain := schema + "." + name
@@ -637,27 +638,19 @@ func tableOf(ctx context.Context, conn *pgx.Conn, key string) (schema, name stri
 		return "", "", fmt.Errorf("look up %s: %w", plain, err)
 	}
 	defer rows.Close()
-	var found []relRef
-	for rows.Next() {
-		var r relRef
-		if err := rows.Scan(&r.Schema, &r.Name); err != nil {
+	found := 0
+	for ; rows.Next(); found++ {
+		if err := rows.Scan(&schema, &name); err != nil {
 			return "", "", fmt.Errorf("look up %s: %w", plain, err)
 		}
-		if r.Schema == schema {
-			return schema, name, nil
-		}
-		found = append(found, r)
 	}
 	if err := rows.Err(); err != nil {
 		return "", "", fmt.Errorf("look up %s: %w", plain, err)
 	}
-	switch len(found) {
-	case 0:
-		return schema, name, nil
-	case 1:
-		return found[0].Schema, found[0].Name, nil
+	if found > 1 {
+		return "", "", exitcode.Wrap(exitcode.Refused, fmt.Errorf("the database has %d tables that read %q, which differ in where the schema's name ends, and the dump does not say which one it means: dbdr cannot tell them apart. Take a new dump, or leave the table out with --exclude-table", found, plain))
 	}
-	return "", "", exitcode.Wrap(exitcode.Refused, fmt.Errorf("the dump has a table %q, and the database has %d tables that read so: dbdr cannot tell which one it is", plain, len(found)))
+	return schema, name, nil
 }
 
 // HasRows reports whether database's table holds at least one row.
@@ -666,7 +659,7 @@ func (d *Dumper) HasRows(ctx context.Context, cfg *config.Config, database, tabl
 	if err != nil {
 		return false, err
 	}
-	schema, name, err := tableOf(ctx, conn, table)
+	schema, name, err := tableOf(ctx, conn, cfg, table)
 	if err != nil {
 		return false, err
 	}
@@ -707,7 +700,7 @@ func (d *Dumper) RestoreNative(ctx context.Context, cfg *config.Config, database
 		return err
 	}
 
-	schema, name, err := tableOf(ctx, conn, table)
+	schema, name, err := tableOf(ctx, conn, cfg, table)
 	if err != nil {
 		return err
 	}

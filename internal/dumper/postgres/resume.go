@@ -23,7 +23,7 @@ func (d *Dumper) EmptyTable(ctx context.Context, cfg *config.Config, database, t
 	if err != nil {
 		return err
 	}
-	schema, name, err := tableOf(ctx, conn, table)
+	schema, name, err := tableOf(ctx, conn, cfg, table)
 	if err != nil {
 		return err
 	}

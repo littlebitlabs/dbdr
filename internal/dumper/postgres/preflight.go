@@ -259,7 +259,7 @@ func (d *Dumper) PreflightRestore(ctx context.Context, cfg *config.Config, plan 
 		}
 	}
 	for _, t := range plan.Tables {
-		schema, name, err := tableOf(ctx, conn, t)
+		schema, name, err := tableOf(ctx, conn, cfg, t)
 		if err != nil {
 			return nil, err
 		}

@@ -127,6 +127,11 @@ type Config struct {
 	// The schema is "" if nothing says it. nil goes by the section alone.
 	PortableTable func(version int, section string) (schemaName, table string, err error)
 
+	// PlainNames says that the tables' names come from an archive or a
+	// manifest that does not escape them (see package tablekey): "a.b.c"
+	// can be a table of the schema a or of a.b.
+	PlainNames bool
+
 	// ResumeFile is --resume; Resume is the state kept in it, set up once
 	// the databases are known. nil for a dump that cannot be resumed.
 	ResumeFile string

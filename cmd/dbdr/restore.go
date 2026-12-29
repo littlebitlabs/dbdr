@@ -199,9 +199,11 @@ func runRestore(args []string) (err error) {
 	connCfg.PortableTable = files.resolve
 	// So is a chain of increments that is not whole (issue #35).
 	if rargs.DataPath != "" && !portableData {
-		if _, err := files.nativeData(rargs.DataPath, rargs.Increments); err != nil {
+		data, err := files.nativeData(rargs.DataPath, rargs.Increments)
+		if err != nil {
 			return err
 		}
+		connCfg.PlainNames = data.plain
 	}
 
 	fmt.Fprintf(safe.Stderr, "connecting to %s at %s:%d as %q...\n", rargs.DatabaseType, rargs.Hostname, rargs.Port, rargs.Username)

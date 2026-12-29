@@ -4318,6 +4318,13 @@ SQL
   pg_q $IT_NAME-pg-dst postgres "DROP DATABASE IF EXISTS it_dot_old" >/dev/null
   restore_pg_dst -s="$old/dots.sql" -d="$old/dots.zip"
   rc_is "pg-dotted-names (archive by v0.23.1)" 0 'table it_dot_old.x%25y.t: 7 rows, checksum as recorded' verify_ "$old/dots.zip.manifest.json" -un=postgres -pn="$PG_DST" --tls=disable
+  # Its a.b.c can be two tables here: refused, and neither gets a row.
+  pg_q $IT_NAME-pg-dst it_dot_old 'TRUNCATE a."b.c", "x%y".t; CREATE SCHEMA "a.b"; CREATE TABLE "a.b".c (LIKE a."b.c")' >/dev/null
+  rc_is "pg-dotted-names (archive by v0.23.1, two tables, dry run)" 4 "cannot tell them apart" restore_pg_dst -db=it_dot_old -d="$old/dots.zip" --dry-run
+  for b in "" --append; do
+    rc_is "pg-dotted-names (archive by v0.23.1, two tables${b:+, $b})" 4 "cannot tell them apart" restore_pg_dst -db=it_dot_old -d="$old/dots.zip" $b
+  done
+  expect_eq "pg-dotted-names (archive by v0.23.1, two tables, no row)" 0 "$(pg_q $IT_NAME-pg-dst it_dot_old 'SELECT (SELECT count(*) FROM a."b.c") + (SELECT count(*) FROM "a.b".c)')"
   pg_load $IT_NAME-pg-src it_dot_old <<'SQL'
 CREATE SCHEMA "a.b"; CREATE TABLE "a.b".c (id int);
 SQL

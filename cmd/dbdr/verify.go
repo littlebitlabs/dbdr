@@ -202,6 +202,7 @@ func targetDatabase(va *verifyArgs, name string) string {
 // A checksum is compared only when the database is of the engine the
 // dump was taken from: the two engines hash rows differently.
 func compareTables(ctx context.Context, w io.Writer, tp tableProfiler, cfg *config.Config, run *report.Run, va *verifyArgs, sameEngine bool) int {
+	cfg.PlainNames = !run.EscapedNames
 	failures := 0
 	if run.HasSealedChecksums() && va.Key == nil {
 		fmt.Fprintln(w, "note checksums not compared: the manifest of an encrypted dump holds them encrypted; give --decrypt-key")

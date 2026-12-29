@@ -283,8 +283,8 @@ provider. The query runs against an empty catalog.
   the escaped names make them needless: two PostgreSQL tables that read the
   same as `schema.table`, and a native dump of a database with a `/` in its
   name. An archive by an older dbdr does not say where the schema's name ends.
-  If the destination has no table with the first dot as the end, the restore
-  takes the one that reads the same.
+  The restore asks the server, and refuses (exit 4) if two tables there read
+  the same, as in v0.23.2.
 - `testdata/catalogs.txt` is the list of catalogs. A unit test compares it with
   the queries, and `pg-schema-complete` with the server.
 

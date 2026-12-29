@@ -1721,6 +1721,9 @@ Every other name looks as it always did.
 `--include-table` and `--exclude-table` take the name without any of this:
 `a.b.c` matches both tables.
 
+In a native archive below format version 5, `a.b.c` can be either table. If the
+destination has both, the restore refuses (exit 4) and loads nothing.
+
 Up to v0.24.0 the two tables shared one name. In a native archive one took
 the place of the other. If you have such schemas, take those dumps again, and
 start an incremental chain with a new full dump: an increment on an older one

@@ -135,6 +135,7 @@ type nativeData struct {
 	entries []nativeEntry
 	columns map[string][]config.Column // by tablekey.In
 	last    *zip.Reader
+	plain   bool // no archive has escaped names: see config.Config.PlainNames
 }
 
 // nativeData opens a full archive and its increments, and refuses them if
@@ -143,6 +144,7 @@ func (fs *dumpFiles) nativeData(path string, increments []string) (*nativeData, 
 	var chain []increment.Archive
 	var zips []*zip.Reader
 	var files []map[string]*zip.File // by tablekey.In
+	plain := true
 	for _, p := range append([]string{path}, increments...) {
 		zr, err := fs.openZip(p)
 		if err != nil {
@@ -152,6 +154,7 @@ func (fs *dumpFiles) nativeData(path string, increments []string) (*nativeData, 
 		if err := formatver.Check(p, version, writer); err != nil {
 			return nil, exitcode.Wrap(exitcode.Archive, err)
 		}
+		plain = plain && version < formatver.EscapedNames
 		a := increment.Archive{Path: p}
 		a.DumpID, a.BaseID = formatver.NativeIDs(zr.Comment)
 		byName := map[string]*zip.File{}
@@ -189,7 +192,7 @@ func (fs *dumpFiles) nativeData(path string, increments []string) (*nativeData, 
 		return nil, err
 	}
 
-	d := &nativeData{last: zips[len(zips)-1]}
+	d := &nativeData{last: zips[len(zips)-1], plain: plain}
 	if len(chain) == 1 {
 		d.entries = fs.nativeEntriesFromZip(d.last)
 		var err error
