@@ -8,6 +8,10 @@
 // content, each sealed with that key together with its number, whether
 // it is the last one, and a hash of the header, so that a file that was
 // cut short, reordered or altered does not open.
+//
+// A file is one container (version 1), or a series of them (version 2),
+// each with a key of its own, which a dump that can be resumed writes
+// (docs/design/0036-resume.md).
 package envelope
 
 import (
@@ -20,10 +24,13 @@ import (
 	"crypto/rsa"
 	"crypto/sha256"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"slices"
+	"sort"
 	"strings"
 	"sync"
 
@@ -34,9 +41,11 @@ import (
 const (
 	// Ext is what an encrypted file's name ends in.
 	Ext = ".enc"
-	// Version is the container version this dbdr writes, and the newest
-	// it reads. It is the last byte of Magic.
+	// Version is the container version of a file written in one go. It
+	// is the last byte of Magic.
 	Version = 1
+	// SeriesVersion is the version of the containers of a series.
+	SeriesVersion = 2
 	// Magic is how a container starts.
 	Magic = "DBDRENC\x01"
 	// Cipher names how the content is sealed.
@@ -65,7 +74,23 @@ type header struct {
 	Cipher      string      `json:"cipher"`
 	DbdrVersion string      `json:"dbdr_version"`
 	Recipients  []recipient `json:"recipients"`
+
+	// In a series: the file's random ID, and which container of it this
+	// is, from 0.
+	File string `json:"file,omitempty"`
+	Part int    `json:"part,omitempty"`
 }
+
+// What a chunk is. It is authenticated with the chunk.
+const (
+	more    = 0 // another chunk follows
+	fileEnd = 1 // the last chunk of the file
+	partEnd = 2 // the last chunk of a container that another follows
+)
+
+// trailer is the length of what follows a container of a series: the
+// container's length, this included.
+const trailer = 8
 
 // recipient is the data key wrapped to one public key.
 type recipient struct {
@@ -102,26 +127,23 @@ func newBox(key []byte, context [sha256.Size]byte) (*box, error) {
 	return b, nil
 }
 
-func (b *box) bind(index int64, last bool) []byte {
+func (b *box) bind(index int64, end byte) []byte {
 	binary.BigEndian.PutUint64(b.aad[sha256.Size:], uint64(index))
-	b.aad[len(b.aad)-1] = 0
-	if last {
-		b.aad[len(b.aad)-1] = 1
-	}
+	b.aad[len(b.aad)-1] = end
 	return b.aad[:]
 }
 
 // seal appends the sealed chunk to dst.
-func (b *box) seal(dst, plain []byte, index int64, last bool) ([]byte, error) {
+func (b *box) seal(dst, plain []byte, index int64, end byte) ([]byte, error) {
 	if b.seals >= maxSeals {
 		return nil, errors.New("the file is too large to be encrypted under one key")
 	}
 	b.seals++
-	return b.aead.Seal(dst, nil, plain, b.bind(index, last)), nil
+	return b.aead.Seal(dst, nil, plain, b.bind(index, end)), nil
 }
 
-func (b *box) open(dst, sealed []byte, index int64, last bool) ([]byte, error) {
-	return b.aead.Open(dst, nil, sealed, b.bind(index, last))
+func (b *box) open(dst, sealed []byte, index int64, end byte) ([]byte, error) {
+	return b.aead.Open(dst, nil, sealed, b.bind(index, end))
 }
 
 func newKey() []byte {
@@ -206,17 +228,22 @@ type Writer struct {
 	out   []byte
 	index int64
 	err   error
+	size  int64 // of what was written to w
 }
 
 // NewWriter writes a container's header to w and returns the Writer for
 // its content. Close must be called to finish the container; it does not
 // close w.
 func NewWriter(w io.Writer, to []*PublicKey) (*Writer, error) {
+	return newWriter(w, to, Version, header{})
+}
+
+func newWriter(w io.Writer, to []*PublicKey, version byte, h header) (*Writer, error) {
 	if len(to) == 0 {
 		return nil, errors.New("encrypt: no public key given")
 	}
 	dataKey := newKey()
-	h := header{Cipher: Cipher, DbdrVersion: formatver.Writer}
+	h.Cipher, h.DbdrVersion = Cipher, formatver.Writer
 	seen := map[string]bool{}
 	for _, k := range to {
 		if seen[k.id] {
@@ -237,6 +264,7 @@ func NewWriter(w io.Writer, to []*PublicKey) (*Writer, error) {
 		return nil, fmt.Errorf("encrypt: too many public keys (%d)", len(h.Recipients))
 	}
 	head := append([]byte(Magic), binary.BigEndian.AppendUint32(nil, uint32(len(hj)))...)
+	head[len(Magic)-1] = version
 	head = append(head, hj...)
 	b, err := newBox(dataKey, sha256.Sum256(head))
 	if err != nil {
@@ -245,17 +273,18 @@ func NewWriter(w io.Writer, to []*PublicKey) (*Writer, error) {
 	if _, err := w.Write(head); err != nil {
 		return nil, err
 	}
-	return &Writer{w: w, box: b, buf: make([]byte, 0, ChunkSize), out: make([]byte, 0, sealedChunk)}, nil
+	return &Writer{w: w, box: b, size: int64(len(head)), buf: make([]byte, 0, ChunkSize), out: make([]byte, 0, sealedChunk)}, nil
 }
 
-func (w *Writer) flush(last bool) error {
-	out, err := w.box.seal(w.out[:0], w.buf, w.index, last)
+func (w *Writer) flush(end byte) error {
+	out, err := w.box.seal(w.out[:0], w.buf, w.index, end)
 	if err != nil {
 		return err
 	}
 	if _, err := w.w.Write(out); err != nil {
 		return err
 	}
+	w.size += int64(len(out))
 	w.index++
 	w.buf = w.buf[:0]
 	return nil
@@ -270,7 +299,7 @@ func (w *Writer) Write(p []byte) (int, error) {
 		// A full chunk is written only when more follows: until then it
 		// may be the last.
 		if len(w.buf) == ChunkSize {
-			if w.err = w.flush(false); w.err != nil {
+			if w.err = w.flush(more); w.err != nil {
 				return n, w.err
 			}
 		}
@@ -283,11 +312,13 @@ func (w *Writer) Write(p []byte) (int, error) {
 }
 
 // Close writes the last chunk. Without it the container does not open.
-func (w *Writer) Close() error {
+func (w *Writer) Close() error { return w.end(fileEnd) }
+
+func (w *Writer) end(end byte) error {
 	if w.err != nil {
 		return w.err
 	}
-	err := w.flush(true)
+	err := w.flush(end)
 	w.err = errors.New("encrypt: write after Close")
 	return err
 }
@@ -299,68 +330,219 @@ func IsContainer(start []byte) bool {
 	return len(start) >= len(Magic) && string(start[:len(name)]) == name
 }
 
-// Reader reads the content of a container, at any position. Every chunk
-// is authenticated each time it is read. It may be used by several
+// Series encrypts what is written to it as a series of containers. After
+// EndPart everything written so far can be decrypted without what is
+// written later, and the writer can be made again by a program that never
+// had the keys of the containers before.
+type Series struct {
+	w    io.Writer
+	to   []*PublicKey
+	file string
+	part int
+	cur  *Writer // nil between containers
+}
+
+// NewSeries starts a series, or continues one: the one whose random ID
+// is file, after its first parts containers.
+func NewSeries(w io.Writer, to []*PublicKey, file string, parts int) (*Series, error) {
+	if len(to) == 0 {
+		return nil, errors.New("encrypt: no public key given")
+	}
+	if file == "" {
+		file = hex.EncodeToString(newKey()[:16])
+	}
+	return &Series{w: w, to: to, file: file, part: parts}, nil
+}
+
+// Position is what NewSeries needs to go on after the last EndPart.
+func (s *Series) Position() (file string, parts int) { return s.file, s.part }
+
+func (s *Series) begin() error {
+	if s.cur != nil {
+		return nil
+	}
+	var err error
+	s.cur, err = newWriter(s.w, s.to, SeriesVersion, header{File: s.file, Part: s.part})
+	return err
+}
+
+func (s *Series) Write(p []byte) (int, error) {
+	if err := s.begin(); err != nil {
+		return 0, err
+	}
+	return s.cur.Write(p)
+}
+
+// EndPart ends the container being written, if there is one.
+func (s *Series) EndPart() error {
+	if s.cur == nil {
+		return nil
+	}
+	return s.end(partEnd)
+}
+
+func (s *Series) end(end byte) error {
+	if err := s.cur.end(end); err != nil {
+		return err
+	}
+	size := binary.BigEndian.AppendUint64(nil, uint64(s.cur.size+trailer))
+	s.cur, s.part = nil, s.part+1
+	_, err := s.w.Write(size)
+	return err
+}
+
+// Close ends the file. Without it the file does not open. It does not
+// close the writer below.
+func (s *Series) Close() error {
+	if err := s.begin(); err != nil {
+		return err
+	}
+	return s.end(fileEnd)
+}
+
+// container is one container of a file, opened.
+type container struct {
+	box    *box
+	start  int64 // where chunk 0 is in the file
+	body   int64 // bytes of all its chunks
+	chunks int64
+	end    byte  // what its last chunk is
+	at     int64 // where its content starts in the file's content
+}
+
+func (c *container) size() int64 { return c.body - c.chunks*overhead }
+
+// Reader reads the content of an encrypted file, at any position. Every
+// chunk is authenticated each time it is read. It may be used by several
 // goroutines.
 type Reader struct {
-	name   string
-	r      io.ReaderAt
-	start  int64 // where chunk 0 is
-	chunks int64
-	body   int64 // bytes from start to the end of the file
+	name string
+	r    io.ReaderAt
+	all  []*container
+	size int64
 
 	mu     sync.Mutex
-	box    *box
 	sealed []byte
 	plain  []byte
-	have   int64 // the chunk in plain, or -1
+	// The chunk in plain, or a nil container.
+	haveIn *container
+	have   int64
 }
 
 func altered(name, format string, args ...any) error {
 	return exitcode.Wrap(exitcode.Archive, fmt.Errorf("%s: %s", name, fmt.Sprintf(format, args...)))
 }
 
-// NewReader reads the header of the container in r, which is size bytes
-// long, and unwraps its data key with key. name is the file's name, for
-// messages. The content has not been checked yet; see Verify.
+// NewReader reads the headers of the containers in r, which is size
+// bytes long, and unwraps their data keys with key. name is the file's
+// name, for messages. The content has not been checked yet; see Verify.
 func NewReader(name string, r io.ReaderAt, size int64, key *PrivateKey) (*Reader, error) {
-	fixed := make([]byte, len(Magic)+4)
-	if _, err := r.ReadAt(fixed, 0); err != nil {
-		if errors.Is(err, io.EOF) {
-			return nil, altered(name, "the encrypted file is cut short: it ends inside its header")
+	er := &Reader{name: name, r: r}
+	c, h, version, err := openContainer(name, r, 0, size, key)
+	if err != nil {
+		return nil, err
+	}
+	if version == Version {
+		c.end = fileEnd
+		er.all = []*container{c}
+	} else if er.all, err = openSeries(name, r, size, key, h.File); err != nil {
+		return nil, err
+	}
+	for _, c := range er.all {
+		c.at = er.size
+		c.chunks = (c.body + sealedChunk - 1) / sealedChunk
+		tail := c.body - (c.chunks-1)*sealedChunk
+		if c.chunks == 0 || tail < overhead || (tail == overhead && c.chunks > 1) {
+			return nil, altered(name, "the encrypted file is cut short or was altered: its length is not one that dbdr writes")
 		}
-		return nil, fmt.Errorf("read %s: %w", name, err)
+		er.size += c.size()
+	}
+	return er, nil
+}
+
+// openSeries finds the containers of a series from the last to the first.
+func openSeries(name string, r io.ReaderAt, size int64, key *PrivateKey, file string) ([]*container, error) {
+	bad := func() error {
+		return altered(name, "the encrypted file is cut short or was altered: its containers do not follow each other")
+	}
+	var all []*container
+	var parts []int
+	for end := size; end > 0; {
+		var length [trailer]byte
+		if end < trailer {
+			return nil, bad()
+		}
+		if n, err := r.ReadAt(length[:], end-trailer); n < trailer {
+			return nil, fmt.Errorf("read %s: %w", name, err)
+		}
+		n := binary.BigEndian.Uint64(length[:])
+		if n <= trailer || n > uint64(end) {
+			return nil, bad()
+		}
+		start := end - int64(n)
+		c, h, version, err := openContainer(name, r, start, end-trailer, key)
+		if err != nil {
+			return nil, err
+		}
+		if version != SeriesVersion || h.File != file {
+			return nil, bad()
+		}
+		c.end = partEnd
+		all, parts = append(all, c), append(parts, h.Part)
+		end = start
+	}
+	slices.Reverse(all)
+	for i, part := range parts {
+		if part != len(parts)-1-i {
+			return nil, bad()
+		}
+	}
+	all[len(all)-1].end = fileEnd
+	return all, nil
+}
+
+// openContainer opens the container that starts at start; its chunks end
+// at end.
+func openContainer(name string, r io.ReaderAt, start, end int64, key *PrivateKey) (*container, *header, byte, error) {
+	fail := func(err error) (*container, *header, byte, error) { return nil, nil, 0, err }
+	fixed := make([]byte, len(Magic)+4)
+	if _, err := r.ReadAt(fixed, start); err != nil {
+		if errors.Is(err, io.EOF) {
+			return fail(altered(name, "the encrypted file is cut short: it ends inside its header"))
+		}
+		return fail(fmt.Errorf("read %s: %w", name, err))
 	}
 	if !IsContainer(fixed) {
-		return nil, altered(name, "not a file encrypted by dbdr")
+		return fail(altered(name, "not a file encrypted by dbdr"))
 	}
-	if v := fixed[len(Magic)-1]; v != Version {
-		return nil, altered(name, "encrypted container version %d, and this dbdr reads version %d; use a newer dbdr", v, Version)
+	version := fixed[len(Magic)-1]
+	if version != Version && version != SeriesVersion {
+		return fail(altered(name, "encrypted container version %d, and this dbdr reads versions %d and %d; use a newer dbdr", version, Version, SeriesVersion))
 	}
 	n := int64(binary.BigEndian.Uint32(fixed[len(Magic):]))
 	if n > maxHeaderSize {
-		return nil, altered(name, "the header of the encrypted file was altered")
+		return fail(altered(name, "the header of the encrypted file was altered"))
 	}
 	head := make([]byte, int64(len(fixed))+n)
-	if int64(len(head)) > size {
-		return nil, altered(name, "the encrypted file is cut short: it ends inside its header")
+	if int64(len(head)) > end-start {
+		return fail(altered(name, "the encrypted file is cut short: it ends inside its header"))
 	}
-	if _, err := r.ReadAt(head, 0); err != nil && !errors.Is(err, io.EOF) {
-		return nil, fmt.Errorf("read %s: %w", name, err)
+	if _, err := r.ReadAt(head, start); err != nil && !errors.Is(err, io.EOF) {
+		return fail(fmt.Errorf("read %s: %w", name, err))
 	}
 	var h header
 	if err := json.Unmarshal(head[len(fixed):], &h); err != nil {
-		return nil, altered(name, "the header of the encrypted file was altered (%v)", err)
+		return fail(altered(name, "the header of the encrypted file was altered (%v)", err))
 	}
 	if h.Cipher != Cipher {
-		return nil, altered(name, "encrypted with %q, which this dbdr does not know", h.Cipher)
+		return fail(altered(name, "encrypted with %q, which this dbdr does not know", h.Cipher))
 	}
 	ids := make([]string, len(h.Recipients))
 	for i, rc := range h.Recipients {
 		ids[i] = rc.KeyID
 	}
 	if key == nil {
-		return nil, exitcode.Wrap(exitcode.Usage, fmt.Errorf("%s is encrypted, to key %s; give the private key's file with --decrypt-key", name, strings.Join(ids, ", ")))
+		return fail(exitcode.Wrap(exitcode.Usage, fmt.Errorf("%s is encrypted, to key %s; give the private key's file with --decrypt-key", name, strings.Join(ids, ", "))))
 	}
 	var dataKey []byte
 	for _, rc := range h.Recipients {
@@ -369,56 +551,52 @@ func NewReader(name string, r io.ReaderAt, size int64, key *PrivateKey) (*Reader
 		}
 		var err error
 		if dataKey, err = unwrap(rc, key); err != nil {
-			return nil, altered(name, "%v", err)
+			return fail(altered(name, "%v", err))
 		}
 		break
 	}
 	if dataKey == nil {
-		return nil, altered(name, "wrong key: the file is encrypted to key %s, and --decrypt-key is key %s", strings.Join(ids, ", "), key.id)
+		return fail(altered(name, "wrong key: the file is encrypted to key %s, and --decrypt-key is key %s", strings.Join(ids, ", "), key.id))
 	}
-
 	b, err := newBox(dataKey, sha256.Sum256(head))
 	if err != nil {
-		return nil, err
+		return fail(err)
 	}
-	er := &Reader{name: name, r: r, start: int64(len(head)), body: size - int64(len(head)), box: b, have: -1}
-	er.chunks = (er.body + sealedChunk - 1) / sealedChunk
-	tail := er.body - (er.chunks-1)*sealedChunk
-	if er.chunks == 0 || tail < overhead || (tail == overhead && er.chunks > 1) {
-		return nil, altered(name, "the encrypted file is cut short or was altered: its length is not one that dbdr writes")
-	}
-	return er, nil
+	return &container{box: b, start: start + int64(len(head)), body: end - start - int64(len(head))}, &h, version, nil
 }
 
 // Size is the length of the content.
-func (r *Reader) Size() int64 { return r.body - r.chunks*overhead }
+func (r *Reader) Size() int64 { return r.size }
 
-// load puts chunk i into r.plain. r.mu is held.
-func (r *Reader) load(i int64) error {
-	if r.have == i {
+// load puts chunk i of c into r.plain. r.mu is held.
+func (r *Reader) load(c *container, i int64) error {
+	if r.haveIn == c && r.have == i {
 		return nil
 	}
-	r.have = -1
+	r.haveIn = nil
 	if r.sealed == nil {
 		r.sealed = make([]byte, sealedChunk)
 		r.plain = make([]byte, 0, ChunkSize)
 	}
-	sealed := r.sealed[:min(sealedChunk, r.body-i*sealedChunk)]
-	if n, err := r.r.ReadAt(sealed, r.start+i*sealedChunk); n < len(sealed) {
+	sealed := r.sealed[:min(sealedChunk, c.body-i*sealedChunk)]
+	if n, err := r.r.ReadAt(sealed, c.start+i*sealedChunk); n < len(sealed) {
 		if errors.Is(err, io.EOF) {
 			return altered(r.name, "the encrypted file became shorter while it was read")
 		}
 		return fmt.Errorf("read %s: %w", r.name, err)
 	}
-	last := i == r.chunks-1
-	plain, err := r.box.open(r.plain[:0], sealed, i, last)
-	if err != nil {
-		if last {
-			return altered(r.name, "the encrypted file was altered or cut short: its last chunk (%d of %d) is not authentic", i+1, r.chunks)
-		}
-		return altered(r.name, "the encrypted file was altered: chunk %d of %d is not authentic", i+1, r.chunks)
+	end := byte(more)
+	if i == c.chunks-1 {
+		end = c.end
 	}
-	r.plain, r.have = plain, i
+	plain, err := c.box.open(r.plain[:0], sealed, i, end)
+	if err != nil {
+		if end != more {
+			return altered(r.name, "the encrypted file was altered or cut short: its last chunk (%d of %d) is not authentic", i+1, c.chunks)
+		}
+		return altered(r.name, "the encrypted file was altered: chunk %d of %d is not authentic", i+1, c.chunks)
+	}
+	r.plain, r.haveIn, r.have = plain, c, i
 	return nil
 }
 
@@ -432,13 +610,17 @@ func (r *Reader) ReadAt(p []byte, off int64) (int, error) {
 	n := 0
 	for n < len(p) {
 		pos := off + int64(n)
-		if pos >= r.Size() {
+		if pos >= r.size {
 			return n, io.EOF
 		}
-		if err := r.load(pos / ChunkSize); err != nil {
+		// The last container that starts at or before pos holds it: an
+		// empty one is followed by one that starts at the same place.
+		c := r.all[sort.Search(len(r.all), func(i int) bool { return r.all[i].at > pos })-1]
+		in := pos - c.at
+		if err := r.load(c, in/ChunkSize); err != nil {
 			return n, err
 		}
-		n += copy(p[n:], r.plain[pos%ChunkSize:])
+		n += copy(p[n:], r.plain[in%ChunkSize:])
 	}
 	return n, nil
 }
@@ -448,10 +630,12 @@ func (r *Reader) ReadAt(p []byte, off int64) (int, error) {
 func (r *Reader) Verify() error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.have = -1
-	for i := range r.chunks {
-		if err := r.load(i); err != nil {
-			return err
+	r.haveIn = nil
+	for _, c := range r.all {
+		for i := range c.chunks {
+			if err := r.load(c, i); err != nil {
+				return err
+			}
 		}
 	}
 	return nil

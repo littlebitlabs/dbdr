@@ -66,7 +66,10 @@ func rollback() {
 }
 
 // wrote reports whether the run wrote the file at path.
-func wrote(path string) bool {
+func wrote(cfg *config.Config, path string) bool {
+	if cfg.Resume != nil {
+		return cfg.Resume.Wrote(path)
+	}
 	if store.IsRemote(path) {
 		_, _, ok := store.Uploaded(path)
 		return ok

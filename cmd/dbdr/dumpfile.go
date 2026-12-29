@@ -51,6 +51,9 @@ func (fs *dumpFiles) get(path string) (*dumpFile, error) {
 	if d, ok := fs.open[path]; ok {
 		return d, nil
 	}
+	if err := refusePartial(path); err != nil {
+		return nil, err
+	}
 	f, err := store.Open(path)
 	if err != nil {
 		return nil, err
@@ -120,3 +123,12 @@ func plainName(path string) string { return strings.TrimSuffix(path, envelope.Ex
 
 func isPortableSchema(path string) bool { return strings.HasSuffix(plainName(path), ".dbschema") }
 func isPortableData(path string) bool   { return strings.HasSuffix(plainName(path), ".dbdata") }
+
+// refusePartial refuses a file of a dump that was interrupted and can be
+// resumed: it lacks tables, and may not say so.
+func refusePartial(path string) error {
+	if strings.HasSuffix(path, store.Partial) {
+		return exitcode.Wrap(exitcode.Refused, fmt.Errorf("%s belongs to a dump that is not finished. Run the dump's command again, with its --resume, to finish it", path))
+	}
+	return nil
+}

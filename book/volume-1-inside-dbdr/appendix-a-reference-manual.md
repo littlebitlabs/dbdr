@@ -133,6 +133,7 @@ the first request is 3.
 | `--max-threads` | | server's | threads per query; on Postgres, processes counting parallel workers; also on `restore` and `verify` |
 | `--max-memory` | | server's | ClickHouse: memory per query, e.g. `500MiB`; also on `restore` and `verify` |
 | `--max-rate` | | none | bytes per second to and from the server, e.g. `20MB`, at least `256KiB`; also on `restore` and `verify` |
+| `--resume` | | | state file of a dump that can be gone on with (A.3a) |
 
 Rules that `config.Parse` enforces:
 
@@ -143,6 +144,32 @@ Rules that `config.Parse` enforces:
 - For Postgres, `--format=sql` requires `--only=schema`. The SQL data
   path isn't implemented yet.
 - `--max-memory` is refused for Postgres, which has no such limit.
+- `--resume` requires `--output`, and `--only=data` with `native` or
+  uncompressed `portable`; it is refused with `--dry-run`, and on a
+  restore also with `--append`.
+
+## A.3a The state file of `--resume`
+
+JSON, mode `0600`, replaced as a whole after each finished table and
+deleted at the end. `<file>.lock` beside it keeps a second run out. A run
+is refused (exit 4) unless `state_version`, `command`, `dbdr_version` and every
+entry of `settings` are its own.
+
+| Key | In | Meaning |
+|---|---|---|
+| `settings` | both | what was asked for, and the server's ID; on a restore also each file's size and a hash of its first and last MiB |
+| `runs` | both | when each run began |
+| `finished_tables` | both | by `<database>/<table>`: a hash of the definition and the file it is in; on a restore the rows counted |
+| `finished_databases`, `files`, `report`, `outputs`, `whole` | dump | the manifest so far, and how far each output is whole |
+| `current` | restore | the table being loaded, which a later run empties |
+| `steps`, `detached` | restore | how many schema statements were applied, by phase; ClickHouse views to attach again |
+
+A file being written is `<name>.partial`. In an encrypted one, `version`
+is 2: containers one after another, each with its own key and followed by
+its length (8 bytes, big-endian, these included). The headers also have `file`, a random
+ID that is the same in all, and `part`, counted from 0. The last byte of a
+chunk's additional data is 1 at the end of the file, and 2 at the end of a
+container that another follows.
 
 ## A.4 Restore flags
 
@@ -160,6 +187,7 @@ Rules that `config.Parse` enforces:
 | `--fetch-retries` | | `5` | |
 | `--max-threads`, `--max-memory`, `--max-rate` | | | as for a dump |
 | `--append` | | off | load a native archive into tables that already hold rows |
+| `--resume` | | | state file of a restore that can be gone on with (A.3a) |
 | `--section` | | all | Postgres: apply only `pre-data` or `post-data` of the schema file (`post-data` includes owners and grants; not with `--data`) |
 | `--no-owner` | | off | Postgres: leave out `ALTER ... OWNER TO`; the restoring login owns everything |
 | `--no-privileges` | `--no-acl` | off | Postgres: leave out `GRANT` and `REVOKE` |
@@ -208,7 +236,7 @@ recorded size, with the recorded SHA-256. It needs no server.
 | `.dbdata` | portable rows (A.10); small tables grouped | `dbdr_portable_<ts>.dbdata` |
 | `<base>_<table>.dbdata` | one large table's rows | next to the base file |
 | `<name>.enc` | any of the above, encrypted (A.2b) | added to the file's name after every other extension |
-| `<output>.manifest.json` | the record of the dump: versions, tables with rows, bytes and duration, what was left out, files with size and SHA-256; mode 0600 | beside the output, written last; never encrypted, but in an encrypted dump its table checksums are (`sealed_checksums`), and `encryption` lists the key ids |
+| `<output>.manifest.json` | the record of the dump: versions, tables with rows, bytes and duration, what was left out, files with size and SHA-256; mode 0600 | beside the output, written last; never encrypted, but in an encrypted dump its table checksums are (`sealed_checksums`), and `encryption` lists the key ids. A dump that was resumed has `resumed`, and on Postgres `not_one_moment` for each database read in several snapshots |
 
 `<ts>` is `yyyymmdd_hhmmss` in local time. When several databases are
 dumped, `_<db>` is inserted before the extension of every per-database

@@ -44,7 +44,10 @@ func init() {
 	})
 }
 
-var fakeDumpErr error
+var (
+	fakeDumpErr error
+	fakeNative  func(ctx context.Context, zipPath string, cfg *config.Config) ([]string, error)
+)
 
 func (f *fakeDumper) Connect(ctx context.Context, cfg *config.Config) error {
 	f.mu.Lock()
@@ -76,6 +79,9 @@ func (f *fakeDumper) LoadPortableData(ctx context.Context, cfg *config.Config, r
 }
 func (f *fakeDumper) ListDatabases(ctx context.Context) ([]string, error) { return nil, nil }
 func (f *fakeDumper) DumpNative(ctx context.Context, zipPath string, cfg *config.Config) ([]string, error) {
+	if fakeNative != nil {
+		return fakeNative(ctx, zipPath, cfg)
+	}
 	return nil, nil
 }
 func (f *fakeDumper) Exec(ctx context.Context, statement string) error { return nil }

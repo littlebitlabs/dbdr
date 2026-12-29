@@ -77,6 +77,8 @@ func runVerify(args []string) error {
 	fmt.Fprintf(out, "manifest %s: dbdr %s, %s %s, format %s, taken %s\n", va.Manifest,
 		run.DbdrVersion, run.Engine, run.ServerVersion, run.Format, run.Finished.Format("2006-01-02 15:04:05 MST"))
 
+	warnNotOneMoment(out, run)
+
 	problems := run.VerifyFiles(va.Manifest)
 	for _, p := range problems {
 		fmt.Fprintf(out, "FAIL file %s\n", p)
@@ -197,7 +199,7 @@ func targetDatabase(va *verifyArgs, name string) string {
 // dump was taken from: the two engines hash rows differently.
 func compareTables(ctx context.Context, w io.Writer, tp tableProfiler, cfg *config.Config, run *report.Run, va *verifyArgs, sameEngine bool) int {
 	failures := 0
-	if len(run.SealedChecksums) > 0 && va.Key == nil {
+	if run.HasSealedChecksums() && va.Key == nil {
 		fmt.Fprintln(w, "note checksums not compared: the manifest of an encrypted dump holds them encrypted; give --decrypt-key")
 	}
 	for _, db := range run.Databases {

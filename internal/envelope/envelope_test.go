@@ -339,7 +339,7 @@ func TestNotAContainerAndNewerVersion(t *testing.T) {
 	if !IsContainer(sealed) {
 		t.Error("a container was not recognised")
 	}
-	sealed[len(Magic)-1] = 2
+	sealed[len(Magic)-1] = 3
 	if !IsContainer(sealed) {
 		t.Error("a container of a later version was not recognised")
 	}

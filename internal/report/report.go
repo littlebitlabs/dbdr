@@ -16,6 +16,7 @@ import (
 	"io/fs"
 	"slices"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/littlebitlabs/dbdr/internal/envelope"
@@ -44,6 +45,9 @@ type Table struct {
 	// Checksum is a checksum of the table's content, computed by the
 	// server (--manifest-checksums). Empty if it was not asked for.
 	Checksum string `json:"checksum,omitempty"`
+	// SealedChecksum is the checksum encrypted to the dump's keys, in an
+	// encrypted dump made with --resume.
+	SealedChecksum []byte `json:"sealed_checksum,omitempty"`
 	// Bytes is the size of the table's data as dbdr wrote it, before any
 	// compression of the output file.
 	Bytes int64 `json:"bytes"`
@@ -93,6 +97,10 @@ type Database struct {
 	// tables left out by --include-table/--exclude-table, and, on
 	// Postgres, the kinds of object a schema dump does not write.
 	LeftOut []string `json:"left_out,omitempty"`
+	// NotOneMoment is true for a PostgreSQL database whose tables were
+	// read in several snapshots, because the dump was interrupted and
+	// resumed (issue #36). Rows of two tables may then disagree.
+	NotOneMoment bool `json:"not_one_moment,omitempty"`
 }
 
 // File is one file a dump wrote. Path is relative to the manifest.
@@ -113,17 +121,19 @@ type Encryption struct {
 // Run is the record of one dump. A nil *Run records nothing, so code
 // that reports to it need not ask whether anyone is listening.
 type Run struct {
-	ManifestVersion int        `json:"manifest_version"`
-	DbdrVersion     string     `json:"dbdr_version"`
-	Engine          string     `json:"engine"`
-	ServerVersion   string     `json:"server_version,omitempty"`
-	Format          string     `json:"format"`
-	FormatVersion   int        `json:"format_version"`
-	Only            string     `json:"only,omitempty"`
-	Started         time.Time  `json:"started"`
-	Finished        time.Time  `json:"finished"`
-	Databases       []Database `json:"databases"`
-	Files           []File     `json:"files"`
+	ManifestVersion int       `json:"manifest_version"`
+	DbdrVersion     string    `json:"dbdr_version"`
+	Engine          string    `json:"engine"`
+	ServerVersion   string    `json:"server_version,omitempty"`
+	Format          string    `json:"format"`
+	FormatVersion   int       `json:"format_version"`
+	Only            string    `json:"only,omitempty"`
+	Started         time.Time `json:"started"`
+	Finished        time.Time `json:"finished"`
+	// Resumed is when an interrupted dump was gone on with.
+	Resumed   []time.Time `json:"resumed,omitempty"`
+	Databases []Database  `json:"databases"`
+	Files     []File      `json:"files"`
 
 	// Encryption is set if the files are encrypted. File sizes and
 	// hashes are then those of the encrypted files.
@@ -133,8 +143,9 @@ type Run struct {
 	// guess at it, so an encrypted dump does not show them.
 	SealedChecksums []byte `json:"sealed_checksums,omitempty"`
 
-	to    []*envelope.PublicKey
-	paths []string // files as written, before they are hashed
+	sealEach bool
+	to       []*envelope.PublicKey
+	paths    []string // files as written, before they are hashed
 }
 
 func (r *Run) database(name string) *Database {
@@ -202,6 +213,25 @@ func (r *Run) sealChecksums() error {
 
 // UnsealChecksums puts the sealed checksums back into the tables.
 func (r *Run) UnsealChecksums(key *envelope.PrivateKey) error {
+	for i := range r.Databases {
+		for j := range r.Databases[i].Tables {
+			t := &r.Databases[i].Tables[j]
+			if len(t.SealedChecksum) == 0 {
+				continue
+			}
+			plain, err := envelope.Unseal("the manifest's sealed_checksum of "+t.Name, t.SealedChecksum, key)
+			if err != nil {
+				return err
+			}
+			// The table's name is sealed with the checksum, so that one
+			// table's cannot be put in the place of another's.
+			sum, ok := strings.CutPrefix(string(plain), r.Databases[i].Name+"\x00"+t.Name+"\x00")
+			if !ok {
+				return fmt.Errorf("the manifest's sealed_checksum of %s belongs to another table", t.Name)
+			}
+			t.Checksum = sum
+		}
+	}
 	if len(r.SealedChecksums) == 0 {
 		return nil
 	}
@@ -245,10 +275,59 @@ func (r *Run) AddRows(database, table string, rows int64, exact bool) {
 }
 
 // SetChecksum records a table's server-computed checksum.
-func (r *Run) SetChecksum(database, table, checksum string) {
-	if r != nil {
-		r.database(database).table(table).Checksum = checksum
+func (r *Run) SetChecksum(database, table, checksum string) error {
+	if r == nil {
+		return nil
 	}
+	t := r.database(database).table(table)
+	if r.sealEach && len(r.to) > 0 {
+		var err error
+		t.SealedChecksum, err = envelope.Seal([]byte(database+"\x00"+table+"\x00"+checksum), r.to)
+		return err
+	}
+	t.Checksum = checksum
+	return nil
+}
+
+// SealEach makes SetChecksum encrypt each checksum as it is recorded, for
+// a record that is written to disk before the run is finished: that of a
+// dump made with --resume, whose files are series of containers.
+func (r *Run) SealEach() {
+	r.sealEach = true
+	if r.Encryption != nil {
+		r.Encryption.Container = envelope.SeriesVersion
+	}
+}
+
+// HasSealedChecksums reports whether checksums are in the manifest that
+// take a private key to read.
+func (r *Run) HasSealedChecksums() bool {
+	for _, d := range r.Databases {
+		for _, t := range d.Tables {
+			if len(t.SealedChecksum) > 0 {
+				return true
+			}
+		}
+	}
+	return len(r.SealedChecksums) > 0
+}
+
+// SetNotOneMoment records that database was read in several snapshots.
+func (r *Run) SetNotOneMoment(database string) {
+	if r != nil {
+		r.database(database).NotOneMoment = true
+	}
+}
+
+// NotOneMoment lists the databases read in several snapshots.
+func (r *Run) NotOneMoment() []string {
+	var names []string
+	for _, d := range r.Databases {
+		if d.NotOneMoment {
+			names = append(names, d.Name)
+		}
+	}
+	return names
 }
 
 // AddLeftOut records things the source has and the dump does not hold.

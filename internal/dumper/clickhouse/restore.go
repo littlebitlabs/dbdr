@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -14,8 +15,11 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ClickHouse/clickhouse-go/v2"
+
 	"github.com/littlebitlabs/dbdr/internal/config"
 	"github.com/littlebitlabs/dbdr/internal/dumper"
+	"github.com/littlebitlabs/dbdr/internal/exitcode"
 )
 
 // This file is the ClickHouse side of `dbdr restore` for a native
@@ -351,7 +355,80 @@ func (d *Dumper) BeforeLoad(ctx context.Context, cfg *config.Config, tables []du
 	if err != nil {
 		return nil, err
 	}
+	// Views a killed run took off and could not put back.
+	for _, name := range cfg.Loaded.Detached() {
+		if _, err := l.query(ctx, "ATTACH TABLE "+name); err != nil && !d.AlreadyExists(err) {
+			return nil, fmt.Errorf("attach the materialized view %s again, which the interrupted restore had detached: %w", name, err)
+		}
+	}
 	return l.detachViews(ctx, tables)
+}
+
+// EmptyTable removes what an interrupted load left in a table, for the
+// load to be repeated. The server may still be working on that load, and
+// a view that reads from the table may have written rows elsewhere.
+func (d *Dumper) EmptyTable(ctx context.Context, cfg *config.Config, database, table string) error {
+	l, err := newNativeLoader(cfg)
+	if err != nil {
+		return err
+	}
+	return l.emptyTable(ctx, database, table)
+}
+
+func (l *nativeLoader) emptyTable(ctx context.Context, database, table string) error {
+	name := database + "." + table
+	insert := quoteString("INSERT INTO " + tableName(database, table))
+	deadline := time.Now().Add(insertSettleTimeout)
+	for {
+		out, err := l.query(ctx, "SELECT count() FROM system.processes WHERE startsWith(query, "+insert+") FORMAT TabSeparated")
+		if err != nil {
+			return fmt.Errorf("could not confirm that no insert into %s is running: %w", name, err)
+		}
+		if out == "0" {
+			break
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("an insert into %s is still running on the server after %s", name, insertSettleTimeout)
+		}
+		l.wait(500 * time.Millisecond)
+	}
+	has, err := l.hasRows(ctx, database, table)
+	if err != nil || !has {
+		return err
+	}
+	views, err := l.dependentViews(ctx, database, table)
+	if err != nil {
+		return err
+	}
+	if len(views) > 0 {
+		return exitcode.Wrap(exitcode.Refused, fmt.Errorf("%s holds part of the interrupted load, and materialized view(s) %s read from it and may already have written rows elsewhere, so it cannot be loaded again safely; empty the database and restore from the beginning", name, strings.Join(views, ", ")))
+	}
+	_, err = l.query(ctx, "TRUNCATE TABLE "+tableName(database, table))
+	return err
+}
+
+// AlreadyExists reports whether err is the server's refusal to create a
+// table or database that is there.
+func (d *Dumper) AlreadyExists(err error) bool {
+	const table, database = 57, 82
+	var se *serverError
+	if errors.As(err, &se) {
+		return se.Code == table || se.Code == database
+	}
+	var ex *clickhouse.Exception
+	return errors.As(err, &ex) && (ex.Code == table || ex.Code == database)
+}
+
+// SetsSession is part of dumper.Resumer.
+func (d *Dumper) SetsSession(statement string) bool {
+	return strings.HasPrefix(statement, "SET ") || strings.HasPrefix(statement, "USE ")
+}
+
+// ServerID identifies the server, however it is reached.
+func (d *Dumper) ServerID(ctx context.Context) (string, error) {
+	var id string
+	err := d.conn.QueryRow(ctx, "SELECT toString(serverUUID())").Scan(&id)
+	return id, err
 }
 
 func (l *nativeLoader) detachViews(ctx context.Context, tables []dumper.TableRef) (func(context.Context) error, error) {
@@ -375,6 +452,11 @@ func (l *nativeLoader) detachViews(ctx context.Context, tables []dumper.TableRef
 			}
 			fmt.Fprintf(os.Stderr, "attached materialized view %s.%s again\n", v.Database, v.Name)
 		}
+		if len(failed) == 0 {
+			if err := l.cfg.Loaded.SetDetached(nil); err != nil {
+				return err
+			}
+		}
 		if len(failed) > 0 {
 			return fmt.Errorf("%d materialized view(s) are still detached and will not see new rows until attached. Run:\n%s",
 				len(failed), strings.Join(failed, "\n"))
@@ -382,6 +464,13 @@ func (l *nativeLoader) detachViews(ctx context.Context, tables []dumper.TableRef
 		return nil
 	}
 
+	names := make([]string, len(detach))
+	for i, v := range detach {
+		names[i] = tableName(v.Database, v.Name)
+	}
+	if err := l.cfg.Loaded.SetDetached(names); err != nil {
+		return nil, err
+	}
 	for _, v := range detach {
 		if _, err := l.query(ctx, "DETACH TABLE "+tableName(v.Database, v.Name)); err != nil {
 			// Put back the ones already detached before giving up.

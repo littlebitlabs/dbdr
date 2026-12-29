@@ -33,8 +33,9 @@
 package postgres
 
 import (
-	"archive/zip"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -50,9 +51,8 @@ import (
 
 	"github.com/littlebitlabs/dbdr/internal/compress"
 	"github.com/littlebitlabs/dbdr/internal/config"
-	"github.com/littlebitlabs/dbdr/internal/formatver"
 	"github.com/littlebitlabs/dbdr/internal/report"
-	"github.com/littlebitlabs/dbdr/internal/store"
+	"github.com/littlebitlabs/dbdr/internal/resume"
 )
 
 // maxNativeRanges bounds how many chunks a single table is split into,
@@ -99,34 +99,21 @@ func (d *Dumper) DumpNative(ctx context.Context, zipPath string, cfg *config.Con
 		return nil, err
 	}
 
-	f, zipPath, err := compress.Create(zipPath, cfg.EncryptTo...)
-	if err != nil {
-		return nil, fmt.Errorf("create %q: %w", zipPath, err)
+	if err := cfg.Resume.CheckTables(cfg.Database, shapes(ordered)); err != nil {
+		return nil, err
 	}
-	// On any failure the archive is removed, not left behind: a zip whose
-	// central directory was written on the way out looks complete, and
-	// `dbdr restore` would load its truncated entries (bug 0001).
+
+	archive, err := compress.CreateArchive(zipPath, cfg)
+	if err != nil {
+		return nil, err
+	}
+	zipPath = archive.Path()
 	defer func() {
-		closeErr := f.Close()
-		if err == nil && closeErr != nil {
-			err = fmt.Errorf("close %q: %w", zipPath, closeErr)
-		}
 		if err != nil {
-			_ = store.Remove(zipPath)
+			_ = archive.Abort()
 			written = nil
 		}
 	}()
-
-	zw := zip.NewWriter(f)
-	// The archive's format version travels as the zip comment, which a
-	// dbdr from before versioning ignores (issue #33).
-	if err := zw.SetComment(formatver.NativeComment()); err != nil {
-		return nil, err
-	}
-	method := zip.Store
-	if cfg.Compression == config.CompressionZip {
-		method = zip.Deflate
-	}
 
 	// Each range is written to this file before it goes into the archive,
 	// so a failed attempt leaves nothing in a zip entry and dbdr's memory
@@ -149,43 +136,66 @@ func (d *Dumper) DumpNative(ctx context.Context, zipPath string, cfg *config.Con
 		}
 
 		entryName := cfg.Database + "/" + e.Schema + "." + e.Name + ".native"
-		entryWriter, err := zw.CreateHeader(&zip.FileHeader{
-			Name:     entryName,
-			Method:   method,
-			Modified: time.Now(),
-		})
-		if err != nil {
-			_ = zw.Close()
-			return written, fmt.Errorf("create zip entry %q: %w", entryName, err)
+		if t := cfg.Resume.Finished(cfg.Database, e.key()); t != nil {
+			written = append(written, entryName)
+			columns.Tables[e.Schema+"."+e.Name] = t.Columns
+			continue
 		}
-
+		if archive.Whole() {
+			return written, exitcode.Wrap(exitcode.Refused, fmt.Errorf("%s was created after the data of its database had been written; delete the --resume file to start from the beginning", e.qualifiedName()))
+		}
+		entryWriter, err := archive.Entry(entryName)
+		if err != nil {
+			return written, err
+		}
 		if err := dumpEntityNative(ctx, conn, spool, e, cfg, entryWriter); err != nil {
-			_ = zw.Close()
 			return written, fmt.Errorf("%s: %w", e.qualifiedName(), explainRowSecurity(err))
 		}
+		if err := archive.EndEntry(); err != nil {
+			return written, err
+		}
+		cols := dumpColumns(e)
+		if err := archive.TableDone(ctx, cfg.Database, e.key(), resume.Finished{Shape: shape(e), Columns: cols}); err != nil {
+			return written, err
+		}
 		written = append(written, entryName)
-		columns.Tables[e.Schema+"."+e.Name] = dumpColumns(e)
+		columns.Tables[e.Schema+"."+e.Name] = cols
 	}
 
 	// Each table's column list, so that a load names the columns it
 	// fills and does not go by their position at the destination
 	// (issue #24). An entry of its own: a dbdr from before it looks
 	// only at the .native entries.
-	if len(columns.Tables) > 0 {
-		cw, err := zw.CreateHeader(&zip.FileHeader{Name: cfg.Database + "/" + config.NativeColumnsEntry, Method: zip.Deflate, Modified: time.Now()})
+	if len(columns.Tables) > 0 && !archive.Whole() {
+		cw, err := archive.Entry(cfg.Database + "/" + config.NativeColumnsEntry)
 		if err == nil {
 			err = json.NewEncoder(cw).Encode(columns)
 		}
+		if err == nil {
+			err = archive.EndEntry()
+		}
 		if err != nil {
-			_ = zw.Close()
 			return written, fmt.Errorf("write the column lists to %q: %w", zipPath, err)
 		}
 	}
+	return written, archive.Close()
+}
 
-	if err := zw.Close(); err != nil {
-		return written, fmt.Errorf("finalize %q: %w", zipPath, err)
+// shape identifies a table's columns, for a dump that is resumed.
+func shape(e *entity) string {
+	data, _ := json.Marshal(e.Columns)
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:])
+}
+
+func shapes(entities []*entity) map[string]string {
+	m := make(map[string]string, len(entities))
+	for _, e := range entities {
+		if e.hasData() {
+			m[e.key()] = shape(e)
+		}
 	}
-	return written, nil
+	return m
 }
 
 func dumpEntityNative(ctx context.Context, conn *pgx.Conn, spool *compress.Spool, e *entity, cfg *config.Config, dst io.Writer) error {

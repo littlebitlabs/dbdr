@@ -165,6 +165,13 @@ A ClickHouse login with `readonly = 1` cannot use these flags; give it
 `readonly = 2`, or put `max_threads` and `max_memory_usage` in its
 settings profile, where they hold whatever the command line says.
 
+## Going on after an interruption
+
+`--resume=<file>` makes a dump or a restore of many tables survive a lost
+connection or a reboot ([Chapter 5](05-when-a-dump-fails.md)). Its unit is
+the table: one that was under way is read, or loaded, from its start. It
+helps a database of many tables, and not one that is a single huge table.
+
 ## Choosing a sort key
 
 You rarely choose a sort key for `dbdr`'s sake. But when a table falls

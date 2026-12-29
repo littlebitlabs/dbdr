@@ -79,6 +79,14 @@ func NewWriter(w io.Writer) *Writer {
 	return &Writer{w: c, count: c}
 }
 
+// ContinueWriter returns a Writer for a stream that already holds its
+// header and whole tables.
+func ContinueWriter(w io.Writer) *Writer {
+	pw := NewWriter(w)
+	pw.headerDone = true
+	return pw
+}
+
 // WriteTable starts a new table section: name, then its column types.
 // Call WriteRow for each row, then EndTable when done with this table's
 // rows. Call Close after the last table.

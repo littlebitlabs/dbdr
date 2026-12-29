@@ -38,6 +38,7 @@
 #        pg-row-security                               (bug 0019)
 #        ch-encrypt pg-encrypt                         (issue #28)
 #        s3-formats s3-failures                        (issue #37)
+#        resume-dump resume-restore                    (issue #36)
 #        pg-vector   (needs pgvector in the Postgres image; issue #32)
 #
 # Environment overrides:
@@ -88,7 +89,7 @@ CASES=()
 for arg in "$@"; do
   case "$arg" in
     --keep) KEEP=1 ;;
-    -h|--help) sed -n '2,65p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,66p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) CASES+=("$arg") ;;
   esac
 done
@@ -97,7 +98,7 @@ ALL_CASES=(ch-sql ch-native ch-portable-ch ch-portable-pg pg-native pg-portable-
   ch-mv-history ch-restore-beside pg-restore-beside pg-partitions
   pg-generated pg-fk-cycle pg-password-file pg-left-out ch-writes-during-dump table-filter pg-snapshot manifest-verify exit-codes dry-run
   pg-objects pg-load-order pg-row-security load-limits pg-vector ch-encrypt pg-encrypt
-  s3-formats s3-failures)
+  s3-formats s3-failures resume-dump resume-restore)
 [ ${#CASES[@]} -eq 0 ] && CASES=("${ALL_CASES[@]}")
 for c in "${CASES[@]}"; do
   [[ " ${ALL_CASES[*]} " == *" $c "* ]] || { echo "unknown case: $c" >&2; exit 2; }
@@ -2502,10 +2503,230 @@ SQL
   pg_done it_s3
 }
 
+# res_state <state file> <expression over the state s> -- prints it, or
+# nothing if there is no state yet.
+res_state() { python3 -c 'import json, sys
+try: s = json.load(open(sys.argv[1]))
+except FileNotFoundError: sys.exit()
+print(eval(sys.argv[2]))' "$1" "$2"; }
+
+# res_kill <label> <signal> <state file> <expression> <command...> --
+# starts the command, and ends it a moment after the expression over its
+# state has become true. The command must be the program itself.
+res_kill() {
+  local label="$1" sig="$2" state="$3" cond="$4" pid rc=0; shift 4
+  "$@" >"$WORK/res.log" 2>&1 &
+  pid=$!
+  while [ "$(res_state "$state" "$cond")" != True ]; do
+    kill -0 $pid 2>/dev/null || { echo "FAIL $label: ended too early:" >&2; tail -5 "$WORK/res.log" >&2; return 1; }
+    sleep 0.05
+  done
+  sleep 0.4
+  kill -"$sig" $pid 2>/dev/null || true; wait $pid || rc=$?
+  [ $rc -ne 0 ] || { echo "FAIL $label: ended before it was killed" >&2; return 1; }
+}
+
+RES_CH="SELECT * FROM (SELECT 'a', count(), sum(cityHash64(*)) FROM it_res.a UNION ALL SELECT 'b', count(), sum(cityHash64(*)) FROM it_res.b
+  UNION ALL SELECT 'c', count(), sum(cityHash64(*)) FROM it_res.c UNION ALL SELECT 'd', count(), sum(cityHash64(*)) FROM it_res.d
+  UNION ALL SELECT 'e', count(), sum(cityHash64(*)) FROM it_res.e UNION ALL SELECT 'm', count(), sum(cityHash64(*)) FROM it_res.m) ORDER BY 1"
+RES_PG="SELECT 'a', count(*), sum(hashtext(t::text)::bigint) FROM a t UNION ALL SELECT 'b', count(*), sum(hashtext(t::text)::bigint) FROM b t
+  UNION ALL SELECT 'c', count(*), sum(hashtext(t::text)::bigint) FROM c t UNION ALL SELECT 'd', count(*), sum(hashtext(t::text)::bigint) FROM d t
+  UNION ALL SELECT 'e', count(*), sum(hashtext(t::text)::bigint) FROM e t ORDER BY 1"
+
+# res_load -- a small table and four of 8 MB; on ClickHouse also a view
+# that writes to a table of its own.
+res_load() {
+  ch_fresh it_res; pg_fresh it_res
+  { echo "CREATE TABLE it_res.a (id UInt64, v String) ENGINE = MergeTree ORDER BY id; INSERT INTO it_res.a SELECT number, toString(number) FROM numbers(1000);"
+    local t
+    for t in b c d e; do echo "CREATE TABLE it_res.$t (id UInt64, v String) ENGINE = MergeTree ORDER BY id;"; done
+    echo "CREATE TABLE it_res.m (id UInt64, n UInt64) ENGINE = MergeTree ORDER BY id;"
+    echo "CREATE MATERIALIZED VIEW it_res.mv TO it_res.m AS SELECT id, length(v) AS n FROM it_res.c WHERE id % 1000 = 0;"
+    for t in b c d e; do echo "INSERT INTO it_res.$t SELECT number, randomPrintableASCII(200) FROM numbers(40000);"; done
+  } | ch_multi $IT_NAME-ch-src
+  { echo "CREATE TABLE a (id bigserial PRIMARY KEY, v text); INSERT INTO a (v) SELECT g::text FROM generate_series(1, 1000) g;"
+    for t in b c d e; do
+      echo "CREATE TABLE $t (id int PRIMARY KEY, a_id bigint NOT NULL REFERENCES a, v text);"
+      echo "INSERT INTO $t SELECT g, g % 1000 + 1, (SELECT string_agg(md5('$t' || g::text || i::text), '') FROM generate_series(1, 6) i) FROM generate_series(1, 40000) g;"
+    done; } | pg_load $IT_NAME-pg-src it_res
+}
+res_drop_dst() {
+  ch_q $IT_NAME-ch-dst "DROP DATABASE IF EXISTS it_res SYNC"
+  pg_q $IT_NAME-pg-dst postgres "DROP DATABASE IF EXISTS it_res" >/dev/null 2>&1
+}
+
+# res_dump <label> <engine> <signal> <output> <finished tables> <args...>
+# -- a dump killed with that many tables finished, and gone on with. The
+# finished tables must not be read again. The output is left in place.
+res_dump() {
+  local label="resume-dump ($1)" eng="$2" sig="$3" out="$4" n="$5" st="$WORK/res.state" cmd f done_ reads; shift 5
+  rm -f "$st"*
+  if [ $eng = ch ]; then cmd=("$WORK/dbdr" -un=default -pn="$CH_SRC_TCP" --http-port="$CH_SRC_HTTP")
+  else cmd=("$WORK/dbdr" -e=postgres -un=postgres -pn="$PG_SRC"); fi
+  cmd+=(--tls=disable -db=it_res --only=data -o="$out" --resume="$st" --manifest-checksums "$@")
+  res_kill "$label" "$sig" "$st" "len(s['finished_tables']) >= $n" "${cmd[@]}" --max-rate=8MB
+  [ "$sig" = KILL ] || grep -q "Run the same command again" "$WORK/res.log" || { echo "FAIL $label: no word on how to go on" >&2; tail -3 "$WORK/res.log" >&2; return 1; }
+
+  # Incomplete, and it shows.
+  if [[ "$out" == s3://* ]]; then expect_eq "$label: objects before the end" "" "$(s3_ls)"
+  else
+    [ -z "$(find "$(dirname "$out")" -type f ! -name '*.partial' ! -name '.*')" ] || { echo "FAIL $label: a file has its name before the end: $(ls -A "$(dirname "$out")")" >&2; return 1; }
+    [ -n "$(find "$(dirname "$out")" -name '*.partial')" ] || { echo "FAIL $label: nothing was kept" >&2; return 1; }
+  fi
+  ! grep -qF "$PASSWORD" "$st" || { echo "FAIL $label: the password is in the state" >&2; return 1; }
+  done_="$(res_state "$st" "' '.join(sorted(k.split('/')[1].split('.')[-1] for k in s['finished_tables']))")"
+
+  rc_is "$label: another command line" 4 "started differently" "${cmd[@]}" --include-table=a,b
+  if [ $eng = ch ]; then ch_q $IT_NAME-ch-src "SYSTEM FLUSH LOGS"; ch_q $IT_NAME-ch-src "TRUNCATE TABLE system.query_log"
+  else pg_q $IT_NAME-pg-src it_res "SELECT pg_stat_reset()" >/dev/null; fi
+  "${cmd[@]}" 2>"$WORK/res.log" || { echo "FAIL $label: the second run failed" >&2; tail -5 "$WORK/res.log" >&2; return 1; }
+  grep -q "^resuming the dump" "$WORK/res.log" || { echo "FAIL $label: it did not resume" >&2; return 1; }
+  for f in $done_; do
+    if [ $eng = ch ]; then
+      ch_q $IT_NAME-ch-src "SYSTEM FLUSH LOGS"
+      reads="$(ch_q $IT_NAME-ch-src "SELECT countIf(has(tables, 'it_res.$f')), countIf(has(tables, 'it_res.e')) > 0 FROM system.query_log WHERE type = 'QueryFinish' AND query_kind = 'Select' AND query NOT LIKE '%system.%'" | tr '\t' ' ')"
+    else
+      sleep 1.1 # until the server has counted
+      reads="$(pg_q $IT_NAME-pg-src it_res "SELECT (SELECT coalesce(seq_scan, 0) + coalesce(idx_scan, 0) FROM pg_stat_user_tables WHERE relname = '$f') || ' ' || CASE WHEN (SELECT seq_scan + coalesce(idx_scan, 0) FROM pg_stat_user_tables WHERE relname = 'e') > 0 THEN 1 ELSE 0 END")"
+    fi
+    expect_eq "$label: reads of finished table $f, and whether e was read" "0 1" "$reads"
+  done
+  [ -z "$(ls "$st"* 2>/dev/null)" ] || { echo "FAIL $label: the state is still there" >&2; return 1; }
+  if [ $eng = pg ]; then
+    grep -q "not all of one moment" "$WORK/res.log" || { echo "FAIL $label: no warning about the moment" >&2; return 1; }
+  fi
+  echo "ok   $label (finished before SIG$sig: $done_; not read again)"
+}
+
+case_resume-dump() {
+  s3_start
+  local k="$WORK/res-keys" d="$WORK/res" want_ch want_pg; enc_keys "$k"
+  local enc=(--encrypt-to="$k/pub/backup.pub") key=(--decrypt-key="$k/backup.key")
+  res_load
+  want_ch="$(ch_q $IT_NAME-ch-src "$RES_CH")"; want_pg="$(pg_q $IT_NAME-pg-src it_res "$RES_PG")"
+  local ch_v=(-un=default -pn="$CH_DST_TCP" --tls=disable) pg_v=(-un=postgres -pn="$PG_DST" --tls=disable)
+
+  rm -rf "$d"; mkdir -p "$d"
+  res_dump "ch native" ch KILL "$d/d.zip" 4 -fmt=native --schema-output="$d/s.sql"
+  expect_eq "resume-dump (files)" "d.zip d.zip.manifest.json s.sql " "$(ls -A "$d" | tr '\n' ' ')"
+  restore_ch_dst -s="$d/s.sql" -d="$d/d.zip"
+  compare "resume-dump (ch native)" "$want_ch" "$(ch_q $IT_NAME-ch-dst "$RES_CH")"
+  rc_is "resume-dump (ch native, verify)" 0 "checksum as recorded" verify_ "$d/d.zip.manifest.json" "${ch_v[@]}"
+  res_drop_dst
+
+  rm -rf "$d"; mkdir -p "$d"
+  res_dump "ch portable, encrypted" ch INT "$d/d.dbdata" 3 -fmt=portable --fetch-batch-size=30000 --schema-output="$d/s.dbschema" "${enc[@]}"
+  restore_ch_dst -s="$d/s.dbschema.enc" -d="$d/d.dbdata.enc" "${key[@]}"
+  compare "resume-dump (ch portable, encrypted)" "$want_ch" "$(ch_q $IT_NAME-ch-dst "$RES_CH")"
+  rc_is "resume-dump (ch portable, verify)" 0 "checksum as recorded" verify_ "$d/d.dbdata.manifest.json" "${key[@]}" "${ch_v[@]}"
+  res_drop_dst
+
+  rm -rf "$d"; mkdir -p "$d"
+  res_dump "pg native, compressed, encrypted" pg KILL "$d/d.zip" 4 -fmt=native --compress=zip --schema-output="$d/s.sql" "${enc[@]}"
+  restore_pg_dst -s="$d/s.sql.enc" -d="$d/d.zip.enc" "${key[@]}"
+  compare "resume-dump (pg native, encrypted)" "$want_pg" "$(pg_q $IT_NAME-pg-dst it_res "$RES_PG")"
+  rc_is "resume-dump (pg native, verify)" 0 "not all of one moment" verify_ "$d/d.zip.manifest.json" "${key[@]}" "${pg_v[@]}"
+  res_drop_dst
+
+  # In a bucket: the upload stays open in between.
+  res_dump "pg native, bucket" pg TERM s3://backups/p/d.zip 3 -fmt=native --schema-output=s3://backups/p/s.sql --s3-part-size=5MiB "${enc[@]}"
+  expect_eq "resume-dump (objects)" "p/d.zip.enc p/d.zip.manifest.json p/s.sql.enc " "$(s3_ls)"
+  restore_pg_dst -s=s3://backups/p/s.sql.enc -d=s3://backups/p/d.zip.enc "${key[@]}"
+  compare "resume-dump (pg native, bucket)" "$want_pg" "$(pg_q $IT_NAME-pg-dst it_res "$RES_PG")"
+  expect_eq "resume-dump (unfinished uploads)" 0 "$("$WORK/s3tool" uploads backups p/d.zip.enc)"
+  local o; for o in $(s3_ls); do "$WORK/s3tool" rm backups "$o"; done
+  res_dump "ch portable, bucket" ch KILL s3://backups/c/d.dbdata 3 -fmt=portable --fetch-batch-size=30000 --schema-output=s3://backups/c/s.dbschema
+  restore_ch_dst -s=s3://backups/c/s.dbschema -d=s3://backups/c/d.dbdata
+  compare "resume-dump (ch portable, bucket)" "$want_ch" "$(ch_q $IT_NAME-ch-dst "$RES_CH")"
+  rc_is "resume-dump (ch portable, bucket, verify)" 0 "verified" verify_ s3://backups/c/d.dbdata.manifest.json
+  res_drop_dst
+
+  # A table that changed after it was finished, and nothing finished yet.
+  rm -rf "$d"; mkdir -p "$d"
+  local cmd=("$WORK/dbdr" -e=postgres -un=postgres -pn="$PG_SRC" --tls=disable -db=it_res --only=data -fmt=native -o="$d/d.zip" --resume="$WORK/res.state")
+  res_kill "resume-dump (changed table)" KILL "$WORK/res.state" "len(s['finished_tables']) >= 2" "${cmd[@]}" --max-rate=8MB
+  pg_q $IT_NAME-pg-src it_res "ALTER TABLE a ADD COLUMN w int" >/dev/null
+  rc_is "resume-dump (changed table)" 4 "definition has changed" "${cmd[@]}"
+  ch_q $IT_NAME-ch-src "DROP DATABASE it_res SYNC"; pg_done it_res
+}
+
+# res_restore <label> <engine> <signal> <finished tables> <args...> -- a
+# restore killed while it loads the table after those, and gone on with.
+res_restore() {
+  local label="resume-restore ($1)" eng="$2" sig="$3" n="$4" st="$WORK/res.state" cmd cur f; shift 4
+  rm -f "$st"*; res_drop_dst
+  if [ $eng = ch ]; then cmd=("$WORK/dbdr" restore -un=default -pn="$CH_DST_TCP" --http-port="$CH_DST_HTTP")
+  else cmd=("$WORK/dbdr" restore -e=postgres -un=postgres -pn="$PG_DST"); fi
+  cmd+=(--tls=disable --resume="$st" "$@")
+  res_kill "$label" "$sig" "$st" "len(s['finished_tables']) >= $n and 'current' in s" "${cmd[@]}" --max-rate=5MB
+  cur="$(res_state "$st" "s.get('current', '').split('/')[-1]")"
+  [ -n "$cur" ] || { echo "FAIL $label: no table was being loaded" >&2; return 1; }
+  f="$(res_state "$st" "' '.join(k.split('/')[1] for k in s['finished_tables'])")"
+  if [ $eng = ch ]; then
+    # What a load leaves depends on the server's block size; make sure
+    # that there is something.
+    ch_q $IT_NAME-ch-dst "INSERT INTO it_res.$cur SELECT * FROM generateRandom() LIMIT 10"
+    ch_q $IT_NAME-ch-dst "SYSTEM FLUSH LOGS"; ch_q $IT_NAME-ch-dst "TRUNCATE TABLE system.query_log"
+  fi
+  "${cmd[@]}" 2>"$WORK/res.log" || { echo "FAIL $label: the second run failed" >&2; tail -5 "$WORK/res.log" >&2; return 1; }
+  grep -q "^resuming the restore" "$WORK/res.log" && grep -q "$cur: emptied" "$WORK/res.log" || { echo "FAIL $label: it did not empty $cur" >&2; cat "$WORK/res.log" >&2; return 1; }
+  [ -z "$(ls "$st"* 2>/dev/null)" ] || { echo "FAIL $label: the state is still there" >&2; return 1; }
+  if [ $eng = ch ]; then
+    local t; ch_q $IT_NAME-ch-dst "SYSTEM FLUSH LOGS"
+    for t in $f; do
+      expect_eq "$label: loads of finished table $t" 0 "$(ch_q $IT_NAME-ch-dst "SELECT count() FROM system.query_log WHERE query_kind = 'Insert' AND has(tables, 'it_res.$t')")"
+    done
+    compare "$label" "$(ch_q $IT_NAME-ch-src "$RES_CH")" "$(ch_q $IT_NAME-ch-dst "$RES_CH")"
+  else
+    compare "$label" "$(pg_q $IT_NAME-pg-src it_res "$RES_PG")" "$(pg_q $IT_NAME-pg-dst it_res "$RES_PG")"
+  fi
+  echo "ok   $label (loaded before SIG$sig: $(echo $f); $cur loaded again)"
+}
+
+case_resume-restore() {
+  local d="$WORK/resr" k="$WORK/res-keys"; enc_keys "$k"
+  local enc=(--encrypt-to="$k/pub/backup.pub") key=(--decrypt-key="$k/backup.key")
+  res_load; rm -rf "$d"; mkdir -p "$d"
+  dbdr_ch_src -db=it_res --only=data -fmt=native --schema-output="$d/c.sql" -o="$d/c.zip"
+  dbdr_ch_src -db=it_res --only=data -fmt=portable --fetch-batch-size=30000 --schema-output="$d/c.dbschema" -o="$d/c.dbdata"
+  dbdr_pg_src -db=it_res --only=data -fmt=native --schema-output="$d/p.sql" -o="$d/p.zip" "${enc[@]}"
+  dbdr_pg_src -db=it_res --only=data -fmt=portable --fetch-batch-size=30000 --schema-output="$d/p.dbschema" -o="$d/p.dbdata"
+
+  res_restore "ch native" ch KILL 2 -s="$d/c.sql" -d="$d/c.zip"
+  # The view was off when the first run was killed. It is back, and works.
+  local m; m="$(ch_q $IT_NAME-ch-dst "SELECT count() FROM it_res.m")"
+  ch_q $IT_NAME-ch-dst "INSERT INTO it_res.c VALUES (1000000, 'x')"
+  expect_eq "resume-restore (the view is attached again)" $((m + 1)) "$(ch_q $IT_NAME-ch-dst "SELECT count() FROM it_res.m")"
+  res_restore "ch portable" ch INT 2 -s="$d/c.dbschema" -d="$d/c.dbdata"
+  local defs="SELECT (SELECT count(*) FROM pg_indexes WHERE schemaname = 'public'), (SELECT count(*) FROM pg_constraint WHERE contype = 'f'), (SELECT last_value FROM a_id_seq)"
+  res_restore "pg native, encrypted" pg KILL 2 -s="$d/p.sql.enc" -d="$d/p.zip.enc" "${key[@]}"
+  expect_eq "resume-restore (indexes, foreign keys, sequence)" "$(pg_q $IT_NAME-pg-src it_res "$defs")" "$(pg_q $IT_NAME-pg-dst it_res "$defs")"
+  res_restore "pg portable" pg TERM 2 -s="$d/p.dbschema" -d="$d/p.dbdata"
+
+  # What must be refused: a table that something else changed, another
+  # dump, and rows that were there before.
+  local st="$WORK/res.state" cmd=("$WORK/dbdr" restore -e=postgres -un=postgres -pn="$PG_DST" --tls=disable --resume="$WORK/res.state" -s="$d/p.dbschema")
+  res_drop_dst
+  res_kill "resume-restore (refusals)" KILL "$st" "len(s['finished_tables']) >= 1 and 'current' in s" "${cmd[@]}" -d="$d/p.dbdata" --max-rate=5MB
+  local t; t="$(res_state "$st" "list(s['finished_tables'])[0].split('/')[1]")"
+  pg_q $IT_NAME-pg-dst it_res "DELETE FROM $t WHERE id = 5" >/dev/null
+  rc_is "resume-restore (a finished table was changed)" 4 "something else changed it" "${cmd[@]}" -d="$d/p.dbdata"
+  cp "$d/p.dbdata" "$WORK/res-other.dbdata"
+  rc_is "resume-restore (another dump)" 4 "started differently" "${cmd[@]}" -d="$WORK/res-other.dbdata"
+  rm -f "$st"; res_drop_dst
+  pg_q $IT_NAME-pg-dst postgres "CREATE DATABASE it_res" >/dev/null
+  pg_q $IT_NAME-pg-dst it_res "CREATE TABLE a (id bigint, v text); INSERT INTO a VALUES (1, 'mine')" >/dev/null
+  rc_is "resume-restore (rows of someone else)" 4 "did not load" "$WORK/dbdr" restore -e=postgres -un=postgres -pn="$PG_DST" --tls=disable \
+    --resume="$st" -db=it_res -d="$d/p.dbdata" --include-table=a
+  expect_eq "resume-restore (they are still there)" "1|mine" "$(pg_q $IT_NAME-pg-dst it_res "SELECT * FROM a")"
+  [ ! -e "$st" ] || { echo "FAIL resume-restore: a refused restore left a state" >&2; return 1; }
+  ch_q $IT_NAME-ch-src "DROP DATABASE it_res SYNC"; res_drop_dst; pg_done it_res
+}
+
 # ---------------------------------------------------------------- main
 
 build_dbdr
-[[ " ${CASES[*]} " != *" s3-"* ]] || build_minio
+[[ " ${CASES[*]} " != *" s3-"* && " ${CASES[*]} " != *" resume-dump "* ]] || build_minio
 log "starting servers ($CH_IMAGE, $PG_IMAGE) on 127.0.0.1:$BASE-$((BASE + 5)), fault proxy on $PROXY"
 start_servers
 load_fixture

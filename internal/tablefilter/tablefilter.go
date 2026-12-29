@@ -57,6 +57,14 @@ func split(flag string, values []string) ([]string, error) {
 	return out, nil
 }
 
+// String is the filter as the flags would give it.
+func (f *Filter) String() string {
+	if !f.Active() {
+		return ""
+	}
+	return "include " + strings.Join(f.include, ",") + " exclude " + strings.Join(f.exclude, ",")
+}
+
 // Active reports whether any pattern was given.
 func (f *Filter) Active() bool {
 	return f != nil && (len(f.include) > 0 || len(f.exclude) > 0)

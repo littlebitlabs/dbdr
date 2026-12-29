@@ -189,6 +189,33 @@ and the environment, and `Use` makes it the one of the process.
 each range the fetcher calls `PassTo`; what does not fit goes on to the
 archive, and `Passed` then says that the range cannot be fetched again.
 
+`CreateKept`, `Reopen` and `Suspend` are for a dump made with `--resume`:
+an output whose `State` can be written down, and which a later process
+takes up. A local one is `<name>.partial` until `Commit`.
+
+## B.5c internal/resume
+
+The state file of `--resume` (`docs/design/0036-resume.md`). A nil `*Dump`
+or `*Restore` is a run without it, and every method then does nothing.
+
+```go
+func OpenDump(path, dbdrVersion string, now time.Time, s Settings) (*Dump, error)
+func (d *Dump) Finished(database, table string) *Finished // skip it
+func (d *Dump) Create(path string, to []*envelope.PublicKey) (*Output, error)
+func (d *Dump) TableDone(ctx context.Context, o *Output, database, table string, t Finished) error
+func (d *Dump) Fail() bool // is there something to go on with?
+
+func OpenRestore(path, dbdrVersion string, now time.Time, s Settings) (*Restore, error)
+func (r *Restore) Step(phase string, session bool, do func() error, exists func(error) bool) error
+func (r *Restore) Begin(database, table string) error // before the first row
+func (r *Restore) Done(database, table string, rows int64)
+```
+
+A backend writes its files through `compress.Archive` or
+`compress.RowFiles`, which do the rest on the dump's side. For restores it
+implements `dumper.Resumer`: empty a table, know "already exists", know a
+statement that sets the session, and name the server.
+
 ## B.6 cmd/dbdr
 
 | Function | File | Purpose |
@@ -200,6 +227,7 @@ archive, and `Passed` then says that the range cannot be fetched again.
 | `splitSQL` | `sqlsplit.go` | split a `.sql` file into statements and sections |
 | `nativeEntriesFromZip` | `restore.go` | `<db>/<table>.native` entries |
 | `discoverPortableDataFiles` | `restore.go` | find base and per-table `.dbdata` files |
+| `resumeDump`, `resumeRestore`, `beginTable`, `endTable` | `resume.go` | `--resume` |
 | `runListDatabases` | `list_databases.go` | `list-databases` |
 | `discardOnFailure` | `main.go` | remove an output file if writing it failed |
 | `versionString` | `version.go` | the `--version` line |

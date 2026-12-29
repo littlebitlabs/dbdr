@@ -7,7 +7,6 @@
 package clickhouse
 
 import (
-	"bufio"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -26,15 +25,9 @@ import (
 	"github.com/littlebitlabs/dbdr/internal/config"
 	"github.com/littlebitlabs/dbdr/internal/formatver"
 	"github.com/littlebitlabs/dbdr/internal/portable"
+	"github.com/littlebitlabs/dbdr/internal/resume"
 	"github.com/littlebitlabs/dbdr/internal/schema"
 )
-
-// bufSize is the buffer size portable-format output files are wrapped
-// in. portable.Writer issues many small Write calls per row (a
-// length-prefixed field at a time); writing straight to an unbuffered
-// *os.File turns each one into its own syscall -- measured ~65x slower
-// than a buffered writer on a real 100k-row chunk.
-const bufSize = 1 << 20 // 1 MiB
 
 // chColumn is one column's introspected shape, queried separately from
 // entity's own create_table_query text since that text is ClickHouse
@@ -199,114 +192,86 @@ func (d *Dumper) DumpPortableData(ctx context.Context, outputBase string, cfg *c
 	}
 	schemaTables := toSchemaTables(tables, columnsByTable)
 
-	outputBase = compress.EnsureExt(outputBase, ".dbdata")
+	if err := cfg.Resume.CheckTables(cfg.Database, shapes(tables)); err != nil {
+		return nil, err
+	}
+
 	chunkSize := cfg.FetchBatchSize
 	if chunkSize <= 0 {
 		chunkSize = defaultFetchBatchSize
 	}
 
-	var group *portable.Writer
-	var groupFile io.WriteCloser
-	var groupBuf *bufio.Writer
-	groupClosed := false
-
-	// On any failure every file this dump created is removed: a .dbdata
-	// file cut off mid-table still decodes as a clean, shorter stream,
-	// and `dbdr restore` would load it as if it were complete (bug 0001).
-	var created compress.Created
+	files := compress.NewRowFiles(outputBase, cfg)
 	defer func() {
-		if err == nil {
-			return
-		}
-		if groupFile != nil && !groupClosed {
-			_ = groupFile.Close()
-		}
-		_ = created.RemoveAll()
-		written = nil
-	}()
-	openGroup := func() error {
-		if group != nil {
-			return nil
-		}
-		wc, actualPath, err := compress.Open(outputBase, cfg.Compression, cfg.EncryptTo...)
 		if err != nil {
-			return fmt.Errorf("create %q: %w", outputBase, err)
+			files.Abort()
+			written = nil
 		}
-		// portable.Writer issues many small Write calls per row (a
-		// length-prefixed field at a time) -- handing it the raw file
-		// unbuffered turns each one into its own syscall, which measured
-		// ~65x slower than a buffered writer on a 100k-row chunk.
-		groupBuf = bufio.NewWriterSize(wc, bufSize)
-		group, groupFile = portable.NewWriter(groupBuf), wc
-		created.Add(actualPath)
-		written = append(written, actualPath)
+	}()
+
+	dumpTable := func(i int, pw *portable.Writer, rowCount uint64) error {
+		e := tables[i]
+		n, err := dumpOneTablePortable(ctx, d, pw, e, schemaTables[i].Columns, cfg, rowCount, chunkSize)
+		if err != nil {
+			return fmt.Errorf("clickhouse: stream data for %s: %w", e.Name, err)
+		}
+		cfg.Report.AddRows(cfg.Database, e.Name, int64(n), true)
+		own, err := files.TableDone(ctx, cfg.Database, e.Name, resume.Finished{Shape: shape(e)})
+		if err != nil {
+			return err
+		}
+		if own != "" {
+			own = " -> " + own
+		}
+		fmt.Fprintf(os.Stderr, "  %s.%s: %d row(s)%s\n", e.Database, e.Name, n, own)
 		return nil
 	}
 
+	// Small tables first, all in one file; see compress.RowFiles.
+	type large struct {
+		index int
+		rows  uint64
+	}
+	var later []large
 	for i, e := range tables {
-		cols := schemaTables[i].Columns
-
+		if t := cfg.Resume.Finished(cfg.Database, e.Name); t != nil {
+			files.Skip(t)
+			continue
+		}
 		var rowCount uint64
 		countQuery := fmt.Sprintf("SELECT count() FROM %s.%s", quoteIdent(e.Database), quoteIdent(e.Name))
 		if err := d.conn.QueryRow(ctx, countQuery).Scan(&rowCount); err != nil {
-			return written, fmt.Errorf("clickhouse: count rows for %s: %w", e.Name, err)
+			return nil, fmt.Errorf("clickhouse: count rows for %s: %w", e.Name, err)
 		}
-
-		if rowCount <= uint64(chunkSize) {
-			if err := openGroup(); err != nil {
-				return written, err
-			}
-			n, err := dumpOneTablePortable(ctx, d, group, e, cols, cfg, rowCount, chunkSize)
-			if err != nil {
-				return written, fmt.Errorf("clickhouse: stream data for %s: %w", e.Name, err)
-			}
-			fmt.Fprintf(os.Stderr, "  %s.%s: %d row(s)\n", e.Database, e.Name, n)
-			cfg.Report.AddRows(e.Database, e.Name, int64(n), true)
+		if rowCount > uint64(chunkSize) {
+			later = append(later, large{i, rowCount})
 			continue
 		}
-
-		tablePath := compress.InsertSuffix(outputBase, e.Name)
-		wc, actualPath, err := compress.Open(tablePath, cfg.Compression, cfg.EncryptTo...)
+		pw, err := files.Small()
 		if err != nil {
-			return written, fmt.Errorf("create %q: %w", tablePath, err)
+			return nil, err
 		}
-		created.Add(actualPath)
-		bw := bufio.NewWriterSize(wc, bufSize)
-		pw := portable.NewWriter(bw)
-		n, err := dumpOneTablePortable(ctx, d, pw, e, cols, cfg, rowCount, chunkSize)
-		if err != nil {
-			_ = wc.Close()
-			return written, fmt.Errorf("clickhouse: stream data for %s: %w", e.Name, err)
+		if pw == nil {
+			later = append(later, large{i, rowCount})
+			continue
 		}
-		if err := pw.Close(); err != nil {
-			_ = wc.Close()
-			return written, err
-		}
-		if err := bw.Flush(); err != nil {
-			_ = wc.Close()
-			return written, fmt.Errorf("flush %q: %w", tablePath, err)
-		}
-		if err := wc.Close(); err != nil {
-			return written, fmt.Errorf("finalize %q: %w", tablePath, err)
-		}
-		written = append(written, actualPath)
-		fmt.Fprintf(os.Stderr, "  %s.%s: %d row(s) -> %s\n", e.Database, e.Name, n, actualPath)
-		cfg.Report.AddRows(e.Database, e.Name, int64(n), true)
-	}
-
-	if group != nil {
-		if err := group.Close(); err != nil {
-			return written, err
-		}
-		if err := groupBuf.Flush(); err != nil {
-			return written, fmt.Errorf("flush %q: %w", outputBase, err)
-		}
-		groupClosed = true
-		if err := groupFile.Close(); err != nil {
-			return written, fmt.Errorf("finalize %q: %w", outputBase, err)
+		if err := dumpTable(i, pw, rowCount); err != nil {
+			return nil, err
 		}
 	}
-	return written, nil
+	if err := files.SmallDone(); err != nil {
+		return nil, err
+	}
+	for _, l := range later {
+		pw, err := files.Large(tables[l.index].Name)
+		if err != nil {
+			return nil, err
+		}
+		if err := dumpTable(l.index, pw, l.rows); err != nil {
+			return nil, err
+		}
+	}
+	return files.Files(), nil
 }
 
 // dumpOneTablePortable writes e's table header and rows to pw, using
@@ -526,7 +491,7 @@ func (d *Dumper) ApplyPortableSchema(ctx context.Context, cfg *config.Config, db
 	}
 	for _, t := range db.Tables {
 		stmt := renderCreateTable(dbName, t)
-		if err := d.Exec(ctx, stmt); err != nil {
+		if err := cfg.Loaded.Step("portable schema", false, func() error { return d.Exec(ctx, stmt) }, d.AlreadyExists); err != nil {
 			return fmt.Errorf("clickhouse: create table %s.%s: %w", dbName, t.Name, err)
 		}
 	}
@@ -615,6 +580,19 @@ func (d *Dumper) LoadPortableData(ctx context.Context, cfg *config.Config, r io.
 			continue
 		}
 
+		if cfg.BeforeTable != nil {
+			skip, err := cfg.BeforeTable(ctx, name)
+			if err != nil {
+				return err
+			}
+			if skip {
+				if err := pr.SkipTable(cols); err != nil {
+					return fmt.Errorf("clickhouse: skip table %q: %w", name, err)
+				}
+				continue
+			}
+		}
+
 		colNames := make([]string, len(cols))
 		for i, c := range cols {
 			colNames[i] = quoteIdent(c.Name)
@@ -674,6 +652,11 @@ func (d *Dumper) LoadPortableData(ctx context.Context, cfg *config.Config, r io.
 		}
 		fmt.Fprintf(os.Stderr, "  %s.%s: %d row(s)\n", cfg.Database, name, rowCount)
 		cfg.Report.AddRows(cfg.Database, name, int64(rowCount), true)
+		if cfg.AfterTable != nil {
+			if err := cfg.AfterTable(ctx, name, int64(rowCount)); err != nil {
+				return err
+			}
+		}
 	}
 }
 

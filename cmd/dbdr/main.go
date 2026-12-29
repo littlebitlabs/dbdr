@@ -79,7 +79,7 @@ func run(args []string) (err error) {
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
-	if cfg.S3 != nil {
+	if cfg.S3 != nil || cfg.ResumeFile != "" {
 		ctx, cancel = interruptible()
 	}
 	defer cancel()
@@ -89,7 +89,7 @@ func run(args []string) (err error) {
 	}
 	defer func() {
 		if err != nil {
-			rollback()
+			err = endFailedDump(cfg, err)
 		}
 	}()
 
@@ -145,10 +145,20 @@ func run(args []string) (err error) {
 	if rep.Encryption != nil {
 		fmt.Fprintf(os.Stderr, "encrypting to key %s\n", strings.Join(rep.Encryption.KeyIDs, ", "))
 	}
+	if cfg.ResumeFile != "" {
+		if rep, err = resumeDump(ctx, cfg, d, rep); err != nil {
+			return err
+		}
+	}
 	cfg.Report = rep
 	outcome.rep = rep
 
-	if err := dumpAll(ctx, d, cfg); err != nil {
+	if !cfg.Resume.Whole() {
+		if err := dumpAll(ctx, d, cfg); err != nil {
+			return err
+		}
+	}
+	if err := cfg.Resume.AllWritten(); err != nil {
 		return err
 	}
 
@@ -162,6 +172,10 @@ func run(args []string) (err error) {
 	}
 	outcome.manifest = manifestPath
 	fmt.Fprintf(os.Stderr, "manifest -> %s\n", manifestPath)
+	if cfg.Resume != nil {
+		cfg.Resume.Succeed()
+		warnNotOneMoment(os.Stderr, rep)
+	}
 	return nil
 }
 
@@ -219,25 +233,33 @@ func dumpAll(ctx context.Context, d dumper.Dumper, cfg *config.Config) error {
 // error. ClickHouse has no snapshot, so there the profile is of the
 // moment it is taken and the two counts are not compared.
 func profileTables(ctx context.Context, d dumper.Dumper, cfg *config.Config) error {
-	if !cfg.ManifestChecksums || cfg.SchemaOnly {
+	// A dump that can be resumed has it done after each table, while the
+	// snapshot the table was read from is open for certain.
+	if !cfg.ManifestChecksums || cfg.SchemaOnly || cfg.Resume != nil {
 		return nil
 	}
+	for _, t := range cfg.Report.Tables(cfg.Database) {
+		if err := profileTable(ctx, d, cfg, cfg.Database, t); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func profileTable(ctx context.Context, d dumper.Dumper, cfg *config.Config, database string, t report.Table) error {
 	tp, ok := d.(dumper.TableProfiler)
 	if !ok {
 		return fmt.Errorf("--manifest-checksums is not supported for %s", cfg.DatabaseType)
 	}
-	for _, t := range cfg.Report.Tables(cfg.Database) {
-		rows, sum, err := tp.ProfileTable(ctx, cfg, cfg.Database, t.Name, true)
-		if err != nil {
-			return fmt.Errorf("--manifest-checksums: %s.%s: %w", cfg.Database, t.Name, err)
-		}
-		if cfg.DatabaseType == config.Postgres && t.RowsExact && rows != t.Rows {
-			return fmt.Errorf("%s.%s: the dump holds %d rows, but the snapshot it was read from has %d. The dump is not complete; run it again",
-				cfg.Database, t.Name, t.Rows, rows)
-		}
-		cfg.Report.SetChecksum(cfg.Database, t.Name, sum)
+	rows, sum, err := tp.ProfileTable(ctx, cfg, database, t.Name, true)
+	if err != nil {
+		return fmt.Errorf("--manifest-checksums: %s.%s: %w", database, t.Name, err)
 	}
-	return nil
+	if cfg.DatabaseType == config.Postgres && t.RowsExact && rows != t.Rows {
+		return fmt.Errorf("%s.%s: the dump holds %d rows, but the snapshot it was read from has %d. The dump is not complete; run it again",
+			database, t.Name, t.Rows, rows)
+	}
+	return cfg.Report.SetChecksum(database, t.Name, sum)
 }
 
 // dumpNative writes each database in cfg.Databases as a single Native-format
@@ -251,6 +273,9 @@ func dumpNative(ctx context.Context, d dumper.Dumper, cfg *config.Config) error 
 	base := ensureExt(cfg.Output, ".zip")
 
 	for _, dbName := range cfg.Databases {
+		if skipFinished(cfg, dbName) {
+			continue
+		}
 		cfg.Database = dbName
 		zipPath := base
 		if len(cfg.Databases) > 1 {
@@ -278,10 +303,13 @@ func dumpNative(ctx context.Context, d dumper.Dumper, cfg *config.Config) error 
 
 		totalEntries += len(entries)
 		fmt.Fprintf(os.Stderr, " %d table(s) in %s\n", len(entries), time.Since(dbStart).Round(time.Millisecond))
-		if wrote(zipPath) {
+		if wrote(cfg, zipPath) {
 			cfg.Report.AddFile(zipPath)
 		}
 		if err := profileTables(ctx, d, cfg); err != nil {
+			return err
+		}
+		if err := databaseDone(cfg, dbName); err != nil {
 			return err
 		}
 	}
@@ -306,7 +334,7 @@ func dumpSchemaBeside(ctx context.Context, d dumper.Dumper, cfg *config.Config, 
 	schemaCfg := *cfg
 	schemaCfg.SchemaOnly, schemaCfg.DataOnly = true, false
 
-	wc, actualPath, err := openOutput(path, config.CompressionNone, cfg.EncryptTo)
+	wc, actualPath, err := openSchemaOutput(path, cfg)
 	if err != nil {
 		return fmt.Errorf("create schema file for database %q: %w", dbName, err)
 	}
@@ -423,6 +451,9 @@ func dumpPortableData(ctx context.Context, d dumper.Dumper, cfg *config.Config) 
 	base := cfg.Output
 
 	for _, dbName := range cfg.Databases {
+		if skipFinished(cfg, dbName) {
+			continue
+		}
 		cfg.Database = dbName
 		path := base
 		if len(cfg.Databases) > 1 {
@@ -447,6 +478,9 @@ func dumpPortableData(ctx context.Context, d dumper.Dumper, cfg *config.Config) 
 			cfg.Report.AddFile(w)
 		}
 		if err := profileTables(ctx, d, cfg); err != nil {
+			return err
+		}
+		if err := databaseDone(cfg, dbName); err != nil {
 			return err
 		}
 	}

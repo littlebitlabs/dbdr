@@ -27,7 +27,8 @@ messages mean.
 2. **A failed dump leaves no files.** Every file the failed run created
    is removed, whatever the format, and no manifest is written. A
    truncated archive that looks complete is worse than none, because a
-   later restore would load it without complaint.
+   later restore would load it without complaint. With `--resume` they
+   stay, named `<name>.partial`, which a restore refuses.
 3. **Earlier databases are kept.** When several databases are dumped
    and one fails, the files of the databases that finished before it
    stay. They are complete.
@@ -157,13 +158,21 @@ backup.
 - A network failure *during* reading is already retried by `dbdr`
   ([Chapter 4](04-big-tables.md)). If it still fails, run the dump
   again. Nothing from the failed run remains to clean up.
+- If the dump takes hours, give it `--resume=<file>` from the start. The
+  same command then goes on after the last finished table. On Postgres
+  the result is not of one moment, and the manifest says so: use it to
+  move data or to have some backup tonight, and take a whole one next.
+  For a scheduled job, decide after how long an old state file is worth
+  less than a new dump, and delete it, with the `.partial` files, then.
 - A failure before reading (connecting, flags, privileges) won't go
   away by trying again. Fix the cause.
 - A restore that failed partway has *already written* some objects and
   rows. Drop the destination database and restore again. Don't try to
   carry on from where it stopped. `dbdr` will refuse to anyway: it does
   not load a native archive into tables that already hold rows unless
-  you pass `--append`.
+  you pass `--append`. The exception is a restore begun with
+  `--resume=<file>`: run the same command again and it goes on, because
+  its state file says which tables are whole.
 - If a restore's last lines say a materialized view is *still detached*,
   run the `ATTACH TABLE` statements it prints before anything else. A
   detached view does not see new rows.

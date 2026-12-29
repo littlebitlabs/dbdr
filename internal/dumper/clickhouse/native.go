@@ -1,9 +1,10 @@
 package clickhouse
 
 import (
-	"archive/zip"
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"io"
 	"net"
@@ -20,9 +21,9 @@ import (
 
 	"github.com/littlebitlabs/dbdr/internal/compress"
 	"github.com/littlebitlabs/dbdr/internal/config"
-	"github.com/littlebitlabs/dbdr/internal/formatver"
+	"github.com/littlebitlabs/dbdr/internal/exitcode"
 	"github.com/littlebitlabs/dbdr/internal/report"
-	"github.com/littlebitlabs/dbdr/internal/store"
+	"github.com/littlebitlabs/dbdr/internal/resume"
 )
 
 // maxNativeRanges bounds how many chunks a single table is split into,
@@ -71,35 +72,21 @@ func (d *Dumper) DumpNative(ctx context.Context, zipPath string, cfg *config.Con
 	mvTargets := mvTargetSet(ordered)
 	warnRebuiltByViews(os.Stderr, ordered, cfg.DumpMVData)
 
-	f, zipPath, err := compress.Create(zipPath, cfg.EncryptTo...)
-	if err != nil {
-		return nil, fmt.Errorf("create %q: %w", zipPath, err)
-	}
-	// On any failure the archive is removed, not left behind: a zip whose
-	// central directory was written on the way out looks complete, and
-	// `dbdr restore` would load its truncated entries (bug 0001).
-	defer func() {
-		closeErr := f.Close()
-		if err == nil && closeErr != nil {
-			err = fmt.Errorf("close %q: %w", zipPath, closeErr)
-		}
-		if err != nil {
-			_ = store.Remove(zipPath)
-			written = nil
-		}
-	}()
-
-	zw := zip.NewWriter(f)
-	// The archive's format version travels as the zip comment, which a
-	// dbdr from before versioning ignores (issue #33).
-	if err := zw.SetComment(formatver.NativeComment()); err != nil {
+	if err := cfg.Resume.CheckTables(cfg.Database, shapes(ordered)); err != nil {
 		return nil, err
 	}
 
-	method := zip.Store
-	if cfg.Compression == config.CompressionZip {
-		method = zip.Deflate
+	archive, err := compress.CreateArchive(zipPath, cfg)
+	if err != nil {
+		return nil, err
 	}
+	zipPath = archive.Path()
+	defer func() {
+		if err != nil {
+			_ = archive.Abort()
+			written = nil
+		}
+	}()
 
 	client, err := newHTTPClient(cfg)
 	if err != nil {
@@ -127,27 +114,49 @@ func (d *Dumper) DumpNative(ctx context.Context, zipPath string, cfg *config.Con
 		}
 
 		entryName := e.Database + "/" + e.Name + ".native"
-		entryWriter, err := zw.CreateHeader(&zip.FileHeader{
-			Name:     entryName,
-			Method:   method,
-			Modified: time.Now(),
-		})
-		if err != nil {
-			_ = zw.Close()
-			return written, fmt.Errorf("create zip entry %q: %w", entryName, err)
+		if cfg.Resume.Finished(e.Database, e.Name) != nil {
+			written = append(written, entryName)
+			continue
 		}
-
+		if archive.Whole() {
+			return written, errNewTable(e)
+		}
+		entryWriter, err := archive.Entry(entryName)
+		if err != nil {
+			return written, err
+		}
 		if err := dumpEntityNative(ctx, d, fetcher, e, cfg, entryWriter); err != nil {
-			_ = zw.Close()
 			return written, fmt.Errorf("%s.%s: %w", e.Database, e.Name, err)
+		}
+		if err := archive.EndEntry(); err != nil {
+			return written, err
+		}
+		if err := archive.TableDone(ctx, e.Database, e.Name, resume.Finished{Shape: shape(e)}); err != nil {
+			return written, err
 		}
 		written = append(written, entryName)
 	}
+	return written, archive.Close()
+}
 
-	if err := zw.Close(); err != nil {
-		return written, fmt.Errorf("finalize %q: %w", zipPath, err)
+// shape identifies a table's definition, for a dump that is resumed.
+func shape(e *entity) string {
+	sum := sha256.Sum256([]byte(e.CreateQuery))
+	return hex.EncodeToString(sum[:])
+}
+
+func shapes(entities []*entity) map[string]string {
+	m := make(map[string]string, len(entities))
+	for _, e := range entities {
+		m[e.Name] = shape(e)
 	}
-	return written, nil
+	return m
+}
+
+// errNewTable is for a table that appeared after an interrupted dump had
+// closed the archive of its database.
+func errNewTable(e *entity) error {
+	return exitcode.Wrap(exitcode.Refused, fmt.Errorf("%s.%s was created after the data of its database had been written; delete the --resume file to start from the beginning", e.Database, e.Name))
 }
 
 func dumpEntityNative(ctx context.Context, d *Dumper, f *nativeFetcher, e *entity, cfg *config.Config, dst io.Writer) error {

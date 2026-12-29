@@ -52,6 +52,9 @@ type restoreArgs struct {
 	Limits       limit.Limits
 	S3           *store.Options // --s3-*; nil if every file is local
 
+	// ResumeFile is --resume: where the state of the restore is kept.
+	ResumeFile string
+
 	// Key is --decrypt-key: the private key the dump's files are read
 	// with. nil means they are plain.
 	Key *envelope.PrivateKey
@@ -79,7 +82,7 @@ type restoreArgs struct {
 	FireTriggers bool
 }
 
-func runRestore(args []string) error {
+func runRestore(args []string) (err error) {
 	outcome.command = "restore"
 	rargs, err := parseRestoreArgs(args)
 	if err != nil {
@@ -227,6 +230,19 @@ func runRestore(args []string) error {
 		}
 	}
 
+	if rargs.ResumeFile != "" {
+		if err := resumeRestore(ctx, d, connCfg, rargs, files); err != nil {
+			return err
+		}
+		defer func() {
+			if err != nil {
+				err = endFailedRestore(connCfg.Loaded, rargs.ResumeFile, err)
+			} else {
+				connCfg.Loaded.Succeed()
+			}
+		}()
+	}
+
 	var portableDB *schema.Database // set when --schema is a .dbschema; used to locate --data's per-table files below
 	if rargs.SchemaPath != "" {
 		if portableSchema {
@@ -248,7 +264,7 @@ func runRestore(args []string) error {
 			}
 			fmt.Fprintf(os.Stderr, "schema applied in %s\n", time.Since(start).Round(time.Millisecond))
 		} else {
-			if err := restoreSchema(ctx, d, rargs.SchemaPath, before, len(after)); err != nil {
+			if err := restoreSchema(ctx, d, connCfg, rargs.SchemaPath, before, len(after)); err != nil {
 				return err
 			}
 		}
@@ -260,10 +276,10 @@ func runRestore(args []string) error {
 		if len(after) == 0 {
 			return nil
 		}
-		return restoreSchemaAfter(ctx, d, rargs.SchemaPath, after)
+		return restoreSchemaAfter(ctx, d, connCfg, rargs.SchemaPath, after)
 	}
 	notApplied := func(err error) error {
-		if len(after) == 0 {
+		if len(after) == 0 || rargs.ResumeFile != "" {
 			return err
 		}
 		return fmt.Errorf("%w\nThe %d statement(s) of %s that come after the rows (indexes, foreign keys, triggers, policies, owners, grants) were not applied. Once the rows are loaded (--data alone), apply them with: dbdr restore --schema=%s --section=post-data",
@@ -376,14 +392,14 @@ func checkSchemaDatabase(database, schemaPath string, stmts []string) error {
 // restoreSchema applies the statements of a schema file that run before
 // any row is loaded. later is how many statements the same run applies
 // after the rows.
-func restoreSchema(ctx context.Context, d dumper.Dumper, schemaPath string, stmts []string, later int) error {
+func restoreSchema(ctx context.Context, d dumper.Dumper, cfg *config.Config, schemaPath string, stmts []string, later int) error {
 	if later > 0 {
 		fmt.Fprintf(os.Stderr, "applying schema from %s (%d statement(s) now, %d after the rows)...\n", schemaPath, len(stmts), later)
 	} else {
 		fmt.Fprintf(os.Stderr, "applying schema from %s (%d statement(s))...\n", schemaPath, len(stmts))
 	}
 	start := time.Now()
-	if err := execStatements(ctx, d, schemaPath, stmts); err != nil {
+	if err := execStatements(ctx, d, cfg, "schema before the rows", schemaPath, stmts); err != nil {
 		return err
 	}
 	fmt.Fprintf(os.Stderr, "schema applied in %s\n", time.Since(start).Round(time.Millisecond))
@@ -391,19 +407,26 @@ func restoreSchema(ctx context.Context, d dumper.Dumper, schemaPath string, stmt
 }
 
 // restoreSchemaAfter applies the statements that run after the rows.
-func restoreSchemaAfter(ctx context.Context, d dumper.Dumper, schemaPath string, stmts []string) error {
+func restoreSchemaAfter(ctx context.Context, d dumper.Dumper, cfg *config.Config, schemaPath string, stmts []string) error {
 	fmt.Fprintf(os.Stderr, "applying the rest of %s (%d statement(s): indexes, foreign keys, triggers, policies, owners, grants)...\n", schemaPath, len(stmts))
 	start := time.Now()
-	if err := execStatements(ctx, d, schemaPath, stmts); err != nil {
+	if err := execStatements(ctx, d, cfg, "schema after the rows", schemaPath, stmts); err != nil {
 		return err
 	}
 	fmt.Fprintf(os.Stderr, "applied in %s\n", time.Since(start).Round(time.Millisecond))
 	return nil
 }
 
-func execStatements(ctx context.Context, d dumper.Dumper, schemaPath string, stmts []string) error {
+// execStatements runs a phase's statements, or those of them that an
+// earlier run of a restore that can be resumed has not run.
+func execStatements(ctx context.Context, d dumper.Dumper, cfg *config.Config, phase, schemaPath string, stmts []string) error {
+	var exists func(error) bool
+	session := func(string) bool { return false }
+	if r, ok := d.(dumper.Resumer); ok {
+		exists, session = r.AlreadyExists, r.SetsSession
+	}
 	for i, stmt := range stmts {
-		if err := d.Exec(ctx, stmt); err != nil {
+		if err := cfg.Loaded.Step(phase, session(stmt), func() error { return d.Exec(ctx, stmt) }, exists); err != nil {
 			first, _, _ := strings.Cut(stmt, "\n")
 			return fmt.Errorf("%s: statement %d/%d (%s): %w", schemaPath, i+1, len(stmts), first, err)
 		}
@@ -507,7 +530,11 @@ func restoreData(ctx context.Context, d dumper.Dumper, cfg *config.Config, files
 	}
 
 	if rc, ok := d.(dumper.RowChecker); ok && !appendRows {
-		if err := checkTablesEmpty(ctx, rc, cfg, entries); err != nil {
+		// What an earlier run loaded, or was loading, may hold rows.
+		untouched := slices.DeleteFunc(slices.Clone(entries), func(e nativeEntry) bool {
+			return cfg.Loaded.Finished(e.Database, e.Table) != nil || cfg.Loaded.InProgress(e.Database, e.Table)
+		})
+		if err := checkTablesEmpty(ctx, rc, cfg, untouched); err != nil {
 			return err
 		}
 	}
@@ -541,6 +568,11 @@ func restoreData(ctx context.Context, d dumper.Dumper, cfg *config.Config, files
 	fmt.Fprintf(os.Stderr, "loading %d table(s) from %s...\n", len(entries), zipPath)
 	start := time.Now()
 	for _, e := range entries {
+		if skip, err := beginTable(ctx, d, cfg, e.Database, e.Table); err != nil {
+			return err
+		} else if skip {
+			continue
+		}
 		fmt.Fprintf(os.Stderr, "loading %s.%s...", e.Database, e.Table)
 		fStart := time.Now()
 		cfg.Report.Begin(e.Database, e.Table)
@@ -549,6 +581,10 @@ func restoreData(ctx context.Context, d dumper.Dumper, cfg *config.Config, files
 			return err // the backend's error already names the table
 		}
 		cfg.Report.End(e.Database, e.Table, int64(e.file.UncompressedSize64))
+		if err := endTable(ctx, d, cfg, e.Database, e.Table, -1); err != nil {
+			fmt.Fprintln(os.Stderr)
+			return err
+		}
 		fmt.Fprintf(os.Stderr, " done in %s\n", time.Since(fStart).Round(time.Millisecond))
 	}
 	fmt.Fprintf(os.Stderr, "done in %s\n", time.Since(start).Round(time.Millisecond))
@@ -894,6 +930,8 @@ func parseRestoreArgs(args []string) (*restoreArgs, error) {
 	fs.IntVar(&httpPort, "http-port", 0, "HTTP(S) port, used to load --data (default 8443 with TLS, 8123 with --tls=disable)")
 
 	_ = fs.String("result-json", "", "Write one JSON result of the run to this file (\"-\" for stdout)")
+	var resumeFile string
+	fs.StringVar(&resumeFile, "resume", "", "Keep the state of the restore in this file, and go on from it if it is there")
 	var dryRun bool
 	fs.BoolVar(&dryRun, "dry-run", false, "Connect and check that the restore could run, then exit without changing anything")
 	resolveTLS := config.RegisterTLSFlags(fs)
@@ -956,6 +994,7 @@ func parseRestoreArgs(args []string) (*restoreArgs, error) {
 		FetchRetries: fetchRetries,
 		Append:       appendRows,
 		DryRun:       dryRun,
+		ResumeFile:   resumeFile,
 		Section:      section,
 		NoOwner:      noOwner,
 		NoPrivileges: noPrivileges || noACL,
@@ -998,6 +1037,17 @@ func parseRestoreArgs(args []string) (*restoreArgs, error) {
 
 	if ra.Key, err = loadKey(); err != nil {
 		return nil, err
+	}
+
+	if ra.ResumeFile != "" {
+		switch {
+		case ra.Append:
+			return nil, fmt.Errorf("--resume and --append do not go together: a table that held rows before cannot be loaded a second time")
+		case ra.DryRun:
+			return nil, fmt.Errorf("--resume and --dry-run do not go together: a dry run changes nothing that could be continued")
+		case store.IsRemote(ra.ResumeFile):
+			return nil, fmt.Errorf("--resume names a local file")
+		}
 	}
 
 	if ra.Username == "" {
@@ -1095,6 +1145,11 @@ Flags:
                            and destination versions, the size to load against the
                            server's free disk (ClickHouse), and whether the tables
                            to load are empty. Exit status 4 if any check fails
+  --resume                 Keep the state of the restore in this local file. If the
+                           restore is interrupted, run the same command again: it
+                           skips what was applied and the tables that were loaded,
+                           empties the one it was loading, and goes on. The file is
+                           deleted at the end. Every table must be empty at first
   --result-json            Write one JSON result of the run to this file ("-" for
                            stdout): outcome, exit code, error class and message,
                            tables, files. Exit codes are listed in dbdr --help

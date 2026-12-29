@@ -59,3 +59,19 @@ type RoleChecker interface {
 	// make the owner of an object.
 	CheckRoles(ctx context.Context, roles, owners []string) (missing, notMember []string, err error)
 }
+
+// Resumer is implemented by a backend whose restores can be resumed
+// (issue #36).
+type Resumer interface {
+	// EmptyTable removes the rows an interrupted load left in a table.
+	EmptyTable(ctx context.Context, cfg *config.Config, database, table string) error
+	// AlreadyExists reports whether err says that what a statement was
+	// to create is there already.
+	AlreadyExists(err error) bool
+	// SetsSession reports whether a statement of the schema file acts on
+	// the session: it chooses the database, or a setting. A run that goes
+	// on has to repeat it, though an earlier run has applied it.
+	SetsSession(statement string) bool
+	// ServerID identifies the server, whatever address it has.
+	ServerID(ctx context.Context) (string, error)
+}

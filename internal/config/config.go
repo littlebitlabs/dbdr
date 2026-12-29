@@ -2,6 +2,7 @@
 package config
 
 import (
+	"context"
 	"flag"
 	"fmt"
 	"os"
@@ -11,6 +12,7 @@ import (
 	"github.com/littlebitlabs/dbdr/internal/envelope"
 	"github.com/littlebitlabs/dbdr/internal/limit"
 	"github.com/littlebitlabs/dbdr/internal/report"
+	"github.com/littlebitlabs/dbdr/internal/resume"
 	"github.com/littlebitlabs/dbdr/internal/store"
 	"github.com/littlebitlabs/dbdr/internal/tablefilter"
 )
@@ -62,10 +64,7 @@ func DefaultPort(t DatabaseType, tlsEnabled bool) int {
 
 // Config holds all settings for a single dump run.
 // Column is a column of a table as a native archive records it.
-type Column struct {
-	Name string `json:"name"`
-	Type string `json:"type"`
-}
+type Column = resume.Column
 
 // NativeColumnsEntry is the name, inside a database's folder of a native
 // archive, of the entry that records each table's column list.
@@ -114,6 +113,17 @@ type Config struct {
 	// Report collects what the run dumps, for the manifest. nil records
 	// nothing.
 	Report *report.Run
+
+	// ResumeFile is --resume; Resume is the state kept in it, set up once
+	// the databases are known. nil for a dump that cannot be resumed.
+	ResumeFile string
+	Resume     *resume.Dump
+	// Loaded is the same for a restore. BeforeTable and AfterTable are
+	// then called by LoadPortableData around each table's load; the first
+	// may say that the table needs none.
+	Loaded      *resume.Restore
+	BeforeTable func(ctx context.Context, table string) (skip bool, err error)
+	AfterTable  func(ctx context.Context, table string, rows int64) error
 
 	// RequireTables is --require-table: tables the dump must hold.
 	RequireTables *tablefilter.Filter
@@ -237,6 +247,7 @@ func Parse(args []string) (*Config, error) {
 	// here so that it is accepted and listed.
 	_ = fs.String("result-json", "", "Write one JSON result of the run to this file, or to stdout for \"-\": outcome, exit code, error class and message, every table with its rows, bytes and duration, the files written and what was left out")
 
+	resumeFile := fs.String("resume", "", "Keep the state of the dump in this file, and go on from it if it is there")
 	var dryRun bool
 	fs.BoolVar(&dryRun, "dry-run", false, "Connect and check that the dump could run -- login, grants, server version, estimated size against free disk -- then exit without writing anything. Exit status 4 if a check fails")
 
@@ -381,6 +392,7 @@ func Parse(args []string) (*Config, error) {
 	cfg.SchemaOutput = schemaOutput
 	cfg.ManifestChecksums = manifestChecksums
 	cfg.DryRun = dryRun
+	cfg.ResumeFile = *resumeFile
 	if cfg.RequireTables, err = tablefilter.New(requireTables, nil); err != nil {
 		return nil, fmt.Errorf("--require-table: %w", err)
 	}
@@ -452,6 +464,21 @@ func (c *Config) applyDefaultsAndValidate() error {
 	}
 	if c.Format == FormatPortable && !c.SchemaOnly && !c.DataOnly {
 		return fmt.Errorf("--format=portable requires --only=schema or --only=data (schema and data are separate files in this format, same as --format=native)")
+	}
+
+	if c.ResumeFile != "" {
+		switch {
+		case c.SchemaOnly || c.Format == FormatSQL:
+			return fmt.Errorf("--resume goes with --only=data and --format=native or --format=portable: a dump as SQL text cannot be continued (add --schema-output for the schema)")
+		case c.Format == FormatPortable && c.Compression != CompressionNone:
+			return fmt.Errorf("--resume and --compress do not go together with --format=portable")
+		case c.DryRun:
+			return fmt.Errorf("--resume and --dry-run do not go together: a dry run writes nothing that could be continued")
+		case c.Output == "":
+			return fmt.Errorf("--resume needs --output: the default name has the time in it, and the run that continues must name the same file")
+		case store.IsRemote(c.ResumeFile):
+			return fmt.Errorf("--resume names a local file")
+		}
 	}
 
 	if c.Port == 0 {
@@ -697,6 +724,14 @@ need to touch them):
   --max-rate               Bytes per second to exchange with the server, e.g. 20MB,
                            over all connections together (at least 256KiB)
   --compress               Compress the output as it's written: none, gzip, zip (default "none")
+  --resume                 Keep the state of the dump in this local file, so that a
+                           dump that was interrupted can be finished: run the same
+                           command again, and it skips the tables that are done.
+                           Until then the files are named <name>.partial (an object
+                           does not exist yet). The state is deleted at the end.
+                           For --only=data with --format=native or portable, and
+                           --output. A PostgreSQL dump that was resumed is not of
+                           one moment; the manifest and dbdr verify say so
   --s3-endpoint, --s3-region, --s3-path-style, --s3-allow-http, --s3-part-size
                            Object storage. --output and --schema-output may be
                            s3://<bucket>/<key>, or s3://<bucket>/<prefix>/ for the

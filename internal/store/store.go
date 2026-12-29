@@ -12,6 +12,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"strings"
 )
 
@@ -172,6 +173,12 @@ func Remove(p string) error {
 		}
 		return s.abandon(p)
 	}
+	for i, l := range staged {
+		if l.path == p {
+			staged = slices.Delete(staged, i, i+1)
+			return l.discard()
+		}
+	}
 	if err := os.Remove(p); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return err
 	}
@@ -208,9 +215,14 @@ func WriteFile(p string, data []byte) error {
 	return nil
 }
 
-// Commit makes every object of the run appear under its name. It does
-// nothing for a run that wrote local files.
+// Commit makes every object of the run, and every local file made with
+// CreateKept, appear under its name.
 func Commit() error {
+	for _, l := range staged {
+		if err := l.commit(); err != nil {
+			return err
+		}
+	}
 	if remote == nil {
 		return nil
 	}
@@ -220,10 +232,17 @@ func Commit() error {
 // Rollback gives up every object of the run, also those Commit has made
 // appear, and returns one line for each it could not take back.
 func Rollback() []string {
-	if remote == nil {
-		return nil
+	var left []string
+	for _, l := range staged {
+		if err := l.discard(); err != nil {
+			left = append(left, err.Error())
+		}
 	}
-	return remote.rollback()
+	staged = nil
+	if remote != nil {
+		left = append(left, remote.rollback()...)
+	}
+	return left
 }
 
 // Dir is the directory of p.

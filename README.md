@@ -115,6 +115,7 @@ need to touch them):
 | `--fetch-batch-size` | Rows fetched per query for tables with a usable sorting key (default 100000) -- see below |
 | `--fetch-retries` | Retry attempts per chunk on a network error before giving up (default 5). An error the server itself reports is never retried |
 | `--max-threads`, `--max-memory`, `--max-rate` | Limit the load on the server: threads per query, memory per query (ClickHouse), bytes per second. Also on `restore` and `verify` -- see [Limiting the load](#limiting-the-load---max-threads---max-memory---max-rate) |
+| `--resume` | Keep the state of the dump in this file, so that an interrupted dump can be finished. Also on `restore` -- see [Resuming](#resuming-an-interrupted-dump-or-restore---resume) |
 | `--compress` | Compress the output as it's written: `none`, `gzip`, `zip` (default `none`) |
 | `--encrypt-to` | Encrypt every file, as it is written, to the public key in this PEM file; repeatable -- see [Encrypted dumps](#encrypted-dumps---encrypt-to) |
 | `--s3-endpoint`, `--s3-region`, `--s3-path-style`, `--s3-allow-http`, `--s3-part-size` | Settings for `s3://` paths. All but the last also on `restore`, `verify` and `decrypt` -- see [Object storage](#object-storage-s3) |
@@ -247,7 +248,8 @@ RSA-OAEP or with ECDH on P-256. These are FIPS-approved algorithms from
 Go's standard library, and the code runs with `GODEBUG=fips140=only`;
 dbdr itself is not a validated module. The format and the reasons for it
 are in [`docs/design/0028-encrypt-to-public-key.md`](docs/design/0028-encrypt-to-public-key.md).
-Encrypted files need v0.16.1 or later to restore.
+Encrypted files need v0.16.1 or later to restore, and those of a dump made
+with `--resume` v0.19.1.
 
 ## Object storage: `s3://`
 
@@ -1447,6 +1449,57 @@ A size is a number of bytes, or a number with `kB`, `MB`, `GB` (powers of
   cannot remove dead rows meanwhile.
 - **On Postgres, `--max-rate` does not slow work that stays inside the
   server**: `--manifest-checksums`, `verify`'s checksums, index builds.
+
+## Resuming an interrupted dump or restore: `--resume`
+
+A dump that fails removes what it wrote, and a restore that fails must be
+started over in an empty database. For a run of hours, give it a state
+file. If it is interrupted, run the same command again:
+
+```sh
+dbdr -db=analytics -un=dumper --only=data -fmt=native \
+  -o=data.zip --schema-output=schema.sql --resume=dump.state
+
+dbdr restore -un=restorer -s=schema.sql -d=data.zip --resume=restore.state
+```
+
+If the file is not there, the run starts from the beginning; if it is, the
+run goes on. It is deleted when the run has succeeded. It holds names of
+databases, tables and columns, no row, no password and no key.
+
+**A dump** skips the tables that are finished, and reads the one that was
+under way again from its start.
+
+- It is for `--only=data` with `--format=native`, or with
+  `--format=portable` without `--compress`, and needs `--output`. SQL text
+  cannot be resumed.
+- Until the whole run is finished, its files are named `<name>.partial`,
+  which `restore` and `verify` refuse, and there is no manifest. In a
+  bucket there is no object: the upload stays open. A lifecycle rule that
+  aborts unfinished uploads must leave you the time to resume.
+- The command line, the server and dbdr's version must be the same, or
+  the run is refused (exit 4). So is it if a finished table was altered or
+  dropped in between.
+- **PostgreSQL: a resumed dump is not of one moment.** The snapshot of the
+  interrupted run is gone, and the remaining tables are read from a new
+  one. Rows of two tables may disagree, and a foreign key may refuse them
+  on restore. dbdr says so when it resumes and when it is done, the
+  manifest has `not_one_moment` for the database, and `dbdr verify`
+  repeats it. If you need one moment, start again without the state file.
+- To a service that wants all parts of an upload to have one size
+  (Cloudflare R2), a dump cannot be resumed.
+
+**A restore** skips the schema statements it has applied and the tables it
+has loaded, empties the table it was loading, and loads it again.
+
+- Every table to load must be empty at the start. dbdr empties a table
+  only if its own state says that it had begun to load it.
+- Each table's rows are counted after its load, and compared with the
+  dump's count where that is exact. On resume they are counted again: if
+  something else changed a loaded table, the restore is refused.
+- The dump's files, the server and the options must be the same.
+
+The design is in [`docs/design/0036-resume.md`](docs/design/0036-resume.md).
 
 ## Compressed output: `--compress`
 

@@ -1,0 +1,86 @@
+package postgres
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+
+	"github.com/jackc/pgx/v5/pgconn"
+
+	"github.com/littlebitlabs/dbdr/internal/config"
+)
+
+// EmptyTable removes what an interrupted load left in a table, for the
+// load to be repeated. It waits for that load's own transaction, if the
+// server has not given it up yet.
+//
+// ONLY: the rows of a table that inherits from this one are a load of
+// their own, and may be complete. A partitioned table has no rows of its
+// own; it is loaded, and emptied, whole.
+func (d *Dumper) EmptyTable(ctx context.Context, cfg *config.Config, database, table string) error {
+	conn, err := d.ensureDB(ctx, database)
+	if err != nil {
+		return err
+	}
+	schema, name := splitTableName(table)
+	target := quoteIdent(schema) + "." + quoteIdent(name)
+	var relkind string
+	if err := conn.QueryRow(ctx, `SELECT c.relkind::text FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+		WHERE n.nspname = $1 AND c.relname = $2`, schema, name).Scan(&relkind); err != nil {
+		return fmt.Errorf("look up %s: %w", target, err)
+	}
+	only := "ONLY "
+	if relkind == "p" {
+		only = ""
+	}
+	if _, err := conn.Exec(ctx, "TRUNCATE TABLE "+only+target); err != nil {
+		return fmt.Errorf("empty %s: %w", target, err)
+	}
+	return nil
+}
+
+// AlreadyExists reports whether err is the server's refusal to create an
+// object that is there.
+func (d *Dumper) AlreadyExists(err error) bool {
+	var pe *pgconn.PgError
+	if !errors.As(err, &pe) {
+		return false
+	}
+	switch pe.Code {
+	case "42P07", // table, index, sequence, view
+		"42710", // type, trigger, policy, constraint, extension
+		"42P06", // schema
+		"42P04", // database
+		"42723", // function
+		"42701", // column
+		"42P16": // a second primary key
+		return true
+	case "42809": // "is already a partition", which has no code of its own
+		return pe.Routine == "ATExecAttachPartition"
+	}
+	return false
+}
+
+// SetsSession is part of dumper.Resumer. CREATE DATABASE also makes the
+// database the one that later statements go to, and Exec takes it for
+// success if the database is there.
+func (d *Dumper) SetsSession(statement string) bool {
+	if _, ok := parseCreateDatabase(statement); ok {
+		return true
+	}
+	return strings.HasPrefix(statement, "SET ") || strings.HasPrefix(statement, "SELECT pg_catalog.set_config(")
+}
+
+// ServerID identifies the server's data, however it is reached.
+func (d *Dumper) ServerID(ctx context.Context) (string, error) {
+	for _, conn := range d.conns {
+		if conn.IsClosed() {
+			continue
+		}
+		var id string
+		err := conn.QueryRow(ctx, "SELECT system_identifier::text FROM pg_control_system()").Scan(&id)
+		return id, err
+	}
+	return "", errors.New("postgres: not connected")
+}

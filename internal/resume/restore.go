@@ -1,0 +1,166 @@
+package resume
+
+import (
+	"time"
+)
+
+// Restore is the state of a restore made with --resume. A nil *Restore
+// is a restore made without: nothing is recorded.
+type Restore struct {
+	f     *file
+	state restoreState
+	found bool
+	kept  bool // a state has been written, by this run or an earlier one
+	dirty bool // the state in memory is ahead of the file
+
+	// Expect is how many rows a table should have after its load, by
+	// "<database>/<table>", as far as that is known.
+	Expect map[string]int64
+
+	at    map[string]int  // steps seen by this run, by phase
+	first map[string]bool // the step after the last recorded one was taken
+}
+
+type restoreState struct {
+	head
+	// Steps is how many statements of each phase were applied.
+	Steps  map[string]int     `json:"steps"`
+	Tables map[string]*Loaded `json:"finished_tables"`
+	// Current is the table being loaded. It was empty before.
+	Current string `json:"current,omitempty"`
+	// Detached are ClickHouse materialized views, as SQL names, that
+	// the run took off for the load.
+	Detached []string `json:"detached,omitempty"`
+}
+
+// Loaded is what is recorded of a table whose load is complete.
+type Loaded struct {
+	// Rows is how many the server counted after the load.
+	Rows int64 `json:"rows"`
+}
+
+// OpenRestore opens the state at path, or prepares one.
+func OpenRestore(path, dbdrVersion string, now time.Time, s Settings) (*Restore, error) {
+	r := &Restore{at: map[string]int{}, first: map[string]bool{}}
+	want := head{Version: version, Command: "restore", DbdrVersion: dbdrVersion, Settings: s, Runs: []time.Time{now}}
+	var err error
+	if r.f, r.found, err = open(path, &r.state, &r.state.head, want); err != nil {
+		return nil, err
+	}
+	r.kept = r.found
+	if r.state.Steps == nil {
+		r.state.Steps = map[string]int{}
+	}
+	if r.state.Tables == nil {
+		r.state.Tables = map[string]*Loaded{}
+	}
+	return r, nil
+}
+
+// Continues reports whether an earlier run is being gone on with.
+func (r *Restore) Continues() bool { return r != nil && r.found }
+
+// FinishedTables is how many tables are loaded.
+func (r *Restore) FinishedTables() int { return len(r.state.Tables) }
+
+func (r *Restore) save() error {
+	if err := r.f.save(&r.state); err != nil {
+		return err
+	}
+	r.kept, r.dirty = true, false
+	return nil
+}
+
+// Step applies one statement of a phase, unless an earlier run has. The
+// statements of a phase must come in the same order each time.
+//
+// The first statement after the recorded ones may have been applied by a
+// run that was killed before it could say so. For that one, an error
+// exists accepts is success. A statement that sets the session is run each
+// time.
+func (r *Restore) Step(phase string, session bool, do func() error, exists func(error) bool) error {
+	if r == nil {
+		return do()
+	}
+	i := r.at[phase]
+	r.at[phase]++
+	if i < r.state.Steps[phase] {
+		if session {
+			return do()
+		}
+		return nil
+	}
+	first := r.found && !r.first[phase]
+	r.first[phase] = true
+	if err := do(); err != nil && !(first && exists != nil && exists(err)) {
+		return err
+	}
+	r.state.Steps[phase]++
+	return r.save()
+}
+
+// Finished returns what is recorded of a table, or nil if it is still to
+// be loaded.
+func (r *Restore) Finished(database, table string) *Loaded {
+	if r == nil {
+		return nil
+	}
+	return r.state.Tables[key(database, table)]
+}
+
+// InProgress reports whether an earlier run had begun to load the table:
+// what it holds now is part of that load, and may be removed.
+func (r *Restore) InProgress(database, table string) bool {
+	return r != nil && r.state.Current == key(database, table)
+}
+
+// Begin records that rows are about to be sent to a table, which is
+// empty. It is on disk before Begin returns.
+func (r *Restore) Begin(database, table string) error {
+	if r == nil {
+		return nil
+	}
+	r.state.Current = key(database, table)
+	return r.save()
+}
+
+// Done records that a table's load is complete. The file says so with the
+// next step; until then a killed run would load the table again.
+func (r *Restore) Done(database, table string, rows int64) {
+	if r == nil {
+		return
+	}
+	r.state.Tables[key(database, table)] = &Loaded{Rows: rows}
+	r.state.Current, r.dirty = "", true
+}
+
+// Detached are the views an earlier run took off and did not put back.
+func (r *Restore) Detached() []string {
+	if r == nil {
+		return nil
+	}
+	return r.state.Detached
+}
+
+// SetDetached records the views that are about to be taken off, or none
+// once they are back.
+func (r *Restore) SetDetached(views []string) error {
+	if r == nil {
+		return nil
+	}
+	r.state.Detached = views
+	return r.save()
+}
+
+// Fail ends a run that failed. It reports whether there is something for
+// a later run to go on with.
+func (r *Restore) Fail() bool {
+	if r.dirty {
+		_ = r.save()
+	}
+	r.f.close(!r.kept)
+	return r.kept
+}
+
+// Succeed ends a run that is complete.
+func (r *Restore) Succeed() { r.f.close(true) }

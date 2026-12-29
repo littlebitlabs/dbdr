@@ -52,7 +52,7 @@ func (s *Scratch) Write(p []byte) (int, error) {
 		s.buf = append(s.buf, p[:m]...)
 		p = p[m:]
 		if len(s.buf) == ChunkSize {
-			sealed, err := s.box.seal(s.io[:0], s.buf, s.chunks, false)
+			sealed, err := s.box.seal(s.io[:0], s.buf, s.chunks, more)
 			if err != nil {
 				return n, err
 			}
@@ -83,7 +83,7 @@ func (s *Scratch) ReadAt(p []byte, off int64) (int, error) {
 		if m, err := s.f.ReadAt(s.io, i*sealedChunk); m < len(s.io) {
 			return n, fmt.Errorf("read spool file: %w", err)
 		}
-		plain, err := s.box.open(s.plain[:0], s.io, i, false)
+		plain, err := s.box.open(s.plain[:0], s.io, i, more)
 		if err != nil {
 			return n, fmt.Errorf("the spool file was altered while the dump ran: chunk %d is not authentic", i+1)
 		}

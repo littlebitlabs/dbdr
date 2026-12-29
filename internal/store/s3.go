@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding"
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
@@ -199,6 +200,8 @@ func (s *S3) bucketOf(p string) string {
 	return ""
 }
 
+var errUploadGone = errors.New("the service no longer has the unfinished upload (a lifecycle rule of the bucket may have removed it)")
+
 func isStatus(err error, status int) bool {
 	var re *smithyhttp.ResponseError
 	return errors.As(err, &re) && re.HTTPStatusCode() == status
@@ -227,6 +230,7 @@ type upload struct {
 	id   string // of the multipart upload; "" for put
 
 	partSize int64
+	hold     int64  // bytes to keep back beyond a full part; see CreateKept
 	buf      []byte // the part being filled
 	spare    []byte // the buffer of the part that was sent before
 	next     int32
@@ -270,12 +274,12 @@ func (u *upload) Write(p []byte) (int, error) {
 		if u.err != nil {
 			return n, u.err
 		}
-		m := int(min(u.partSize-int64(len(u.buf)), int64(len(p))))
+		m := int(min(u.partSize+u.hold-int64(len(u.buf)), int64(len(p))))
 		u.buf = append(u.buf, p[:m]...)
 		_, _ = u.hash.Write(p[:m])
 		p, n, u.size = p[m:], n+m, u.size+int64(m)
-		if int64(len(u.buf)) == u.partSize {
-			u.send()
+		if int64(len(u.buf)) == u.partSize+u.hold {
+			u.send(int(u.partSize))
 		}
 	}
 	return n, u.err
@@ -292,8 +296,9 @@ func (u *upload) wait() {
 }
 
 // send sends the filled part while the next one fills: two parts are in
-// memory, and one request at a time is under way.
-func (u *upload) send() {
+// memory, and one request at a time is under way. The part is the first n
+// bytes of what is held.
+func (u *upload) send(n int) {
 	u.wait()
 	if u.err != nil {
 		return
@@ -302,8 +307,8 @@ func (u *upload) send() {
 		u.err = fmt.Errorf("%s: the upload has used all %d parts S3 allows, of %d MiB each; run the dump again with a larger --s3-part-size", u.path, MaxParts, u.partSize>>20)
 		return
 	}
-	data, num := u.buf, u.next
-	u.buf, u.spare = u.spare[:0], data
+	data, num := u.buf[:n], u.next
+	u.buf, u.spare = append(u.spare[:0], u.buf[n:]...), data
 	u.next++
 	u.parts = append(u.parts, types.CompletedPart{PartNumber: aws.Int32(num)})
 	part := &u.parts[len(u.parts)-1]
@@ -322,6 +327,9 @@ func (u *upload) sendPart(data []byte, num int32, part *types.CompletedPart) err
 	}
 	out, err := u.s.api.UploadPart(u.s.ctx, in)
 	if err != nil {
+		if isCode(err, "NoSuchUpload") {
+			return fmt.Errorf("%s: %w", u.path, errUploadGone)
+		}
 		return fmt.Errorf("%s: upload part %d: %w", u.path, num, err)
 	}
 	part.ETag = out.ETag
@@ -334,11 +342,69 @@ func (u *upload) Close() error {
 		return u.err
 	}
 	if len(u.buf) > 0 || u.next == 1 { // an empty object has one empty part
-		u.send()
+		u.send(len(u.buf))
 	}
 	u.wait()
 	u.closed, u.buf, u.spare = true, nil, nil
 	return u.err
+}
+
+// settle sends what is held in memory, so that a program that has u's
+// state can go on from here. It cannot if that is less than S3 takes as
+// a part that is not the last.
+func (u *upload) settle() (bool, error) {
+	if n := int64(len(u.buf)); n > 0 && !u.closed {
+		// Parts sent early use up the parts an upload may have.
+		if n < MinPartSize || u.next > MaxParts/2 {
+			return false, u.err
+		}
+		u.send(len(u.buf))
+	}
+	u.wait()
+	return u.err == nil, u.err
+}
+
+func (u *upload) state() (State, error) {
+	h, err := u.hash.(encoding.BinaryMarshaler).MarshalBinary()
+	if err != nil {
+		return State{}, err
+	}
+	st := State{Path: u.path, Size: u.size, Closed: u.closed, Upload: u.id, Hash: h}
+	for _, p := range u.parts {
+		st.Parts = append(st.Parts, Part{ETag: aws.ToString(p.ETag), SHA256: aws.ToString(p.ChecksumSHA256)})
+	}
+	return st, nil
+}
+
+// reopen goes on with an upload an earlier run left.
+func (s *S3) reopen(key string, st State) (*upload, error) {
+	h := sha256.New()
+	if err := h.(encoding.BinaryUnmarshaler).UnmarshalBinary(st.Hash); err != nil || st.Upload == "" {
+		return nil, fmt.Errorf("%s: the state of the upload cannot be read", st.Path)
+	}
+	u := &upload{s: s, path: st.Path, key: key, id: st.Upload, partSize: s.partSize, hold: MinPartSize, hash: h,
+		size: st.Size, closed: st.Closed, next: int32(len(st.Parts)) + 1}
+	for i, p := range st.Parts {
+		cp := types.CompletedPart{PartNumber: aws.Int32(int32(i) + 1), ETag: aws.String(p.ETag)}
+		if p.SHA256 != "" {
+			cp.ChecksumSHA256 = aws.String(p.SHA256)
+		}
+		u.parts = append(u.parts, cp)
+	}
+	s.mu.Lock()
+	s.uploads = append(s.uploads, u)
+	s.mu.Unlock()
+	return u, nil
+}
+
+// suspend leaves the uploads as they are, for a later run.
+func (s *S3) suspend() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, u := range s.uploads {
+		u.wait()
+	}
+	s.uploads = nil
 }
 
 func (s *S3) uploaded(p string) (int64, string, bool) {
@@ -377,6 +443,7 @@ func (s *S3) commit() error {
 					u.done, u.version = true, version
 					continue
 				}
+				return fmt.Errorf("%s: %w", u.path, errUploadGone)
 			}
 			return fmt.Errorf("%s: complete the upload: %w", u.path, err)
 		}
