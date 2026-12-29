@@ -15,8 +15,8 @@ into a ticket. Each step points to the chapter that explains it.
       control. (Ch. 3)
 - [ ] Copy `dbdr-backup.sh`, set `DB_NAME`, `BACKUP_ROOT`, `KEEP_DAYS`,
       `DBDR_PASSWORD_FILE` and, for an internal CA, `TLS_CA`. (Ch. 7)
-- [ ] Put the backup directory on an encrypted volume, or add
-      encryption to the script. (Ch. 3)
+- [ ] Make two key pairs away from the backup host, one kept offline.
+      Copy only the public keys there and set `ENCRYPT_TO`. (Ch. 3, Ch. 7)
 - [ ] Schedule it with a timer or CronJob that doesn't allow overlapping
       runs. (Ch. 7)
 - [ ] Alert on a nonzero exit, a missing backup, and a sharp drop in
@@ -30,7 +30,9 @@ into a ticket. Each step points to the chapter that explains it.
 - [ ] Choose a **fresh** destination database. Never restore over live
       data. (Ch. 5)
 - [ ] Use the restoring user, not the dumping one. (Ch. 2)
-- [ ] `dbdr restore -e=<engine> -un=restorer -s=schema.sql -d=data.zip`
+- [ ] `dbdr restore -e=<engine> -un=restorer -s=schema.sql -d=data.zip`;
+      for an encrypted backup, `--decrypt-key=<private key> -s=schema.sql.enc
+      -d=data.zip.enc`. (Ch. 3)
 - [ ] Exit status `0`? If not, drop the destination and start again.
       Don't try to continue. (Ch. 5)
 - [ ] Run C.3.

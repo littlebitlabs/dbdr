@@ -14,6 +14,7 @@ import (
 
 	"github.com/littlebitlabs/dbdr/internal/config"
 	"github.com/littlebitlabs/dbdr/internal/dumper"
+	"github.com/littlebitlabs/dbdr/internal/envelope"
 	"github.com/littlebitlabs/dbdr/internal/exitcode"
 	"github.com/littlebitlabs/dbdr/internal/formatver"
 	"github.com/littlebitlabs/dbdr/internal/report"
@@ -57,6 +58,9 @@ func run(args []string) error {
 	}
 	if len(args) > 0 && args[0] == "verify" {
 		return runVerify(args[1:])
+	}
+	if len(args) > 0 && args[0] == "decrypt" {
+		return runDecrypt(args[1:])
 	}
 	if len(args) > 0 && args[0] == "list-databases" {
 		return runListDatabases(args[1:])
@@ -121,6 +125,10 @@ func run(args []string) error {
 	for _, dbName := range cfg.Databases {
 		rep.StartDatabase(dbName)
 	}
+	rep.EncryptedTo(cfg.EncryptTo)
+	if rep.Encryption != nil {
+		fmt.Fprintf(os.Stderr, "encrypting to key %s\n", strings.Join(rep.Encryption.KeyIDs, ", "))
+	}
 	cfg.Report = rep
 	outcome.rep = rep
 
@@ -149,8 +157,8 @@ func usageError(err error) error {
 // manifestPathFor names the manifest after --output, with the extension
 // the format gives the file if --output has none. It is one manifest
 // per run: a run of several databases lists the files of all of them.
-// The extension a compressed SQL dump gets (.gz, .zip) is not part of
-// the manifest's name.
+// The extension a compressed SQL dump gets (.gz, .zip) and the one an
+// encrypted file gets (.enc) are not part of the manifest's name.
 func manifestPathFor(cfg *config.Config) string {
 	base := cfg.Output
 	switch {
@@ -228,6 +236,9 @@ func dumpNative(ctx context.Context, d dumper.Dumper, cfg *config.Config) error 
 		if len(cfg.Databases) > 1 {
 			zipPath = perDatabasePath(base, dbName)
 		}
+		if len(cfg.EncryptTo) > 0 {
+			zipPath = ensureExt(zipPath, envelope.Ext)
+		}
 
 		// The schema first: on Postgres it opens the snapshot the data
 		// is then read from, and it reads the sequence values, which
@@ -275,7 +286,7 @@ func dumpSchemaBeside(ctx context.Context, d dumper.Dumper, cfg *config.Config, 
 	schemaCfg := *cfg
 	schemaCfg.SchemaOnly, schemaCfg.DataOnly = true, false
 
-	wc, actualPath, err := openOutput(path, config.CompressionNone)
+	wc, actualPath, err := openOutput(path, config.CompressionNone, cfg.EncryptTo)
 	if err != nil {
 		return fmt.Errorf("create schema file for database %q: %w", dbName, err)
 	}
@@ -344,7 +355,7 @@ func dumpPortableSchema(ctx context.Context, d dumper.Dumper, cfg *config.Config
 			path = perDatabasePath(base, dbName)
 		}
 
-		wc, actualPath, err := openOutput(path, cfg.Compression)
+		wc, actualPath, err := openOutput(path, cfg.Compression, cfg.EncryptTo)
 		if err != nil {
 			return fmt.Errorf("create output file for database %q: %w", dbName, err)
 		}
@@ -427,7 +438,7 @@ func dumpPortableData(ctx context.Context, d dumper.Dumper, cfg *config.Config) 
 // dumpCombined writes cfg.Databases' single database into one output file.
 // Multiple databases always go through dumpSplit instead -- see run().
 func dumpCombined(ctx context.Context, d dumper.Dumper, cfg *config.Config) error {
-	wc, actualPath, err := openOutput(cfg.Output, cfg.Compression)
+	wc, actualPath, err := openOutput(cfg.Output, cfg.Compression, cfg.EncryptTo)
 	if err != nil {
 		return fmt.Errorf("create output file: %w", err)
 	}
@@ -468,7 +479,7 @@ func dumpSplit(ctx context.Context, d dumper.Dumper, cfg *config.Config) error {
 		cfg.Database = dbName
 		path := perDatabasePath(cfg.Output, dbName)
 
-		wc, actualPath, err := openOutput(path, cfg.Compression)
+		wc, actualPath, err := openOutput(path, cfg.Compression, cfg.EncryptTo)
 		if err != nil {
 			return fmt.Errorf("create output file for database %q: %w", dbName, err)
 		}

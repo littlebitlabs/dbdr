@@ -12,6 +12,8 @@ dbdr [dump flags]                       dump one or more databases
 dbdr restore [restore flags]            load artifacts into a server
 dbdr list-databases [connection flags]  print database names, one per line
 dbdr verify <manifest> [flags]          check a dump, or a restored database, against its manifest
+dbdr decrypt --decrypt-key=<file> <file.enc>
+                                        write the plain content of an encrypted file
 dbdr --version | -version | -v          print version, commit, build date
 ```
 
@@ -31,7 +33,7 @@ There is no password flag. In order, `dbdr` uses:
 3. a prompt with echo turned off, if standard input is a terminal;
 4. one line read from standard input, without its trailing newline.
 
-## A.2a Encryption
+## A.2a Encryption in transit
 
 Every command encrypts its connections by default.
 
@@ -44,6 +46,33 @@ Every command encrypts its connections by default.
 There is no fallback. A TLS client never retries in plain text, and a
 server that doesn't offer TLS is an error. TLS 1.2 is the minimum.
 Every output file is created with mode `0600`.
+
+## A.2b Encryption at rest
+
+| Flag | On | Meaning |
+|---|---|---|
+| `--encrypt-to` | dump | PEM file with a public key (EC P-256, or RSA of 2048 bits or more); repeatable. Every file is encrypted to all of the keys as it is written, the native spool file under a key held only in memory. A private key is refused |
+| `--decrypt-key` | `restore`, `verify`, `decrypt` | PEM file with a private key, readable by its owner only, without a passphrase. Given, every file must be encrypted |
+| `--output`, `-o` | `decrypt` | write to this file (mode `0600`) instead of standard output |
+
+An encrypted file is recognised by its content; its name ends in `.enc`.
+`restore` and `decrypt` authenticate all of every file before they
+connect or write.
+
+```
+file   := "DBDRENC" byte:version(1) uint32be:len header{len} chunk+
+header := JSON: cipher, dbdr_version,
+          recipients: [{key_id, alg, ephemeral?, wrapped}]
+chunk  := nonce{12} ciphertext tag{16}      AES-256-GCM, 64 KiB of content each;
+                                            the last may be shorter
+```
+
+Each chunk's additional data is the SHA-256 of everything before the
+first chunk, the chunk's number as 8 bytes big-endian, and one byte: 1
+for the last chunk, 0 for the others. `alg` is `RSA-OAEP-SHA256` or
+`ECDH-P256-HKDF-SHA256-A256GCM`. `key_id` is the SHA-256 of the public
+key's SPKI DER form. The design note,
+`docs/design/0028-encrypt-to-public-key.md`, has the reasons.
 
 ## A.3 Dump flags
 
@@ -62,6 +91,7 @@ Every output file is created with mode `0600`.
 | `--format` | `-fmt` | `sql` | `sql`, `native` or `portable` |
 | `--output` | `-o` | see A.6 | |
 | `--compress` | | `none` | `none`, `gzip` (also `gz`), or `zip` |
+| `--encrypt-to` | | | encrypt every file to the public key in this file; repeatable (A.2b) |
 | `--split-insert-size` | | single-row | rows per `INSERT` |
 | `--data-compact` | | `true` | `false` puts one row per line, indented |
 | `--rebuild-mv-data` | | `false` | leave out the rows of materialized views and their target tables; the views rebuild them on restore (A.8) |
@@ -111,6 +141,7 @@ Rules that `config.Parse` enforces:
 | `--dry-run` | | off | connect, change nothing, report whether the restore could run (login, version pair, grants, empty destination, ClickHouse free disk); exit 4 if a check fails |
 | `--result-json` | | | as for a dump |
 | `--password-file` | | | as for a dump (A.2) |
+| `--decrypt-key` | | | private key for a dump made with `--encrypt-to` (A.2b) |
 
 At least one of `--schema` and `--data` is required. If both are
 given, both must be portable or both same-engine.
@@ -134,6 +165,7 @@ recorded size, with the recorded SHA-256. It needs no server.
 | `--hostname`, `--port-number`, `--tls`..., `--password-file` | | as for a dump | |
 | `--engine` | `-e` | the dump's own | the engine of that server |
 | `--database` | `-db` | the dump's own | the name the dump's one database was restored under |
+| `--decrypt-key` | | | also check that this key opens every encrypted file, and compare the encrypted checksums (A.2b) |
 | `--strict` | | off | fail on a row count that differs from one the manifest marks `rows_exact: false` |
 | `--result-json` | | | as for a dump; with `-`, the check lines go to standard error |
 
@@ -147,7 +179,8 @@ recorded size, with the recorded SHA-256. It needs no server.
 | `.dbschema` | the schema IR as JSON (A.9) | `dbdr_portable_<ts>.dbschema` |
 | `.dbdata` | portable rows (A.10); small tables grouped | `dbdr_portable_<ts>.dbdata` |
 | `<base>_<table>.dbdata` | one large table's rows | next to the base file |
-| `<output>.manifest.json` | the record of the dump: versions, tables with rows, bytes and duration, what was left out, files with size and SHA-256; mode 0600 | beside the output, written last |
+| `<name>.enc` | any of the above, encrypted (A.2b) | added to the file's name after every other extension |
+| `<output>.manifest.json` | the record of the dump: versions, tables with rows, bytes and duration, what was left out, files with size and SHA-256; mode 0600 | beside the output, written last; never encrypted, but in an encrypted dump its table checksums are (`sealed_checksums`), and `encryption` lists the key ids |
 
 `<ts>` is `yyyymmdd_hhmmss` in local time. When several databases are
 dumped, `_<db>` is inserted before the extension of every per-database
@@ -280,11 +313,11 @@ across releases.
 |---|---|---|
 | `0` | `ok` | success, or help was printed |
 | `1` | `error` | an error of no more specific class |
-| `2` | `usage` | the command line cannot be run |
+| `2` | `usage` | the command line cannot be run; also an encrypted file without `--decrypt-key` |
 | `3` | `connect` | the server could not be reached or refused the login |
 | `4` | `refused` | declined before changing anything: a destination that holds rows, a `--require-table` table not visible, `--strict-schema`, a table pattern that matches nothing, a failed `--dry-run` check |
 | `5` | `connection_lost` | an open connection broke during the run, beyond the retries |
-| `6` | `archive` | a dump file cannot be read: truncated, corrupt, not a dbdr file, a newer format version |
+| `6` | `archive` | a dump file cannot be read: truncated, corrupt, not a dbdr file, a newer format version, encrypted to another key |
 | `7` | `verify_failed` | `dbdr verify` found a difference |
 
 `--result-json` writes the class by name, with the message, the

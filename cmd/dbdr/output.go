@@ -5,12 +5,14 @@ import (
 
 	"github.com/littlebitlabs/dbdr/internal/compress"
 	"github.com/littlebitlabs/dbdr/internal/config"
+	"github.com/littlebitlabs/dbdr/internal/envelope"
 )
 
 // openOutput creates the dump's output file at path, streaming through a
-// compressor per cfg.Compression. See internal/compress for details.
-func openOutput(path string, compression config.Compression) (io.WriteCloser, string, error) {
-	return compress.Open(path, compression)
+// compressor per compression and encrypting to the keys in to, if any.
+// See internal/compress for details.
+func openOutput(path string, compression config.Compression, to []*envelope.PublicKey) (io.WriteCloser, string, error) {
+	return compress.Open(path, compression, to...)
 }
 
 // ensureExt appends ext to path if it doesn't already end with it.

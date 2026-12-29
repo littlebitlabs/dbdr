@@ -6,6 +6,8 @@
 # it, then change the settings below. It:
 #   - takes a schema dump and a native data dump into a new,
 #     timestamped directory, readable only by the user running it;
+#   - encrypts both to the public keys in ENCRYPT_TO, if that is set, as
+#     they are written: no plain file ever exists on this host;
 #   - writes a SHA-256 manifest of everything it produced;
 #   - refuses to run while another copy of itself is running;
 #   - removes backups older than KEEP_DAYS, but only after this run has
@@ -32,6 +34,7 @@ TLS_MODE="${TLS_MODE:-verify-full}" # verify-full | require | disable
 TLS_CA="${TLS_CA:-}"              # PEM file of the CA that signed the server cert
 BACKUP_ROOT="${BACKUP_ROOT:?set BACKUP_ROOT}"
 KEEP_DAYS="${KEEP_DAYS:-14}"
+ENCRYPT_TO="${ENCRYPT_TO:-}"      # public key files (PEM), separated by spaces; empty: plain files
 DBDR="${DBDR:-dbdr}"
 : "${DBDR_PASSWORD_FILE:?set DBDR_PASSWORD_FILE}"
 # ---------------------------------------------------------------------
@@ -56,6 +59,11 @@ conn=(-e="$ENGINE" -hn="$DB_HOST" -un="$DB_USER" -db="$DB_NAME" --tls="$TLS_MODE
 [[ -n "$TLS_CA" ]] && conn+=(--tls-ca="$TLS_CA")
 native=(--only=data -fmt=native --compress=zip)
 [[ "$ENGINE" == clickhouse && -n "$HTTP_PORT" ]] && native+=(--http-port="$HTTP_PORT")
+enc=""
+for key in $ENCRYPT_TO; do
+	native+=(--encrypt-to="$key")
+	enc=".enc"
+done
 
 log "dumping $ENGINE database $DB_NAME from $DB_HOST into $out"
 # One run writes schema and data: on Postgres both then come from one
@@ -68,7 +76,7 @@ log "dumping $ENGINE database $DB_NAME from $DB_HOST into $out"
 # Read the files back against the manifest before calling this a backup.
 "$DBDR" verify "$work/data.zip.manifest.json" >>"$work/dbdr.log" 2>&1
 
-(cd "$work" && shasum -a 256 schema.sql data.zip data.zip.manifest.json >SHA256SUMS)
+(cd "$work" && shasum -a 256 "schema.sql$enc" "data.zip$enc" data.zip.manifest.json >SHA256SUMS)
 
 # Only a complete backup gets its final name. A directory still ending in
 # .partial was interrupted, and is never mistaken for a good one.

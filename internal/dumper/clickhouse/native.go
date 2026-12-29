@@ -70,7 +70,7 @@ func (d *Dumper) DumpNative(ctx context.Context, zipPath string, cfg *config.Con
 	mvTargets := mvTargetSet(ordered)
 	warnRebuiltByViews(os.Stderr, ordered, cfg.DumpMVData)
 
-	f, err := compress.CreatePrivate(zipPath)
+	f, zipPath, err := compress.Create(zipPath, cfg.EncryptTo...)
 	if err != nil {
 		return nil, fmt.Errorf("create %q: %w", zipPath, err)
 	}
@@ -109,7 +109,7 @@ func (d *Dumper) DumpNative(ctx context.Context, zipPath string, cfg *config.Con
 	// so a failed attempt leaves nothing in a zip entry and dbdr's memory
 	// does not grow with the range (bug 0014). It is removed on every
 	// path out of this function.
-	spool, err := compress.NewSpool(zipPath)
+	spool, err := compress.OpenSpool(zipPath, cfg.EncryptTo)
 	if err != nil {
 		return nil, err
 	}

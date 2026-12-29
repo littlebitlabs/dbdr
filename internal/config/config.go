@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/littlebitlabs/dbdr/internal/envelope"
 	"github.com/littlebitlabs/dbdr/internal/report"
 	"github.com/littlebitlabs/dbdr/internal/tablefilter"
 )
@@ -143,6 +144,10 @@ type Config struct {
 	FetchBatchSize int
 	FetchRetries   int
 
+	// EncryptTo is --encrypt-to: the public keys every file of the dump
+	// is encrypted to. Empty writes plain files.
+	EncryptTo []*envelope.PublicKey
+
 	Output      string
 	Compression Compression
 	Format      Format
@@ -235,6 +240,9 @@ func Parse(args []string) (*Config, error) {
 	var strictSchema bool
 	fs.BoolVar(&strictSchema, "strict-schema", false, "Postgres: fail, before writing anything, if the database has objects a schema dump leaves out (rules, casts, operators, foreign tables, default privileges, ...); by default they are listed and the dump goes on")
 
+	var encryptTo stringList
+	fs.Var(&encryptTo, "encrypt-to", "Encrypt every file of the dump, as it is written, to the public key in this PEM file (EC P-256 or RSA; repeatable, any one of the private keys decrypts). File names get .enc")
+
 	var compress string
 	fs.StringVar(&compress, "compress", string(CompressionNone), "Compress the output as it's written: none, gzip, or zip")
 
@@ -265,6 +273,17 @@ func Parse(args []string) (*Config, error) {
 		cfg.Databases = parsedDatabases
 	}
 	cfg.Username = firstNonEmpty(username2, username)
+	for _, path := range encryptTo {
+		if strings.TrimSpace(path) == "" {
+			// A script's unset variable must not turn encryption off.
+			return nil, fmt.Errorf("--encrypt-to: no file named")
+		}
+		key, err := envelope.LoadPublicKey(path)
+		if err != nil {
+			return nil, fmt.Errorf("--encrypt-to: %w", err)
+		}
+		cfg.EncryptTo = append(cfg.EncryptTo, key)
+	}
 	password, err := ResolvePassword(*passwordFile)
 	if err != nil {
 		return nil, err
@@ -423,6 +442,13 @@ func (c *Config) applyDefaultsAndValidate() error {
 		return fmt.Errorf("--fetch-retries must not be negative, got %d", c.FetchRetries)
 	}
 
+	if len(c.EncryptTo) > 0 {
+		// The extension is added to each file as it is created, after
+		// those of the format and the compression.
+		c.Output = strings.TrimSuffix(c.Output, envelope.Ext)
+		c.SchemaOutput = strings.TrimSuffix(c.SchemaOutput, envelope.Ext)
+	}
+
 	if c.Output == "" {
 		ts := time.Now().Format("20060102_150405")
 		switch {
@@ -506,6 +532,7 @@ Usage:
   dbdr restore -un=<username> [--schema=schema.sql] [--data=dump.zip]
   dbdr list-databases -un=<username> [options]
   dbdr verify <manifest> [-un=<username> ...]
+  dbdr decrypt --decrypt-key=<file> <file.enc>
 
 Long-form flags take two dashes (--database); short aliases take one (-db).
 Both -flag and --flag work for any flag -- this is just the documented style.
@@ -529,6 +556,7 @@ list-databases" with no arguments for its own full flag reference.
 "verify" checks a dump's files against the manifest the dump wrote beside
 them (<output>.manifest.json), and, given a server, a database restored
 from it -- run "dbdr verify" with no arguments for its flags.
+"decrypt" writes the plain content of a file made with --encrypt-to.
 
 Connection:
   --database, -db          Name of the database to dump; comma-separated for multiple
@@ -623,6 +651,14 @@ need to touch them):
   --fetch-retries          Retry attempts per chunk on a transient network/connection
                            error before giving up (default 5)
   --compress               Compress the output as it's written: none, gzip, zip (default "none")
+  --encrypt-to             Encrypt every file, as it is written, to the public key in
+                           this PEM file (EC P-256, or RSA of 2048 bits or more);
+                           repeatable, and any one of the private keys then decrypts.
+                           No plain file exists at any time, the native format's
+                           spool file included. Names get .enc. The manifest stays
+                           readable: it holds table names and row counts, no rows.
+                           Read the files with dbdr restore, verify or decrypt and
+                           --decrypt-key
 
 All flags:
 `)
@@ -667,12 +703,18 @@ Examples:
   dbdr restore -un=default -hn=10.0.0.6 \
     --schema=schema.sql --data=native_dump.zip
 
-Exit status (the same for dump, restore, verify and list-databases; a class
+  # Encrypted to a public key; the private key is not on this host
+  dbdr -db=analytics -un=default --only=data -fmt=native -o=native_dump.zip \
+    --schema-output=schema.sql --encrypt-to=backup.pub
+  dbdr restore -un=default -hn=10.0.0.6 --decrypt-key=backup.key \
+    --schema=schema.sql.enc --data=native_dump.zip.enc
+
+Exit status (the same for every command; a class
 keeps its number across releases):
   0  success
   1  an error of no more specific class
   2  usage: the command line cannot be run (unknown or contradictory flags,
-     an unreadable password file)
+     an unreadable password or key file, an encrypted file without a key)
   3  connect: the server could not be reached, or refused the login
   4  refused: dbdr declined before changing anything (the destination already
      holds rows, a --require-table table is not visible, --strict-schema found
@@ -680,7 +722,7 @@ keeps its number across releases):
   5  connection_lost: an open connection broke during the run, beyond what
      the retries could repair
   6  archive: a dump file cannot be read (truncated, corrupt, not a dbdr
-     file, or of a newer format version)
+     file, of a newer format version, or encrypted to another key)
   7  verify_failed: dbdr verify found a difference
 --result-json writes the same class, by name, with the message.
 `)
@@ -695,6 +737,27 @@ func (l *stringList) String() string { return strings.Join(*l, ",") }
 func (l *stringList) Set(v string) error {
 	*l = append(*l, v)
 	return nil
+}
+
+// RegisterDecryptKeyFlag adds --decrypt-key to fs and returns a function
+// that loads the key once fs is parsed: nil if the flag was not given.
+func RegisterDecryptKeyFlag(fs *flag.FlagSet) func() (*envelope.PrivateKey, error) {
+	path := fs.String("decrypt-key", "", "Private key (a PEM file, readable by its owner only) for a dump made with --encrypt-to")
+	return func() (*envelope.PrivateKey, error) {
+		given := false
+		fs.Visit(func(f *flag.Flag) { given = given || f.Name == "decrypt-key" })
+		if !given {
+			return nil, nil
+		}
+		if *path == "" {
+			return nil, fmt.Errorf("--decrypt-key: no file named")
+		}
+		key, err := envelope.LoadPrivateKey(*path)
+		if err != nil {
+			return nil, fmt.Errorf("--decrypt-key: %w", err)
+		}
+		return key, nil
+	}
 }
 
 // RegisterTableFilterFlags adds --include-table and --exclude-table to

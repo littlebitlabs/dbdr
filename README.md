@@ -115,6 +115,7 @@ need to touch them):
 | `--fetch-batch-size` | Rows fetched per query for tables with a usable sorting key (default 100000) -- see below |
 | `--fetch-retries` | Retry attempts per chunk on a network error before giving up (default 5). An error the server itself reports is never retried |
 | `--compress` | Compress the output as it's written: `none`, `gzip`, `zip` (default `none`) |
+| `--encrypt-to` | Encrypt every file, as it is written, to the public key in this PEM file; repeatable -- see [Encrypted dumps](#encrypted-dumps---encrypt-to) |
 
 Two more flags exist outside the tables above because they short-circuit
 before any of the flags above are even parsed:
@@ -124,10 +125,13 @@ before any of the flags above are even parsed:
 | `--help` | `-h` | Print full usage (grouped flags, the raw flag list, and examples) and exit. Also shown for a bare `dbdr` with no arguments. |
 | `--version` | `-v` | Print the build's version, commit, and build date, and exit |
 
-`dbdr` also has two subcommands, each with its own independent flag set
-(run either with no arguments for its full reference): `dbdr restore`
+`dbdr` also has four subcommands, each with its own independent flag set
+(run any of them with no arguments for its full reference): `dbdr restore`
 (see [Fastest dumps](#fastest-dumps---formatnative-and-dbdr-restore)
-below) and `dbdr list-databases` (see below).
+below), `dbdr verify` (see [The manifest and `dbdr
+verify`](#the-manifest-and-dbdr-verify)), `dbdr decrypt` (see [Encrypted
+dumps](#encrypted-dumps---encrypt-to)) and `dbdr list-databases` (see
+below).
 
 ## Examples
 
@@ -189,6 +193,59 @@ dbdr -db=shop -un=default --tls=disable --only=schema -o=schema.sql
 
 Dump files are created readable by their owner only (`0600`), whatever
 the umask.
+
+## Encrypted dumps: `--encrypt-to`
+
+`--encrypt-to=<public key file>` encrypts every file of a dump as it is
+written. No plain file exists at any time: not the output, not the
+schema file of `--schema-output`, not the spool file of a native dump,
+and not after a failure or a `kill -9`. The host that takes the dump
+needs only the public key and cannot decrypt what it wrote.
+
+```sh
+# Once, on the machine that will restore. Keep backup.key off the backup host.
+(umask 077; openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out backup.key)
+openssl pkey -in backup.key -pubout -out backup.pub
+
+# On the backup host
+dbdr -db=shop -un=dumper --only=data -fmt=native -o=data.zip \
+  --schema-output=schema.sql --encrypt-to=backup.pub
+# writes schema.sql.enc, data.zip.enc and data.zip.manifest.json
+
+# On the machine that restores
+dbdr restore -un=restorer --decrypt-key=backup.key -s=schema.sql.enc -d=data.zip.enc
+```
+
+- **Keys** are PEM files: EC P-256, or RSA of 2048 bits or more (3072 is
+  better for backups kept for years). Repeat `--encrypt-to` to encrypt to
+  several; any one of the private keys decrypts. Use a second key, kept
+  offline: **without a private key the dump is lost**. A private key file
+  must be readable by its owner only, and cannot have a passphrase.
+- **Restore** checks every encrypted file from start to end before it
+  connects to the server. A wrong key, or a file that was altered,
+  reordered or cut short, ends it there with exit status 6. The files are
+  decrypted in memory; nothing plain is written to disk. With
+  `--decrypt-key`, a plain file is refused.
+- **`dbdr decrypt --decrypt-key=backup.key <file.enc>`** writes the plain
+  content to stdout, or with `-o` to a private file. It is for rows
+  dumped as SQL text, which `dbdr restore` does not load:
+  `dbdr decrypt --decrypt-key=backup.key shop.sql.gz.enc | gunzip | clickhouse client`.
+- **The manifest stays readable**, so the backup host can run `dbdr
+  verify`. It shows database and table names, row counts, sizes, server
+  version, times, and the ids of the keys; no row and no value. The
+  checksums of `--manifest-checksums` say something about content, so
+  they are encrypted inside it. `dbdr verify --decrypt-key` also checks
+  that a key opens every file, and compares the checksums.
+- **What it does not do:** it does not prove who wrote a file. Anyone
+  with the public key can make a valid encrypted dump, so control who can
+  write where the dumps are kept.
+
+Each file has its own AES-256-GCM key, wrapped to each public key with
+RSA-OAEP or with ECDH on P-256. These are FIPS-approved algorithms from
+Go's standard library, and the code runs with `GODEBUG=fips140=only`;
+dbdr itself is not a validated module. The format and the reasons for it
+are in [`docs/design/0028-encrypt-to-public-key.md`](docs/design/0028-encrypt-to-public-key.md).
+Encrypted files need v0.16.1 or later to restore.
 
 ## Multiple databases: `--database`/`-db`
 
@@ -306,7 +363,9 @@ only. A dump that fails writes none.
   the dump, and a row count that differs from the dump's is an error. On
   ClickHouse it is of the moment it is computed. A checksum does not
   depend on the order of the rows. It means something only on the engine
-  that computed it.
+  that computed it. In an encrypted dump the checksums are encrypted too
+  (`sealed_checksums`), and `verify` needs `--decrypt-key` to compare
+  them.
 
 ### `dbdr verify`
 
@@ -384,6 +443,7 @@ dbdr: dry run: 1 check(s) failed; no file was written
 | `disk` | the selected tables' size on the server against the free space where the output would go, plus the largest spool file of a native dump | ClickHouse: the uncompressed size to load against the server's free disk. PostgreSQL does not tell a client its free disk, so the line is a note |
 | `roles` | | Postgres: the server has every role the schema file names, and the login may make its owner roles an owner |
 | `empty` | | every table to be loaded is empty, native or portable; with `--append`, tables that hold rows are a note |
+| `encrypt`, `decrypt` | the public keys load; their ids | every encrypted file opens with the key and is authentic from start to end (if not, the run ends with exit status 6 before it connects) |
 
 Limits of the checks, so that a pass is read for what it is:
 
@@ -442,11 +502,11 @@ error.
 |---|---|---|
 | 0 | `ok` | success |
 | 1 | `error` | an error of no more specific class |
-| 2 | `usage` | the command line cannot be run: unknown or contradictory flags, an unreadable password file |
+| 2 | `usage` | the command line cannot be run: unknown or contradictory flags, an unreadable password or key file, an encrypted file without `--decrypt-key` |
 | 3 | `connect` | the server could not be reached, or refused the login. Nothing was read or written |
 | 4 | `refused` | dbdr declined before changing anything: the destination already holds rows, a `--require-table` table is not visible, `--strict-schema` found objects it does not write, a table pattern matches nothing, a `--dry-run` check failed |
 | 5 | `connection_lost` | an open connection broke during the run, beyond what the retries could repair |
-| 6 | `archive` | a dump file cannot be read: truncated, corrupt, not a dbdr file, or of a newer format version |
+| 6 | `archive` | a dump file cannot be read: truncated, corrupt, not a dbdr file, of a newer format version, or encrypted to another key |
 | 7 | `verify_failed` | `dbdr verify` found a difference |
 
 A class keeps its number across releases; a new class gets a new
@@ -1311,6 +1371,10 @@ regardless of streaming -- that's a property of the zip container format
 itself, not a sign that compression was deferred to the end; the actual
 per-chunk compression work happens as data streams in.
 
+Compression is not encryption; see [Encrypted
+dumps](#encrypted-dumps---encrypt-to). With both, the output is compressed
+first and then encrypted (`shop.sql.gz.enc`).
+
 ## Format versions
 
 Every dump file dbdr writes says which version of its format it is, and
@@ -1321,8 +1385,9 @@ which dbdr wrote it:
 | native archive (`.zip`) | the zip comment: `{"format":"dbdr-native","format_version":1,"dbdr_version":"v0.13.1"}` |
 | `.dbschema` | the JSON fields `format_version` and `dbdr_version` |
 | `.dbdata` | a header: the bytes `DBDR`, the version, the dbdr version |
+| encrypted file (`.enc`) | the 8th byte of the file is the container's own version, 1; the file inside has its version as above |
 
-The current format version is **1** for all three. The promise:
+The current format version is **1** for the first three. The promise:
 
 - A dbdr restores every format version up to its own, and files written
   before versioning (v0.12 and earlier), which carry no version.

@@ -86,10 +86,14 @@ Twelve more cases cover one fixed bug each, with their own small
 databases: `ch-null-key`, `pg-null-key`, `ch-native-memory`,
 `ch-native-failed-read`, `ch-native-faults`, `ch-mv-history`,
 `ch-restore-beside`, `pg-restore-beside`, `pg-partitions`,
-`pg-generated`, `pg-fk-cycle` and `pg-row-security`. Eleven cover a feature each:
+`pg-generated`, `pg-fk-cycle` and `pg-row-security`. Thirteen cover a feature each:
 `pg-password-file`, `pg-left-out`, `ch-writes-during-dump`,
 `table-filter`, `pg-snapshot`, `manifest-verify`, `exit-codes`,
-`dry-run`, `pg-objects`, `pg-load-order` and `pg-vector`. `pg-objects`
+`dry-run`, `pg-objects`, `pg-load-order`, `ch-encrypt`, `pg-encrypt`
+and `pg-vector`. The two `encrypt` cases stop a running dump and look for
+a marker value in every file it has on disk, then do the same after
+killing it; the same look at a plain dump must find the marker, or the
+check would prove nothing. `pg-objects`
 compares the restored catalog with the source's, line by line
 (`scripts/pg-catalog-listing.sql`). `dry-run` mounts a filesystem of a few MiB to
 show a dump that would not fit; where it cannot (no `hdiutil`, no

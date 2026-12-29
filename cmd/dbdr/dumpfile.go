@@ -1,0 +1,125 @@
+package main
+
+import (
+	"fmt"
+	"io"
+	"os"
+	"strings"
+
+	"github.com/littlebitlabs/dbdr/internal/envelope"
+	"github.com/littlebitlabs/dbdr/internal/exitcode"
+)
+
+// dumpFiles opens the files of a dump for reading, encrypted or not
+// (issue #28). A file stays open until close, and is opened once: what
+// was checked is what is read later. Every error it returns names the
+// file.
+type dumpFiles struct {
+	key  *envelope.PrivateKey // --decrypt-key, or nil
+	open map[string]*dumpFile
+}
+
+// dumpFile is the plain content of one file of a dump.
+type dumpFile struct {
+	io.ReaderAt
+	size      int64
+	encrypted bool
+	f         *os.File
+}
+
+func newDumpFiles(key *envelope.PrivateKey) *dumpFiles {
+	return &dumpFiles{key: key, open: map[string]*dumpFile{}}
+}
+
+func (fs *dumpFiles) close() {
+	for _, d := range fs.open {
+		_ = d.f.Close()
+	}
+	fs.open = map[string]*dumpFile{}
+}
+
+// get opens path. An encrypted file is authenticated from its first
+// chunk to its last before get returns, so nothing of a file that was
+// altered or cut short, or that the key does not open, is ever used. It
+// is known by its content, not by its name.
+//
+// With a key given, a plain file is refused: whoever can write where the
+// dumps are kept could otherwise put one in the place of an encrypted
+// one.
+func (fs *dumpFiles) get(path string) (*dumpFile, error) {
+	if d, ok := fs.open[path]; ok {
+		return d, nil
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	d, err := fs.read(path, f)
+	if err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	fs.open[path] = d
+	return d, nil
+}
+
+func (fs *dumpFiles) read(path string, f *os.File) (*dumpFile, error) {
+	info, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	start := make([]byte, len(envelope.Magic))
+	n, err := f.ReadAt(start, 0)
+	if err != nil && err != io.EOF {
+		return nil, err
+	}
+	if !envelope.IsContainer(start[:n]) {
+		if fs.key != nil {
+			return nil, exitcode.Wrap(exitcode.Archive, fmt.Errorf("%s is not an encrypted file, and --decrypt-key was given. If it is meant to be plain, leave --decrypt-key out", path))
+		}
+		return &dumpFile{ReaderAt: f, size: info.Size(), f: f}, nil
+	}
+	r, err := envelope.NewReader(path, f, info.Size(), fs.key)
+	if err != nil {
+		return nil, err
+	}
+	fmt.Fprintf(os.Stderr, "checking encrypted file %s (%s)...\n", path, human(info.Size()))
+	if err := r.Verify(); err != nil {
+		return nil, err
+	}
+	return &dumpFile{ReaderAt: r, size: r.Size(), encrypted: true, f: f}, nil
+}
+
+// encrypted is how many of the open files are encrypted.
+func (fs *dumpFiles) encrypted() int {
+	n := 0
+	for _, d := range fs.open {
+		if d.encrypted {
+			n++
+		}
+	}
+	return n
+}
+
+// reader reads the content from its start.
+func (d *dumpFile) reader() io.Reader { return io.NewSectionReader(d, 0, d.size) }
+
+// readAll returns the content of path. A pipe has no positions to read
+// at, so it is read as it is, and only when nothing has to be decrypted.
+func (fs *dumpFiles) readAll(path string) ([]byte, error) {
+	if info, err := os.Stat(path); err == nil && !info.Mode().IsRegular() && fs.key == nil {
+		return os.ReadFile(path)
+	}
+	d, err := fs.get(path)
+	if err != nil {
+		return nil, err
+	}
+	return io.ReadAll(d.reader())
+}
+
+// plainName is a dump file's name without the extension encryption adds:
+// the name that says what is in it.
+func plainName(path string) string { return strings.TrimSuffix(path, envelope.Ext) }
+
+func isPortableSchema(path string) bool { return strings.HasSuffix(plainName(path), ".dbschema") }
+func isPortableData(path string) bool   { return strings.HasSuffix(plainName(path), ".dbdata") }

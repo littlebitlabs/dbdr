@@ -105,7 +105,7 @@ func resultPathFromArgs(args []string) string {
 func commandFromArgs(args []string) string {
 	if len(args) > 0 {
 		switch args[0] {
-		case "restore", "verify", "list-databases":
+		case "restore", "verify", "list-databases", "decrypt":
 			return args[0]
 		}
 	}
@@ -148,6 +148,10 @@ func buildResult(args []string, started, finished time.Time, err error) *result 
 			}
 			for _, t := range db.Tables {
 				rt := resultTable{Name: t.Name, Bytes: t.Bytes, DurationMS: t.DurationMS, Checksum: t.Checksum}
+				if rep.Encryption != nil {
+					// The manifest does not show these either.
+					rt.Checksum = ""
+				}
 				if outcome.rowsCounted {
 					rows, exact := t.Rows, t.RowsExact
 					rt.Rows, rt.RowsExact = &rows, &exact

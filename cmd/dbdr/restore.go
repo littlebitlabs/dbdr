@@ -20,6 +20,7 @@ import (
 	"github.com/littlebitlabs/dbdr/internal/compress"
 	"github.com/littlebitlabs/dbdr/internal/config"
 	"github.com/littlebitlabs/dbdr/internal/dumper"
+	"github.com/littlebitlabs/dbdr/internal/envelope"
 	"github.com/littlebitlabs/dbdr/internal/exitcode"
 	"github.com/littlebitlabs/dbdr/internal/formatver"
 	"github.com/littlebitlabs/dbdr/internal/portable"
@@ -45,6 +46,10 @@ type restoreArgs struct {
 	Database   string // destination database name; required for a .dbdata-only restore (no --schema given)
 
 	FetchRetries int
+
+	// Key is --decrypt-key: the private key the dump's files are read
+	// with. nil means they are plain.
+	Key *envelope.PrivateKey
 
 	// DryRun is --dry-run: check that the restore could run, change
 	// nothing.
@@ -104,7 +109,7 @@ func runRestore(args []string) error {
 	outcome.rep = rep
 	// A portable load counts the rows it writes. A native load hands the
 	// server a stream it does not decode, so it has no count to give.
-	outcome.rowsCounted = strings.HasSuffix(rargs.DataPath, ".dbdata")
+	outcome.rowsCounted = isPortableData(rargs.DataPath)
 
 	// An interrupt cancels the context rather than killing the process, so
 	// that what a load changed at the destination for its own duration (a
@@ -112,11 +117,16 @@ func runRestore(args []string) error {
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 
-	portableSchema := strings.HasSuffix(rargs.SchemaPath, ".dbschema")
-	portableData := strings.HasSuffix(rargs.DataPath, ".dbdata")
+	portableSchema := isPortableSchema(rargs.SchemaPath)
+	portableData := isPortableData(rargs.DataPath)
 	if rargs.SchemaPath != "" && rargs.DataPath != "" && portableSchema != portableData {
 		return usageError(fmt.Errorf("--schema and --data must both be portable (.dbschema/.dbdata) or both same-engine (schema.sql/.zip), not a mix"))
 	}
+
+	// Encrypted files are checked whole as they are first opened, which
+	// for every one of them is before the server is connected to.
+	files := newDumpFiles(rargs.Key)
+	defer files.close()
 
 	// A same-engine schema file names its database in its own text, and
 	// --database cannot change that. It used to be ignored without a
@@ -126,9 +136,9 @@ func runRestore(args []string) error {
 	var schemaStmts []string
 	var sqlSchema *sqlFile
 	if rargs.SchemaPath != "" && !portableSchema {
-		sqlSchema, err = readSQLFile(rargs.SchemaPath, rargs.DatabaseType)
+		sqlSchema, err = files.readSQLFile(rargs.SchemaPath, rargs.DatabaseType)
 		if err != nil {
-			return fmt.Errorf("read %s: %w", rargs.SchemaPath, err)
+			return err // names the file
 		}
 		schemaStmts = sqlSchema.texts()
 		if err := checkSchemaDatabase(rargs.Database, rargs.SchemaPath, schemaStmts); err != nil {
@@ -154,7 +164,7 @@ func runRestore(args []string) error {
 	// Every file is asked for its format version before the server is
 	// connected to: a file from a newer dbdr is refused while nothing
 	// has been changed yet (issue #33).
-	if err := checkFormatVersions(rargs.SchemaPath, rargs.DataPath); err != nil {
+	if err := files.checkFormatVersions(rargs.SchemaPath, rargs.DataPath); err != nil {
 		return exitcode.Wrap(exitcode.Archive, err)
 	}
 
@@ -190,7 +200,7 @@ func runRestore(args []string) error {
 	}
 
 	if rargs.DryRun {
-		return dryRunRestore(ctx, d, connCfg, rargs, schemaStmts, schemaRoles, ownerRoles, portableSchema, portableData)
+		return dryRunRestore(ctx, d, connCfg, rargs, files, schemaStmts, schemaRoles, ownerRoles, portableSchema, portableData)
 	}
 
 	// Roles belong to the server and no dump creates them. A schema
@@ -210,7 +220,7 @@ func runRestore(args []string) error {
 	var portableDB *schema.Database // set when --schema is a .dbschema; used to locate --data's per-table files below
 	if rargs.SchemaPath != "" {
 		if portableSchema {
-			db, err := loadPortableSchemaFile(rargs.SchemaPath)
+			db, err := files.loadPortableSchema(rargs.SchemaPath)
 			if err != nil {
 				return err
 			}
@@ -260,7 +270,7 @@ func runRestore(args []string) error {
 				tables = portableDB.Tables
 			}
 			rargs.Tables.Reset()
-			if err := restorePortableData(ctx, d, connCfg, rargs.DataPath, tables); err != nil {
+			if err := restorePortableData(ctx, d, connCfg, files, rargs.DataPath, tables); err != nil {
 				return notApplied(err)
 			}
 			// With a schema file the patterns were checked against it
@@ -270,7 +280,7 @@ func runRestore(args []string) error {
 				return exitcode.Wrap(exitcode.Refused, err)
 			}
 		} else {
-			if err := restoreData(ctx, d, connCfg, rargs.DataPath, rargs.Database, rargs.Append); err != nil {
+			if err := restoreData(ctx, d, connCfg, files, rargs.DataPath, rargs.Database, rargs.Append); err != nil {
 				return notApplied(err)
 			}
 		}
@@ -445,12 +455,11 @@ func checkTablesEmpty(ctx context.Context, rc dumper.RowChecker, cfg *config.Con
 // load, which must also run when the load itself was interrupted.
 const afterLoadTimeout = 2 * time.Minute
 
-func restoreData(ctx context.Context, d dumper.Dumper, cfg *config.Config, zipPath, database string, appendRows bool) (err error) {
-	zr, err := zip.OpenReader(zipPath)
+func restoreData(ctx context.Context, d dumper.Dumper, cfg *config.Config, files *dumpFiles, zipPath, database string, appendRows bool) (err error) {
+	zr, err := files.openZip(zipPath)
 	if err != nil {
-		return exitcode.Wrap(exitcode.Archive, fmt.Errorf("open %s: %w", zipPath, err))
+		return exitcode.Wrap(exitcode.Archive, err)
 	}
-	defer zr.Close()
 
 	entries := nativeEntriesFromZip(zr)
 	if len(entries) == 0 {
@@ -616,10 +625,10 @@ func filterPortableSchema(db *schema.Database, f *tablefilter.Filter, path strin
 // version this dbdr does not know. It reads only each file's stamp: the
 // .dbschema's two fields, the native archive's zip comment, and the
 // header of every .dbdata file the restore would load.
-func checkFormatVersions(schemaPath, dataPath string) error {
+func (fs *dumpFiles) checkFormatVersions(schemaPath, dataPath string) error {
 	var tables []schema.Table
-	if strings.HasSuffix(schemaPath, ".dbschema") {
-		db, err := loadPortableSchemaFile(schemaPath)
+	if isPortableSchema(schemaPath) {
+		db, err := fs.loadPortableSchema(schemaPath)
 		if err != nil {
 			return err
 		}
@@ -628,35 +637,46 @@ func checkFormatVersions(schemaPath, dataPath string) error {
 	switch {
 	case dataPath == "":
 		return nil
-	case strings.HasSuffix(dataPath, ".dbdata"):
+	case isPortableData(dataPath):
 		files, err := discoverPortableDataFiles(dataPath, tables)
 		if err != nil {
 			return fmt.Errorf("locate portable data files for %s: %w", dataPath, err)
 		}
 		for _, path := range files {
-			if err := checkPortableDataVersion(path); err != nil {
+			if err := fs.checkPortableDataVersion(path); err != nil {
 				return err
 			}
 		}
 		return nil
 	default:
-		zr, err := zip.OpenReader(dataPath)
+		zr, err := fs.openZip(dataPath)
 		if err != nil {
-			return fmt.Errorf("open %s: %w", dataPath, err)
+			return err
 		}
-		defer zr.Close()
 		version, writer := formatver.ParseNativeComment(zr.Comment)
 		return formatver.Check(dataPath, version, writer)
 	}
 }
 
-func checkPortableDataVersion(path string) error {
-	f, err := os.Open(path)
+// openZip opens a native archive.
+func (fs *dumpFiles) openZip(path string) (*zip.Reader, error) {
+	d, err := fs.get(path)
 	if err != nil {
-		return fmt.Errorf("open %s: %w", path, err)
+		return nil, err
 	}
-	defer f.Close()
-	version, writer, err := portable.NewReader(f).Header()
+	zr, err := zip.NewReader(d, d.size)
+	if err != nil {
+		return nil, fmt.Errorf("open %s: %w", path, err)
+	}
+	return zr, nil
+}
+
+func (fs *dumpFiles) checkPortableDataVersion(path string) error {
+	d, err := fs.get(path)
+	if err != nil {
+		return err
+	}
+	version, writer, err := portable.NewReader(d.reader()).Header()
 	if errors.Is(err, io.EOF) {
 		return fmt.Errorf("%s is empty", path)
 	}
@@ -666,12 +686,12 @@ func checkPortableDataVersion(path string) error {
 	return formatver.Check(path, version, writer)
 }
 
-// loadPortableSchemaFile reads a .dbschema file (the engine-neutral JSON IR
+// loadPortableSchema reads a .dbschema file (the engine-neutral JSON IR
 // produced by `dbdr -so -fmt=portable`) into memory.
-func loadPortableSchemaFile(path string) (*schema.Database, error) {
-	raw, err := os.ReadFile(path)
+func (fs *dumpFiles) loadPortableSchema(path string) (*schema.Database, error) {
+	raw, err := fs.readAll(path)
 	if err != nil {
-		return nil, fmt.Errorf("read %s: %w", path, err)
+		return nil, err
 	}
 	var db schema.Database
 	if err := json.Unmarshal(raw, &db); err != nil {
@@ -689,7 +709,7 @@ func loadPortableSchemaFile(path string) (*schema.Database, error) {
 // data lives in its own "<base>_<table>.dbdata" alongside the grouped
 // file dataPath itself names, so a single dbdr.DumpPortableData
 // invocation can produce several files that all need loading here.
-func restorePortableData(ctx context.Context, d dumper.Dumper, cfg *config.Config, dataPath string, tables []schema.Table) error {
+func restorePortableData(ctx context.Context, d dumper.Dumper, cfg *config.Config, fs *dumpFiles, dataPath string, tables []schema.Table) error {
 	files, err := discoverPortableDataFiles(dataPath, tables)
 	if err != nil {
 		return fmt.Errorf("locate portable data files for %s: %w", dataPath, err)
@@ -701,7 +721,7 @@ func restorePortableData(ctx context.Context, d dumper.Dumper, cfg *config.Confi
 	fmt.Fprintf(os.Stderr, "loading portable data (%d file(s)) for database %q...\n", len(files), cfg.Database)
 	start := time.Now()
 	for _, path := range files {
-		if err := loadOnePortableDataFile(ctx, d, cfg, path); err != nil {
+		if err := loadOnePortableDataFile(ctx, d, cfg, fs, path); err != nil {
 			return err
 		}
 	}
@@ -709,15 +729,14 @@ func restorePortableData(ctx context.Context, d dumper.Dumper, cfg *config.Confi
 	return nil
 }
 
-func loadOnePortableDataFile(ctx context.Context, d dumper.Dumper, cfg *config.Config, path string) error {
-	f, err := os.Open(path)
+func loadOnePortableDataFile(ctx context.Context, d dumper.Dumper, cfg *config.Config, fs *dumpFiles, path string) error {
+	f, err := fs.get(path)
 	if err != nil {
-		return fmt.Errorf("open %s: %w", path, err)
+		return err
 	}
-	defer f.Close()
 
 	fmt.Fprintf(os.Stderr, "  %s...\n", path)
-	if err := d.LoadPortableData(ctx, cfg, f); err != nil {
+	if err := d.LoadPortableData(ctx, cfg, f.reader()); err != nil {
 		return fmt.Errorf("load %s: %w", path, err)
 	}
 	return nil
@@ -731,17 +750,24 @@ func loadOnePortableDataFile(ctx context.Context, d dumper.Dumper, cfg *config.C
 // --schema's table list) is available, each expected per-table path is
 // checked directly; otherwise (a --data-only restore with no --schema)
 // the same directory is globbed by naming convention instead.
+//
+// If dataPath is an encrypted file's name (.enc), so are the others: a
+// plain file beside them is not taken for one of the dump's.
 func discoverPortableDataFiles(dataPath string, tables []schema.Table) ([]string, error) {
+	enc := ""
+	if name := plainName(dataPath); name != dataPath {
+		dataPath, enc = name, envelope.Ext
+	}
 	base := strings.TrimSuffix(dataPath, filepath.Ext(dataPath)) + ".dbdata"
 
 	var files []string
-	if _, err := os.Stat(base); err == nil {
-		files = append(files, base)
+	if _, err := os.Stat(base + enc); err == nil {
+		files = append(files, base+enc)
 	}
 
 	if len(tables) > 0 {
 		for _, t := range tables {
-			p := compress.InsertSuffix(base, t.Name)
+			p := compress.InsertSuffix(base, t.Name) + enc
 			if _, err := os.Stat(p); err == nil {
 				files = append(files, p)
 			}
@@ -749,12 +775,12 @@ func discoverPortableDataFiles(dataPath string, tables []schema.Table) ([]string
 		return files, nil
 	}
 
-	matches, err := filepath.Glob(strings.TrimSuffix(base, ".dbdata") + "_*.dbdata")
+	matches, err := filepath.Glob(strings.TrimSuffix(base, ".dbdata") + "_*.dbdata" + enc)
 	if err != nil {
 		return nil, err
 	}
 	for _, m := range matches {
-		if m != base {
+		if m != base+enc {
 			files = append(files, m)
 		}
 	}
@@ -771,7 +797,7 @@ type nativeEntry struct {
 // (one <database>/columns.json per database), keyed by
 // "<database>/<table>". An archive without any is from a dbdr that
 // recorded none, or from ClickHouse.
-func nativeColumnsFromZip(zr *zip.ReadCloser) (map[string][]config.Column, error) {
+func nativeColumnsFromZip(zr *zip.Reader) (map[string][]config.Column, error) {
 	out := map[string][]config.Column{}
 	for _, f := range zr.File {
 		database, rest, ok := strings.Cut(f.Name, "/")
@@ -803,7 +829,7 @@ func nativeColumnsFromZip(zr *zip.ReadCloser) (map[string][]config.Column, error
 // each dumpable table as one such entry, DEFLATE-compressed or stored
 // raw depending on --compress; zip.File.Open transparently decompresses
 // either way).
-func nativeEntriesFromZip(zr *zip.ReadCloser) []nativeEntry {
+func nativeEntriesFromZip(zr *zip.Reader) []nativeEntry {
 	var entries []nativeEntry
 	for _, f := range zr.File {
 		if f.FileInfo().IsDir() {
@@ -824,8 +850,8 @@ func nativeEntriesFromZip(zr *zip.ReadCloser) []nativeEntry {
 
 // readSQLFile reads a same-engine schema file and cuts it into
 // statements (see splitSQL).
-func readSQLFile(path string, engine config.DatabaseType) (*sqlFile, error) {
-	raw, err := os.ReadFile(path)
+func (fs *dumpFiles) readSQLFile(path string, engine config.DatabaseType) (*sqlFile, error) {
+	raw, err := fs.readAll(path)
 	if err != nil {
 		return nil, err
 	}
@@ -881,6 +907,7 @@ func parseRestoreArgs(args []string) (*restoreArgs, error) {
 	fs.IntVar(&fetchRetries, "fetch-retries", 5, "Retry attempts per table/statement on a transient network error")
 
 	tableFilter := config.RegisterTableFilterFlags(fs)
+	loadKey := config.RegisterDecryptKeyFlag(fs)
 
 	var appendRows bool
 	fs.BoolVar(&appendRows, "append", false, "Load a native --data archive into tables that already hold rows (refused without this)")
@@ -944,14 +971,18 @@ func parseRestoreArgs(args []string) (*restoreArgs, error) {
 		ra.HTTPPort = config.DefaultHTTPPort(ra.TLS.Enabled())
 	}
 
+	if ra.Key, err = loadKey(); err != nil {
+		return nil, err
+	}
+
 	if ra.Username == "" {
 		return nil, fmt.Errorf("--username (or -un) is required")
 	}
 	if ra.SchemaPath == "" && ra.DataPath == "" {
 		return nil, fmt.Errorf("pass --schema and/or --data")
 	}
-	if ra.DataPath != "" && !strings.HasSuffix(ra.DataPath, ".zip") && !strings.HasSuffix(ra.DataPath, ".dbdata") {
-		return nil, fmt.Errorf("--data must be a .zip (dbdr -only=data -fmt=native) or .dbdata (dbdr -only=data -fmt=portable) file, got %q", ra.DataPath)
+	if ra.DataPath != "" && !strings.HasSuffix(plainName(ra.DataPath), ".zip") && !isPortableData(ra.DataPath) {
+		return nil, fmt.Errorf("--data must be a .zip (dbdr -only=data -fmt=native) or .dbdata (dbdr -only=data -fmt=portable) file, or one of these encrypted (.enc), got %q", ra.DataPath)
 	}
 
 	return ra, nil
@@ -1024,6 +1055,13 @@ Flags:
                            for a portable .dbschema; not for a same-engine schema.sql
   --exclude-table          Leave out the tables whose name matches; same patterns.
                            What is left out is listed
+  --decrypt-key            Private key, a PEM file readable by its owner only, for a
+                           dump made with --encrypt-to (files named .enc). Every
+                           file is checked from start to end before the server is
+                           connected to: a wrong key, or a file that was altered
+                           or cut short, ends the restore there with exit status
+                           6. Nothing plain is written to disk. With this flag a
+                           plain file is refused
   --dry-run                Connect, change nothing, and report whether the restore
                            could run: the login, the grants it needs, the source
                            and destination versions, the size to load against the
@@ -1074,6 +1112,10 @@ Examples:
 
   # A copy beside the live database: the schema must already exist in shop_test
   dbdr restore -un=default -db=shop_test --data=native_dump.zip
+
+  # An encrypted dump
+  dbdr restore -un=default --decrypt-key=backup.key \
+    --schema=schema.sql.enc --data=native_dump.zip.enc
 
   # Portable data-only restore (--database required, no --schema given)
   dbdr restore -e=postgres -un=postgres -db=analytics --data=talk.dbdata

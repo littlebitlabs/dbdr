@@ -1,7 +1,6 @@
 package main
 
 import (
-	"archive/zip"
 	"context"
 	"fmt"
 	"os"
@@ -122,6 +121,15 @@ func dryRunDump(ctx context.Context, d dumper.Dumper, cfg *config.Config) error 
 	failed := printChecks("", []dumper.Check{{Name: "login", Status: dumper.CheckOK,
 		Detail: fmt.Sprintf("connected to %s at %s:%d as %q", cfg.DatabaseType, cfg.Hostname, cfg.Port, cfg.Username)}})
 
+	if len(cfg.EncryptTo) > 0 {
+		var ids []string
+		for _, k := range cfg.EncryptTo {
+			ids = append(ids, k.ID())
+		}
+		failed += printChecks("", []dumper.Check{{Name: "encrypt", Status: dumper.CheckOK,
+			Detail: "every file, the spool file included, would be encrypted to key " + strings.Join(ids, ", ")}})
+	}
+
 	var total dumper.DumpEstimate
 	for _, dbName := range cfg.Databases {
 		cfg.Database = dbName
@@ -150,7 +158,7 @@ func dryRunDump(ctx context.Context, d dumper.Dumper, cfg *config.Config) error 
 
 // restorePlans works out, from the files alone, what a restore would do
 // to each database.
-func restorePlans(rargs *restoreArgs, schemaStmts []string, portableSchema, portableData bool) ([]dumper.RestorePlan, error) {
+func restorePlans(rargs *restoreArgs, files *dumpFiles, schemaStmts []string, portableSchema, portableData bool) ([]dumper.RestorePlan, error) {
 	byDB := map[string]*dumper.RestorePlan{}
 	var order []string
 	plan := func(db string) *dumper.RestorePlan {
@@ -165,7 +173,7 @@ func restorePlans(rargs *restoreArgs, schemaStmts []string, portableSchema, port
 	var portableDB *schema.Database
 	switch {
 	case rargs.SchemaPath != "" && portableSchema:
-		db, err := loadPortableSchemaFile(rargs.SchemaPath)
+		db, err := files.loadPortableSchema(rargs.SchemaPath)
 		if err != nil {
 			return nil, err
 		}
@@ -201,14 +209,14 @@ func restorePlans(rargs *restoreArgs, schemaStmts []string, portableSchema, port
 		for _, t := range tables {
 			p.Tables = append(p.Tables, portableTableName(t, rargs.DatabaseType))
 		}
-		files, err := discoverPortableDataFiles(rargs.DataPath, tables)
+		paths, err := discoverPortableDataFiles(rargs.DataPath, tables)
 		if err != nil {
 			return nil, fmt.Errorf("locate portable data files for %s: %w", rargs.DataPath, err)
 		}
 		if portableDB == nil {
 			// No schema file says which tables the data is for; the
 			// data files name them.
-			names, err := portableTablesInFiles(files, rargs.DataPath)
+			names, err := files.portableTables(paths, rargs.DataPath)
 			if err != nil {
 				return nil, err
 			}
@@ -218,17 +226,16 @@ func restorePlans(rargs *restoreArgs, schemaStmts []string, portableSchema, port
 				}
 			}
 		}
-		for _, f := range files {
-			if info, err := os.Stat(f); err == nil {
-				p.DataBytes += info.Size()
+		for _, path := range paths {
+			if f, err := files.get(path); err == nil {
+				p.DataBytes += f.size
 			}
 		}
 	default:
-		zr, err := zip.OpenReader(rargs.DataPath)
+		zr, err := files.openZip(rargs.DataPath)
 		if err != nil {
-			return nil, exitcode.Wrap(exitcode.Archive, fmt.Errorf("open %s: %w", rargs.DataPath, err))
+			return nil, exitcode.Wrap(exitcode.Archive, err)
 		}
-		defer zr.Close()
 		entries := nativeEntriesFromZip(zr)
 		if len(entries) == 0 {
 			return nil, exitcode.Wrap(exitcode.Archive, fmt.Errorf("no <database>/<table>.native entries found in %s", rargs.DataPath))
@@ -249,7 +256,7 @@ func restorePlans(rargs *restoreArgs, schemaStmts []string, portableSchema, port
 	// The server the dump came from, if its manifest is beside it.
 	srcEngine, srcVersion := "", ""
 	if rargs.DataPath != "" {
-		if m, err := report.Load(rargs.DataPath + report.ManifestSuffix); err == nil {
+		if m, err := report.Load(plainName(rargs.DataPath) + report.ManifestSuffix); err == nil {
 			srcEngine, srcVersion = m.Engine, m.ServerVersion
 		}
 	}
@@ -266,22 +273,21 @@ func restorePlans(rargs *restoreArgs, schemaStmts []string, portableSchema, port
 	return plans, nil
 }
 
-// portableTablesInFiles reads the table names out of portable data
+// portableTables reads the table names out of portable data
 // files. The grouped file (dataPath itself) holds many small tables and
 // is read through; a file of its own holds one large table, named at
 // its start, and is not read past that.
-func portableTablesInFiles(files []string, dataPath string) ([]string, error) {
+func (fs *dumpFiles) portableTables(paths []string, dataPath string) ([]string, error) {
 	var names []string
-	for _, path := range files {
-		f, err := os.Open(path)
+	for _, path := range paths {
+		f, err := fs.get(path)
 		if err != nil {
-			return nil, fmt.Errorf("open %s: %w", path, err)
+			return nil, err
 		}
-		pr := portable.NewReader(f)
+		pr := portable.NewReader(f.reader())
 		for {
 			name, cols, ok, err := pr.NextTable()
 			if err != nil {
-				f.Close()
 				return nil, fmt.Errorf("read %s: %w", path, err)
 			}
 			if !ok {
@@ -292,11 +298,9 @@ func portableTablesInFiles(files []string, dataPath string) ([]string, error) {
 				break
 			}
 			if err := pr.SkipTable(cols); err != nil {
-				f.Close()
 				return nil, fmt.Errorf("read %s: %w", path, err)
 			}
 		}
-		f.Close()
 	}
 	return names, nil
 }
@@ -314,7 +318,7 @@ func portableTableName(t schema.Table, engine config.DatabaseType) string {
 
 // dryRunRestore runs the preflight checks of a restore. The files have
 // already been opened and their format versions checked.
-func dryRunRestore(ctx context.Context, d dumper.Dumper, cfg *config.Config, rargs *restoreArgs, schemaStmts, roles, ownerRoles []string, portableSchema, portableData bool) error {
+func dryRunRestore(ctx context.Context, d dumper.Dumper, cfg *config.Config, rargs *restoreArgs, files *dumpFiles, schemaStmts, roles, ownerRoles []string, portableSchema, portableData bool) error {
 	pf, ok := d.(dumper.Preflighter)
 	if !ok {
 		return fmt.Errorf("--dry-run is not supported for %s", cfg.DatabaseType)
@@ -322,7 +326,13 @@ func dryRunRestore(ctx context.Context, d dumper.Dumper, cfg *config.Config, rar
 	failed := printChecks("", []dumper.Check{{Name: "login", Status: dumper.CheckOK,
 		Detail: fmt.Sprintf("connected to %s at %s:%d as %q", cfg.DatabaseType, cfg.Hostname, cfg.Port, cfg.Username)}})
 
-	plans, err := restorePlans(rargs, schemaStmts, portableSchema, portableData)
+	// They were checked as they were opened, before this point.
+	if n := files.encrypted(); n > 0 {
+		failed += printChecks("", []dumper.Check{{Name: "decrypt", Status: dumper.CheckOK,
+			Detail: fmt.Sprintf("%d encrypted file(s) open with key %s, and every chunk is authentic", n, rargs.Key.ID())}})
+	}
+
+	plans, err := restorePlans(rargs, files, schemaStmts, portableSchema, portableData)
 	if err != nil {
 		return err
 	}

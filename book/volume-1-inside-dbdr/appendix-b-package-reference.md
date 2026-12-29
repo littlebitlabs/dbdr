@@ -125,9 +125,14 @@ for {
 ## B.5 internal/compress
 
 ```go
-func Open(path string, c config.Compression) (io.WriteCloser, string, error)
+func Open(path string, c config.Compression, to ...*envelope.PublicKey) (io.WriteCloser, string, error)
     // gzip appends .gz, zip appends .zip and writes a single streamed
     // entry; the returned string is the path actually created
+func Create(path string, to ...*envelope.PublicKey) (io.WriteCloser, string, error)
+    // one output file; with keys it appends .enc and encrypts. Every
+    // file of a dump must be created through Open or Create
+func OpenSpool(archivePath string, to []*envelope.PublicKey) (*Spool, error)
+    // the native dump's spool file, sealed if there are keys
 func CreatePrivate(path string) (*os.File, error) // mode 0600 whatever the umask
 func EnsureExt(path, ext string) string
 func InsertSuffix(base, suffix string) string   // "a.sql","x" -> "a_x.sql"
@@ -137,6 +142,27 @@ func (c *Created) Add(path string)
 func (c *Created) Paths() []string
 func (c *Created) RemoveAll() error   // missing files are not an error
 ```
+
+## B.5a internal/envelope
+
+```go
+func LoadPublicKey(path string) (*PublicKey, error)
+func LoadPrivateKey(path string) (*PrivateKey, error) // the file must be private
+func (k *PublicKey) ID() string // SHA-256 of the SPKI DER form, in hex
+
+func NewWriter(w io.Writer, to []*PublicKey) (*Writer, error)
+    // encrypts to every key in to; Close seals the last chunk, and a
+    // container without it does not open
+func NewReader(name string, r io.ReaderAt, size int64, key *PrivateKey) (*Reader, error)
+func (r *Reader) Verify() error // authenticates every chunk
+func (r *Reader) ReadAt(p []byte, off int64) (int, error) // plain content, any position
+func IsContainer(start []byte) bool
+type Scratch struct { ... } // a temporary file sealed under a key only in memory
+```
+
+`restore`, `verify` and `decrypt` do not call `NewReader` themselves:
+`dumpFiles` (`cmd/dbdr/dumpfile.go`) opens every file of a dump, plain or
+encrypted, and calls `Verify` before it hands one out.
 
 ## B.6 cmd/dbdr
 

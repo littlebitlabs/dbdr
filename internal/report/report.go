@@ -14,8 +14,11 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"time"
+
+	"github.com/littlebitlabs/dbdr/internal/envelope"
 )
 
 // ManifestVersion is the version of the manifest's own layout.
@@ -98,6 +101,14 @@ type File struct {
 	SHA256 string `json:"sha256"`
 }
 
+// Encryption says how a dump's files are encrypted (issue #28).
+type Encryption struct {
+	Container int    `json:"container_version"`
+	Cipher    string `json:"cipher"`
+	// KeyIDs are the public keys; any one of the private keys decrypts.
+	KeyIDs []string `json:"key_ids"`
+}
+
 // Run is the record of one dump. A nil *Run records nothing, so code
 // that reports to it need not ask whether anyone is listening.
 type Run struct {
@@ -113,6 +124,15 @@ type Run struct {
 	Databases       []Database `json:"databases"`
 	Files           []File     `json:"files"`
 
+	// Encryption is set if the files are encrypted. File sizes and
+	// hashes are then those of the encrypted files.
+	Encryption *Encryption `json:"encryption,omitempty"`
+	// SealedChecksums is the tables' checksums, encrypted to the same
+	// keys. A checksum of a small table's content lets a reader test a
+	// guess at it, so an encrypted dump does not show them.
+	SealedChecksums []byte `json:"sealed_checksums,omitempty"`
+
+	to    []*envelope.PublicKey
 	paths []string // files as written, before they are hashed
 }
 
@@ -134,6 +154,73 @@ func (d *Database) table(name string) *Table {
 	}
 	d.Tables = append(d.Tables, Table{Name: name, RowsExact: true})
 	return &d.Tables[len(d.Tables)-1]
+}
+
+// EncryptedTo records that every file of the dump is encrypted to keys.
+// None records nothing.
+func (r *Run) EncryptedTo(keys []*envelope.PublicKey) {
+	if r == nil || len(keys) == 0 {
+		return
+	}
+	r.to = keys
+	r.Encryption = &Encryption{Container: envelope.Version, Cipher: envelope.Cipher}
+	for _, k := range keys {
+		if !slices.Contains(r.Encryption.KeyIDs, k.ID()) {
+			r.Encryption.KeyIDs = append(r.Encryption.KeyIDs, k.ID())
+		}
+	}
+}
+
+// sealChecksums moves the tables' checksums into SealedChecksums.
+func (r *Run) sealChecksums() error {
+	sums := map[string]map[string]string{}
+	for i := range r.Databases {
+		d := &r.Databases[i]
+		for j := range d.Tables {
+			t := &d.Tables[j]
+			if t.Checksum == "" {
+				continue
+			}
+			if sums[d.Name] == nil {
+				sums[d.Name] = map[string]string{}
+			}
+			sums[d.Name][t.Name] = t.Checksum
+			t.Checksum = ""
+		}
+	}
+	if len(sums) == 0 {
+		return nil
+	}
+	plain, err := json.Marshal(sums)
+	if err != nil {
+		return err
+	}
+	r.SealedChecksums, err = envelope.Seal(plain, r.to)
+	return err
+}
+
+// UnsealChecksums puts the sealed checksums back into the tables.
+func (r *Run) UnsealChecksums(key *envelope.PrivateKey) error {
+	if len(r.SealedChecksums) == 0 {
+		return nil
+	}
+	plain, err := envelope.Unseal("the manifest's sealed_checksums", r.SealedChecksums, key)
+	if err != nil {
+		return err
+	}
+	var sums map[string]map[string]string
+	if err := json.Unmarshal(plain, &sums); err != nil {
+		return fmt.Errorf("the manifest's sealed_checksums: %w", err)
+	}
+	for i := range r.Databases {
+		d := &r.Databases[i]
+		for j := range d.Tables {
+			if sum := sums[d.Name][d.Tables[j].Name]; sum != "" {
+				d.Tables[j].Checksum = sum
+			}
+		}
+	}
+	return nil
 }
 
 // StartDatabase records that database is part of the dump, also if it
@@ -244,6 +331,12 @@ func (r *Run) Finish(manifestPath string, finished time.Time) error {
 	for i := range r.Databases {
 		d := &r.Databases[i]
 		sort.Slice(d.Tables, func(a, b int) bool { return d.Tables[a].Name < d.Tables[b].Name })
+	}
+
+	if len(r.to) > 0 {
+		if err := r.sealChecksums(); err != nil {
+			return fmt.Errorf("manifest: %w", err)
+		}
 	}
 
 	data, err := json.MarshalIndent(r, "", "  ")

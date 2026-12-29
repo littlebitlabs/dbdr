@@ -176,7 +176,7 @@ func (d *Dumper) DumpPortableData(ctx context.Context, outputBase string, cfg *c
 		if group != nil {
 			return nil
 		}
-		wc, actualPath, err := compress.Open(outputBase, cfg.Compression)
+		wc, actualPath, err := compress.Open(outputBase, cfg.Compression, cfg.EncryptTo...)
 		if err != nil {
 			return fmt.Errorf("create %q: %w", outputBase, err)
 		}
@@ -210,7 +210,7 @@ func (d *Dumper) DumpPortableData(ctx context.Context, outputBase string, cfg *c
 		}
 
 		tablePath := compress.InsertSuffix(outputBase, e.Name)
-		wc, actualPath, err := compress.Open(tablePath, cfg.Compression)
+		wc, actualPath, err := compress.Open(tablePath, cfg.Compression, cfg.EncryptTo...)
 		if err != nil {
 			return written, fmt.Errorf("create %q: %w", tablePath, err)
 		}

@@ -6,10 +6,12 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/littlebitlabs/dbdr/internal/config"
 	"github.com/littlebitlabs/dbdr/internal/dumper"
+	"github.com/littlebitlabs/dbdr/internal/envelope"
 	"github.com/littlebitlabs/dbdr/internal/exitcode"
 	"github.com/littlebitlabs/dbdr/internal/report"
 )
@@ -34,6 +36,9 @@ type verifyArgs struct {
 	// Strict is --strict: a row count that differs from a count the
 	// manifest marks as not exact is a failure, not a note.
 	Strict bool
+	// Key is --decrypt-key: also check that it opens the dump's
+	// encrypted files and that every chunk of them is authentic.
+	Key *envelope.PrivateKey
 }
 
 // tableProfiler is the part of dumper.TableProfiler verify uses.
@@ -74,6 +79,14 @@ func runVerify(args []string) error {
 		fmt.Fprintf(out, "ok   %d file(s): present, size and SHA-256 as recorded\n", len(run.Files))
 	}
 	failures := len(problems)
+	if va.Key != nil {
+		if run.Encryption == nil {
+			return usageError(fmt.Errorf("verify: %s describes a dump that is not encrypted; leave --decrypt-key out", va.Manifest))
+		}
+		failures += verifyEncrypted(out, va, run)
+	} else if run.Encryption != nil {
+		fmt.Fprintf(out, "note encrypted to key %s; --decrypt-key also checks that a key opens the files\n", strings.Join(run.Encryption.KeyIDs, ", "))
+	}
 
 	if va.Username != "" {
 		n, err := verifyDatabase(out, va, run)
@@ -88,6 +101,29 @@ func runVerify(args []string) error {
 	}
 	fmt.Fprintln(out, "verified")
 	return nil
+}
+
+// verifyEncrypted opens every file of the dump with the key and
+// authenticates all of it, and unseals the manifest's checksums. It
+// returns the number of failures.
+func verifyEncrypted(out io.Writer, va *verifyArgs, run *report.Run) int {
+	failures := 0
+	files := newDumpFiles(va.Key)
+	defer files.close()
+	for _, f := range run.Files {
+		if _, err := files.get(filepath.Join(filepath.Dir(va.Manifest), filepath.FromSlash(f.Path))); err != nil {
+			failures++
+			fmt.Fprintf(out, "FAIL decrypt %v\n", err)
+		}
+	}
+	if err := run.UnsealChecksums(va.Key); err != nil {
+		failures++
+		fmt.Fprintf(out, "FAIL decrypt %v\n", err)
+	}
+	if failures == 0 {
+		fmt.Fprintf(out, "ok   %d file(s) open with key %s, and every chunk is authentic\n", len(run.Files), va.Key.ID())
+	}
+	return failures
 }
 
 func verifyDatabase(out io.Writer, va *verifyArgs, run *report.Run) (int, error) {
@@ -152,6 +188,9 @@ func targetDatabase(va *verifyArgs, name string) string {
 // dump was taken from: the two engines hash rows differently.
 func compareTables(ctx context.Context, w io.Writer, tp tableProfiler, cfg *config.Config, run *report.Run, va *verifyArgs, sameEngine bool) int {
 	failures := 0
+	if len(run.SealedChecksums) > 0 && va.Key == nil {
+		fmt.Fprintln(w, "note checksums not compared: the manifest of an encrypted dump holds them encrypted; give --decrypt-key")
+	}
 	for _, db := range run.Databases {
 		target := targetDatabase(va, db.Name)
 		for _, t := range db.Tables {
@@ -212,6 +251,7 @@ func parseVerifyArgs(args []string) (*verifyArgs, error) {
 	resultJSON := fs.String("result-json", "", "")
 	resolveTLS := config.RegisterTLSFlags(fs)
 	passwordFile := config.RegisterPasswordFileFlag(fs)
+	loadKey := config.RegisterDecryptKeyFlag(fs)
 
 	if len(args) == 0 {
 		fs.Usage()
@@ -248,6 +288,9 @@ func parseVerifyArgs(args []string) (*verifyArgs, error) {
 	if va.TLS, err = resolveTLS(); err != nil {
 		return nil, err
 	}
+	if va.Key, err = loadKey(); err != nil {
+		return nil, err
+	}
 	if va.Username == "" && (va.Database != "" || va.Strict || va.DatabaseType != "") {
 		return nil, fmt.Errorf("verify: --database, --engine and --strict apply when comparing with a database; name the server's login with --username")
 	}
@@ -274,6 +317,12 @@ checks that every table of the manifest is there with the recorded number of
 rows, and, if the dump was taken with --manifest-checksums, with the recorded
 checksum of its content.
 
+The files of an encrypted dump are checked as they are, so no key is needed.
+With --decrypt-key, verify also checks that this key opens each of them and
+that every part is authentic; run it now and then with the key you would
+restore with. The checksums of such a dump are encrypted in the manifest, and
+comparing them needs the key too.
+
 Exit status is 0 only if nothing differs, 7 if something does, 6 if the
 manifest cannot be read; the other codes are as for a dump (dbdr --help).
 
@@ -287,6 +336,8 @@ Flags:
   --strict                 Fail on a row count that differs from one the manifest
                            marks as not exact (ClickHouse native dumps: counted
                            before the table was read)
+  --decrypt-key            Private key (PEM, readable by its owner only) of an
+                           encrypted dump: check that it opens every file
   --result-json            Write one JSON result to this file ("-" for stdout; the
                            lines above then go to stderr)
   --tls                    verify-full (default) | require | disable

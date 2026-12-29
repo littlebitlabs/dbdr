@@ -7,7 +7,7 @@
 # compares row counts, sums and (same engine) a checksum on both sides.
 # See book Volume I, Chapter 8.
 #
-# Needs: bash, docker, go. Run from anywhere:
+# Needs: bash, docker, go, python3, openssl. Run from anywhere:
 #
 #   scripts/integration.sh            # run every case, remove containers
 #   scripts/integration.sh --keep     # leave the containers up afterwards
@@ -36,6 +36,7 @@
 #        pg-objects                                    (issue #23)
 #        pg-load-order                                 (issue #24)
 #        pg-row-security                               (bug 0019)
+#        ch-encrypt pg-encrypt                         (issue #28)
 #        pg-vector   (needs pgvector in the Postgres image; issue #32)
 #
 # Environment overrides:
@@ -80,7 +81,7 @@ CASES=()
 for arg in "$@"; do
   case "$arg" in
     --keep) KEEP=1 ;;
-    -h|--help) sed -n '2,57p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,58p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) CASES+=("$arg") ;;
   esac
 done
@@ -88,7 +89,7 @@ ALL_CASES=(ch-sql ch-native ch-portable-ch ch-portable-pg pg-native pg-portable-
   ch-native-memory ch-native-failed-read ch-null-key pg-null-key ch-native-faults
   ch-mv-history ch-restore-beside pg-restore-beside pg-partitions
   pg-generated pg-fk-cycle pg-password-file pg-left-out ch-writes-during-dump table-filter pg-snapshot manifest-verify exit-codes dry-run
-  pg-objects pg-load-order pg-row-security pg-vector)
+  pg-objects pg-load-order pg-row-security pg-vector ch-encrypt pg-encrypt)
 [ ${#CASES[@]} -eq 0 ] && CASES=("${ALL_CASES[@]}")
 for c in "${CASES[@]}"; do
   [[ " ${ALL_CASES[*]} " == *" $c "* ]] || { echo "unknown case: $c" >&2; exit 2; }
@@ -2000,6 +2001,204 @@ SQL
     verify_ -e=postgres -un=it_rls_dumper -pn="$PG_SRC" --tls=disable "$r/o.zip.manifest.json"
   verify_ -e=postgres -un=it_rls_owner -pn="$PG_SRC" --tls=disable "$r/o.zip.manifest.json"
   pg_done it_rls it_rls_dumper it_rls_owner
+}
+
+# Issue #28: files encrypted to a public key as they are written.
+#
+# enc_keys <dir> -- backup (EC P-256) and escrow (RSA), and a stranger's
+# key; the .pub files are all that a dump is given.
+enc_keys() {
+  rm -rf "$1"; mkdir -p "$1/pub"
+  (
+    umask 077
+    openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out "$1/backup.key"
+    openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:3072 -out "$1/escrow.key"
+    openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out "$1/stranger.key"
+  ) 2>/dev/null
+  local k
+  for k in backup escrow; do openssl pkey -in "$1/$k.key" -pubout -out "$1/pub/$k.pub"; done
+}
+
+# enc_freeze <dir> <command...> -- starts a dump into <dir>, a new
+# directory, and stops the process (SIGSTOP) once 4 MB are on disk.
+# FROZEN is then its process id. The command must be the program itself,
+# not a function, or the signal goes to a shell around it.
+enc_freeze() {
+  local dir="$1" kb; shift
+  rm -rf "$dir"; mkdir -p "$dir"
+  "$@" >"$dir.log" 2>&1 &
+  FROZEN=$!
+  while kill -0 "$FROZEN" 2>/dev/null; do
+    kb="$(du -sk "$dir" | cut -f1)"
+    if [ "$kb" -ge 4096 ]; then kill -STOP "$FROZEN"; return 0; fi
+  done
+  echo "FAIL: the dump ended before 4 MB were on disk:" >&2; tail -5 "$dir.log" >&2; return 1
+}
+enc_kill() { kill -KILL "$FROZEN"; wait "$FROZEN" 2>/dev/null || true; }
+
+# enc_plain <dir> -- the files under it, hidden ones too, that hold a
+# value of the marker column in the clear.
+enc_plain() { (cd "$1" && grep -rlaF 'PLAIN-MARKER' . || true) | sort | tr '\n' ' '; }
+
+# enc_no_plain <label> <dir> <dump command...> -- while the dump runs,
+# and after it is killed, no file holds a plain value. "-o" is added.
+# The same dump without --encrypt-to must be caught by the same look, or
+# the look proves nothing; ENC_ARGS holds what makes it encrypted.
+enc_no_plain() {
+  local label="$1" dir="$2" out="$3"; shift 3
+  enc_freeze "$dir" "$@" -o="$dir/$out"
+  local seen; seen="$(enc_plain "$dir")"; enc_kill
+  [ -n "$seen" ] || { echo "FAIL $label: the check does not see plain rows in a plain dump" >&2; return 1; }
+  enc_freeze "$dir" "$@" -o="$dir/$out" "${ENC_ARGS[@]}"
+  seen="$(enc_plain "$dir")"
+  local files; files="$(ls -A "$dir" | tr '\n' ' ')"
+  enc_kill
+  expect_eq "$label (plain rows on disk while it runs)" "" "$seen"
+  expect_eq "$label (plain rows on disk after kill -9)" "" "$(enc_plain "$dir")"
+  echo "ok   $label (no plain row in: $files-- running, or killed)"
+}
+
+# enc_refused <label> <schema> <data> <key dir> <restore command...> --
+# every way a restore must stop with nothing done. The caller checks the
+# destination afterwards.
+enc_refused() {
+  local label="$1" s="$2" d="$3" k="$4"; shift 4
+  local bad="$WORK/enc-bad"; rm -rf "$bad"; mkdir -p "$bad"
+  # The good schema comes with rows that were altered: it must not be
+  # applied either.
+  python3 - "$d" "$bad" "$(basename "$d")" <<'PY'
+import sys
+b = open(sys.argv[1], "rb").read()
+start = 12 + int.from_bytes(b[8:12], "big")
+size = 65536 + 28
+assert len(b) > start + 3 * size
+def w(name, data): open("%s/%s-%s" % (sys.argv[2], name, sys.argv[3]), "wb").write(data)
+flip = bytearray(b); flip[-100] ^= 1
+w("flipped", flip)
+w("cut", b[:-500])
+w("cutchunk", b[:start + 2 * size])
+w("swapped", b[:start] + b[start+size:start+2*size] + b[start:start+size] + b[start+2*size:])
+PY
+  rc_is "$label (no key)" 2 "--decrypt-key" "$@" -s="$s" -d="$d"
+  rc_is "$label (wrong key)" 6 "wrong key" "$@" -s="$s" -d="$d" --decrypt-key="$k/stranger.key"
+  rc_is "$label (a flipped byte)" 6 "not authentic" "$@" -s="$s" -d="$bad/flipped-$(basename "$d")" --decrypt-key="$k/backup.key"
+  rc_is "$label (cut short)" 6 "cut short" "$@" -s="$s" -d="$bad/cut-$(basename "$d")" --decrypt-key="$k/backup.key"
+  rc_is "$label (cut between two chunks)" 6 "cut short" "$@" -s="$s" -d="$bad/cutchunk-$(basename "$d")" --decrypt-key="$k/backup.key"
+  rc_is "$label (two chunks swapped)" 6 "not authentic" "$@" -s="$s" -d="$bad/swapped-$(basename "$d")" --decrypt-key="$k/backup.key"
+}
+
+case_ch-encrypt() {
+  local k="$WORK/enc-ch-keys" e="$WORK/enc-ch"
+  enc_keys "$k"; rm -rf "$e"; mkdir -p "$e"
+  ENC_ARGS=(--encrypt-to="$k/pub/backup.pub" --encrypt-to="$k/pub/escrow.pub")
+  local src=("$WORK/dbdr" -un=default -pn="$CH_SRC_TCP" --http-port="$CH_SRC_HTTP" --tls=disable)
+  local dst=("$WORK/dbdr" restore -un=default -pn="$CH_DST_TCP" --http-port="$CH_DST_HTTP" --tls=disable)
+
+  # SQL: restore does not load rows as SQL text; decrypt hands them on.
+  "${src[@]}" -db=shop --split-insert-size=10000 --compress=gzip -o="$e/shop.sql" "${ENC_ARGS[@]}"
+  "$WORK/dbdr" decrypt --decrypt-key="$k/backup.key" "$e/shop.sql.gz.enc" | gunzip | ch_multi $IT_NAME-ch-dst
+  compare "ch-encrypt (sql)" "$(ch_totals_full $IT_NAME-ch-src)" "$(ch_totals_full $IT_NAME-ch-dst)"
+  reset_destinations
+
+  "${src[@]}" -db=shop --only=data -fmt=native --fetch-batch-size=50000 --manifest-checksums \
+    --schema-output="$e/schema.sql" -o="$e/data.zip" "${ENC_ARGS[@]}"
+  expect_eq "ch-encrypt (files)" "data.zip.enc data.zip.manifest.json schema.sql.enc shop.sql.gz.enc shop.sql.manifest.json " "$(ls -A "$e" | tr '\n' ' ')"
+  enc_refused "ch-encrypt" "$e/schema.sql.enc" "$e/data.zip.enc" "$k" "${dst[@]}"
+  expect_eq "ch-encrypt (the refused restores created nothing)" "0" "$(ch_q $IT_NAME-ch-dst "SELECT count() FROM system.databases WHERE name = 'shop'")"
+  "${dst[@]}" -s="$e/schema.sql.enc" -d="$e/data.zip.enc" --decrypt-key="$k/escrow.key"
+  compare "ch-encrypt (native, the second key)" "$(ch_totals_full $IT_NAME-ch-src)" "$(ch_totals_full $IT_NAME-ch-dst)"
+
+  # The manifest needs no key for the files; its checksums do.
+  local v=(verify_ "$e/data.zip.manifest.json" -un=default -pn="$CH_DST_TCP" --tls=disable)
+  rc_is "ch-encrypt (verify, no key)" 0 "checksums not compared" "${v[@]}"
+  rc_is "ch-encrypt (verify, key)" 0 "checksum as recorded" "${v[@]}" --decrypt-key="$k/backup.key"
+  rc_is "ch-encrypt (verify, wrong key)" 7 "wrong key" "${v[@]}" --decrypt-key="$k/stranger.key"
+  if grep -q cityhash "$e/data.zip.manifest.json"; then echo "FAIL ch-encrypt: the manifest shows a checksum" >&2; return 1; fi
+  reset_destinations
+
+  # Portable, with the large tables in files of their own.
+  "${src[@]}" -db=shop --only=data -fmt=portable --fetch-batch-size=50000 --schema-output="$e/shop.dbschema" -o="$e/shop.dbdata" "${ENC_ARGS[@]}"
+  [ -f "$e/shop_orders.dbdata.enc" ] || { echo "FAIL ch-encrypt: no file for the large table" >&2; ls "$e" >&2; return 1; }
+  rc_is "ch-encrypt (dry run)" 0 "every chunk is authentic" "${dst[@]}" -s="$e/shop.dbschema.enc" -d="$e/shop.dbdata.enc" --decrypt-key="$k/backup.key" --dry-run
+  enc_refused "ch-encrypt, portable" "$e/shop.dbschema.enc" "$e/shop_orders.dbdata.enc" "$k" "${dst[@]}"
+  expect_eq "ch-encrypt (portable: the refused restores created nothing)" "0" "$(ch_q $IT_NAME-ch-dst "SELECT count() FROM system.databases WHERE name = 'shop'")"
+  "${dst[@]}" -s="$e/shop.dbschema.enc" -d="$e/shop.dbdata.enc" --decrypt-key="$k/backup.key"
+  compare "ch-encrypt (portable)" "$(ch_totals_portable $IT_NAME-ch-src)" "$(ch_totals_portable $IT_NAME-ch-dst)"
+
+  ch_fresh it_enc
+  ch_multi $IT_NAME-ch-src <<'SQL'
+CREATE TABLE it_enc.t (id UInt64, v String) ENGINE = MergeTree ORDER BY id;
+INSERT INTO it_enc.t SELECT number, concat('PLAIN-MARKER-', repeat(toString(cityHash64(number)), 12)) FROM numbers(600000);
+SQL
+  local w="$WORK/enc-ch-watch" one=(--fetch-batch-size=1000000)
+  enc_no_plain "ch-encrypt, native" "$w" t.zip "${src[@]}" -db=it_enc --only=data -fmt=native "${one[@]}"
+  enc_no_plain "ch-encrypt, portable" "$w" t.dbdata "${src[@]}" -db=it_enc --only=data -fmt=portable
+  enc_no_plain "ch-encrypt, sql" "$w" t.sql "${src[@]}" -db=it_enc
+
+  # A dump the server fails part-way leaves no file at all.
+  ch_multi $IT_NAME-ch-src <<SQL
+DROP USER IF EXISTS it_enc_limited;
+CREATE USER it_enc_limited IDENTIFIED BY '$PASSWORD' SETTINGS max_result_rows = 300000, result_overflow_mode = 'throw', max_block_size = 1000;
+GRANT SELECT ON it_enc.* TO it_enc_limited;
+GRANT SELECT ON system.* TO it_enc_limited;
+SQL
+  rm -rf "$w"; mkdir -p "$w"
+  expect_fail "ch-encrypt (the server fails part-way)" "TOO_MANY_ROWS_OR_BYTES" "$WORK/dbdr" -un=it_enc_limited -pn="$CH_SRC_TCP" \
+    --http-port="$CH_SRC_HTTP" --tls=disable -db=it_enc --only=data -fmt=native "${one[@]}" -o="$w/f.zip" "${ENC_ARGS[@]}"
+  expect_eq "ch-encrypt (a failed dump leaves no file)" "" "$(ls -A "$w")"
+  ch_multi $IT_NAME-ch-src <<<"DROP USER it_enc_limited; DROP DATABASE it_enc SYNC;"
+}
+
+case_pg-encrypt() {
+  local k="$WORK/enc-pg-keys" e="$WORK/enc-pg"
+  enc_keys "$k"; rm -rf "$e"; mkdir -p "$e"
+  ENC_ARGS=(--encrypt-to="$k/pub/backup.pub" --encrypt-to="$k/pub/escrow.pub")
+  local src=("$WORK/dbdr" -e=postgres -un=postgres -pn="$PG_SRC" --tls=disable)
+  local dst=("$WORK/dbdr" restore -e=postgres -un=postgres -pn="$PG_DST" --tls=disable)
+  local exists="SELECT count(*) FROM pg_database WHERE datname = 'shop'"
+
+  # On Postgres the sql format is the schema (dbdr writes no rows as SQL
+  # text there), and the rows go with it in the native format.
+  "${src[@]}" -db=shop --only=schema -o="$e/schema.sql" "${ENC_ARGS[@]}"
+  "${src[@]}" -db=shop --only=data -fmt=native --compress=zip --fetch-batch-size=50000 --manifest-checksums -o="$e/data.zip" "${ENC_ARGS[@]}"
+  enc_refused "pg-encrypt" "$e/schema.sql.enc" "$e/data.zip.enc" "$k" "${dst[@]}"
+  expect_eq "pg-encrypt (the refused restores created nothing)" "0" "$(pg_q $IT_NAME-pg-dst postgres "$exists")"
+  "${dst[@]}" -s="$e/schema.sql.enc" -d="$e/data.zip.enc" --decrypt-key="$k/escrow.key"
+  compare "pg-encrypt (sql schema and native rows, the second key)" "$(pg_totals_full $IT_NAME-pg-src)" "$(pg_totals_full $IT_NAME-pg-dst)"
+  rc_is "pg-encrypt (verify with the key)" 0 "checksum as recorded" verify_ "$e/data.zip.manifest.json" \
+    -un=postgres -pn="$PG_DST" --tls=disable --decrypt-key="$k/backup.key"
+  # psql reads the decrypted schema as it reads a plain one.
+  reset_destinations
+  "$WORK/dbdr" decrypt --decrypt-key="$k/backup.key" "$e/schema.sql.enc" > "$e/plain.sql"
+  "${src[@]}" -db=shop --only=schema -o="$e/direct.sql"
+  # The header has the time of the dump in it; the statements must match.
+  expect_eq "pg-encrypt (the decrypted schema is the schema)" "$(grep -v '^--' "$e/direct.sql" | cksum)" "$(grep -v '^--' "$e/plain.sql" | cksum)"
+
+  "${src[@]}" -db=shop --only=data -fmt=portable --fetch-batch-size=50000 --schema-output="$e/shop.dbschema" -o="$e/shop.dbdata" "${ENC_ARGS[@]}"
+  [ -f "$e/shop_orders.dbdata.enc" ] || { echo "FAIL pg-encrypt: no file for the large table" >&2; ls "$e" >&2; return 1; }
+  enc_refused "pg-encrypt, portable" "$e/shop.dbschema.enc" "$e/shop_orders.dbdata.enc" "$k" "${dst[@]}"
+  expect_eq "pg-encrypt (portable: the refused restores created nothing)" "0" "$(pg_q $IT_NAME-pg-dst postgres "$exists")"
+  "${dst[@]}" -s="$e/shop.dbschema.enc" -d="$e/shop.dbdata.enc" --decrypt-key="$k/backup.key"
+  compare "pg-encrypt (portable)" "$(pg_totals_portable $IT_NAME-pg-src)" "$(pg_totals_portable $IT_NAME-pg-dst)"
+
+  pg_fresh it_enc
+  pg_load $IT_NAME-pg-src it_enc <<'SQL'
+CREATE TABLE t (id int PRIMARY KEY, v text);
+INSERT INTO t SELECT g, 'PLAIN-MARKER-' || repeat(md5(g::text), 6) FROM generate_series(1, 400000) g;
+SQL
+  local w="$WORK/enc-pg-watch" one=(--fetch-batch-size=1000000)
+  enc_no_plain "pg-encrypt, native" "$w" t.zip "${src[@]}" -db=it_enc --only=data -fmt=native "${one[@]}"
+  enc_no_plain "pg-encrypt, portable" "$w" t.dbdata "${src[@]}" -db=it_enc --only=data -fmt=portable
+
+  # A connection lost part-way: the dump fails and leaves no file.
+  enc_freeze "$w" "${src[@]}" -db=it_enc --only=data -fmt=native "${one[@]}" -o="$w/f.zip" "${ENC_ARGS[@]}"
+  pg_q $IT_NAME-pg-src postgres "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = 'it_enc'" >/dev/null
+  kill -CONT "$FROZEN"
+  local rc=0; wait "$FROZEN" || rc=$?
+  [ "$rc" -ne 0 ] || { echo "FAIL pg-encrypt: the dump succeeded without its connection" >&2; return 1; }
+  expect_eq "pg-encrypt (a failed dump leaves no file)" "" "$(ls -A "$w")"
+  echo "ok   pg-encrypt (connection lost: exit $rc, no file left)"
+  pg_done it_enc
 }
 
 # ---------------------------------------------------------------- main

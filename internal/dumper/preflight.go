@@ -19,7 +19,8 @@ const (
 
 // Check is one finding of a --dry-run (issue #29).
 type Check struct {
-	// Name is the kind of check: login, version, grants, disk, empty.
+	// Name is the kind of check: login, version, grants, disk, empty,
+	// encrypt, decrypt.
 	Name   string `json:"name"`
 	Status string `json:"status"`
 	Detail string `json:"detail"`

@@ -28,7 +28,7 @@ CREATE TABLE shop.customers (id UInt32) ENGINE = MergeTree ORDER BY id;
 		t.Fatal(err)
 	}
 
-	f, err := readSQLFile(path, config.ClickHouse)
+	f, err := newDumpFiles(nil).readSQLFile(path, config.ClickHouse)
 	if err != nil {
 		t.Fatalf("readSQLFile: %v", err)
 	}
@@ -80,7 +80,7 @@ func TestNativeEntriesFromZip(t *testing.T) {
 	}
 	defer zr.Close()
 
-	entries := nativeEntriesFromZip(zr)
+	entries := nativeEntriesFromZip(&zr.Reader)
 
 	type pair struct{ db, table string }
 	var got []pair

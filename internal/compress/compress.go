@@ -16,19 +16,60 @@ import (
 	"time"
 
 	"github.com/littlebitlabs/dbdr/internal/config"
+	"github.com/littlebitlabs/dbdr/internal/envelope"
 )
+
+// Create creates the file at path, readable by its owner only. With
+// public keys in to, what is written to it is encrypted to them on its
+// way to the file, and the file's name gets envelope.Ext: at no time
+// does the file hold anything plain (issue #28). It returns the path of
+// the file it created.
+func Create(path string, to ...*envelope.PublicKey) (io.WriteCloser, string, error) {
+	if len(to) > 0 {
+		path = EnsureExt(path, envelope.Ext)
+	}
+	f, err := CreatePrivate(path)
+	if err != nil {
+		return nil, "", err
+	}
+	if len(to) == 0 {
+		return f, path, nil
+	}
+	w, err := envelope.NewWriter(f, to)
+	if err != nil {
+		_ = f.Close()
+		_ = os.Remove(path)
+		return nil, "", err
+	}
+	return &sealedFile{Writer: w, f: f}, path, nil
+}
+
+// sealedFile is an encrypted output file.
+type sealedFile struct {
+	*envelope.Writer
+	f *os.File
+}
+
+func (s *sealedFile) Close() error {
+	if err := s.Writer.Close(); err != nil {
+		_ = s.f.Close()
+		return fmt.Errorf("finalize encrypted file: %w", err)
+	}
+	return s.f.Close()
+}
 
 // Open creates the output file at path and, if compression is requested,
 // wraps it with a streaming compressor so data is compressed
 // incrementally as the caller writes it -- not buffered in full and
 // compressed as a separate pass afterward. It returns the writer to
 // write to and the actual on-disk path (which may differ from path if a
-// compression extension had to be appended).
-func Open(path string, compression config.Compression) (io.WriteCloser, string, error) {
+// compression extension had to be appended). With public keys in to, the
+// (compressed) output is encrypted to them; see Create.
+func Open(path string, compression config.Compression, to ...*envelope.PublicKey) (io.WriteCloser, string, error) {
 	switch compression {
 	case config.CompressionGzip:
 		path = EnsureExt(path, ".gz")
-		f, err := CreatePrivate(path)
+		f, path, err := Create(path, to...)
 		if err != nil {
 			return nil, "", err
 		}
@@ -36,11 +77,11 @@ func Open(path string, compression config.Compression) (io.WriteCloser, string, 
 
 	case config.CompressionZip:
 		path = EnsureExt(path, ".zip")
-		f, err := CreatePrivate(path)
+		entryName := strings.TrimSuffix(filepath.Base(path), ".zip")
+		f, path, err := Create(path, to...)
 		if err != nil {
 			return nil, "", err
 		}
-		entryName := strings.TrimSuffix(filepath.Base(path), ".zip")
 		zw := zip.NewWriter(f)
 		// A streamed entry (Method set, no pre-known size/CRC) makes
 		// zip.Writer emit a data descriptor after the entry instead of
@@ -60,11 +101,7 @@ func Open(path string, compression config.Compression) (io.WriteCloser, string, 
 		return &zipWriteCloser{zw: zw, f: f, entry: entryWriter}, path, nil
 
 	default:
-		f, err := CreatePrivate(path)
-		if err != nil {
-			return nil, "", err
-		}
-		return f, path, nil
+		return Create(path, to...)
 	}
 }
 
@@ -88,7 +125,7 @@ func InsertSuffix(base, suffix string) string {
 
 type gzipWriteCloser struct {
 	gz *gzip.Writer
-	f  *os.File
+	f  io.WriteCloser
 }
 
 func (g *gzipWriteCloser) Write(p []byte) (int, error) { return g.gz.Write(p) }
@@ -103,7 +140,7 @@ func (g *gzipWriteCloser) Close() error {
 
 type zipWriteCloser struct {
 	zw    *zip.Writer
-	f     *os.File
+	f     io.WriteCloser
 	entry io.Writer
 }
 

@@ -37,6 +37,10 @@ jobs:
         run: go vet ./...
       - name: go test
         run: go test -race ./...
+      # Go refuses every algorithm FIPS 140 does not approve in this mode,
+      # so the encryption of dump files stays within them (issue #28).
+      - name: go test, FIPS 140 algorithms only (internal/envelope)
+        run: GODEBUG=fips140=only go test -count=1 ./internal/envelope
       - name: go build
         run: go build ./...
 

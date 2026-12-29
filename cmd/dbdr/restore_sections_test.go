@@ -12,7 +12,7 @@ import (
 	"github.com/littlebitlabs/dbdr/internal/exitcode"
 )
 
-func zipWith(t *testing.T, entries map[string]string) *zip.ReadCloser {
+func zipWith(t *testing.T, entries map[string]string) *zip.Reader {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "a.zip")
 	f, err := os.Create(path)
@@ -40,7 +40,7 @@ func zipWith(t *testing.T, entries map[string]string) *zip.ReadCloser {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { zr.Close() })
-	return zr
+	return &zr.Reader
 }
 
 func TestNativeColumnsFromZip(t *testing.T) {
