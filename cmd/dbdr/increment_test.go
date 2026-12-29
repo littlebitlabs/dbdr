@@ -110,12 +110,16 @@ func TestStartRecord(t *testing.T) {
 	}
 
 	key := filepath.Join(dir, "key")
-	for content, ok := range map[string]bool{"short": false, strings.Repeat("0a", 32) + "\n": true} {
-		if err := os.WriteFile(key, []byte(content), 0o600); err != nil {
+	// In this order: the cases below use the good key.
+	for _, tc := range []struct {
+		content string
+		ok      bool
+	}{{"short", false}, {strings.Repeat("0a", 32) + "\n", true}} {
+		if err := os.WriteFile(key, []byte(tc.content), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := loadFingerprintKey(key); (err == nil) != ok {
-			t.Errorf("a key of %d characters: %v", len(content), err)
+		if _, err := loadFingerprintKey(key); (err == nil) != tc.ok {
+			t.Errorf("a key of %d characters: %v", len(tc.content), err)
 		}
 	}
 	c = cfg()

@@ -1550,7 +1550,7 @@ server, the whole restored database: an increment's manifest has the rows
 and checksums of every table, also of those it does not hold. `--base`
 does not go with `--rebuild-mv-data`: a view would count replaced rows
 twice. It works with `--resume`, `--encrypt-to` and `s3://`. Every archive made by
-v0.20.1 or later can be a base; older versions refuse to load an increment.
+v0.20.2 or later can be a base; older versions refuse to load an increment.
 
 The design is in [`docs/design/0035-incremental.md`](docs/design/0035-incremental.md).
 
