@@ -710,7 +710,13 @@ func matchColumns(there []string, cols []schema.Column) ([]int, error) {
 
 // LoadPortableData reads the neutral binary row format and bulk-loads it
 // via clickhouse-go's native-protocol batch insert (not SQL text).
-func (d *Dumper) LoadPortableData(ctx context.Context, cfg *config.Config, r io.Reader) error {
+func (d *Dumper) LoadPortableData(ctx context.Context, cfg *config.Config, r io.Reader) (err error) {
+	sending := "" // the table that rows are on their way to
+	defer func() {
+		if sending != "" && isRetryableErr(err) {
+			err = fmt.Errorf("%w; the connection was lost, so table %s may hold part of this load", err, sending)
+		}
+	}()
 	if d.conn == nil {
 		return fmt.Errorf("clickhouse: not connected")
 	}
@@ -759,6 +765,7 @@ func (d *Dumper) LoadPortableData(ctx context.Context, cfg *config.Config, r io.
 		if err != nil {
 			return fmt.Errorf("clickhouse: prepare batch for %s: %w", name, err)
 		}
+		sending = name
 		// from[i] is the place in the file of the batch's column i.
 		from := make([]int, len(cols))
 		for i := range cols {
@@ -831,6 +838,7 @@ func (d *Dumper) LoadPortableData(ctx context.Context, cfg *config.Config, r io.
 		if err := batch.Send(); err != nil {
 			return fmt.Errorf("clickhouse: send batch for %s: %w", name, err)
 		}
+		sending = ""
 		fmt.Fprintf(safe.Stderr, "  %s.%s: %d row(s)\n", cfg.Database, name, rowCount)
 		for _, c := range columns {
 			c.warn()

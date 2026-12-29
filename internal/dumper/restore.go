@@ -17,12 +17,36 @@ type TableRef struct {
 
 // RowChecker is implemented by a backend that can tell whether a
 // destination table already holds rows. `dbdr restore` asks before it
-// loads a native archive: loading into a table that is not empty adds to
+// loads data: loading into a table that is not empty adds to
 // it, and doing so by accident doubles the data without any error
 // (bug 0015).
 type RowChecker interface {
 	// HasRows reports whether database.table holds at least one row.
+	// The error is a *NotReadable if the login may not look.
 	HasRows(ctx context.Context, cfg *config.Config, database, table string) (bool, error)
+	// Writing says which of tables something else is writing to, or is about
+	// to empty, a sentence for each: rows that are not committed do not count
+	// for HasRows, and are there a moment later (bug 0034). It is asked first,
+	// because the look at a table can wait for what it finds. A table that
+	// does not exist is passed over.
+	Writing(ctx context.Context, cfg *config.Config, tables []TableRef) ([]string, error)
+}
+
+// NotReadable is the error of a login that may not read a table.
+type NotReadable struct {
+	Grant string // the statement that would let it
+	Err   error
+}
+
+func (e *NotReadable) Error() string { return e.Err.Error() }
+func (e *NotReadable) Unwrap() error { return e.Err }
+
+// SessionEnder is implemented by a backend whose server can keep the session
+// of a client that is gone, with its locks (PostgreSQL).
+type SessionEnder interface {
+	// EndSessions ends the sessions of a run, by its Config.SessionName, and
+	// waits until they are gone.
+	EndSessions(ctx context.Context, name string) error
 }
 
 // LoadGuard is implemented by a backend that has to prepare the

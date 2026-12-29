@@ -6,14 +6,16 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/littlebitlabs/dbdr/internal/config"
+	"github.com/littlebitlabs/dbdr/internal/exitcode"
 )
 
 // EmptyTable removes what an interrupted load left in a table, for the
-// load to be repeated. It waits for that load's own transaction, if the
-// server has not given it up yet.
+// load to be repeated. That load's session has to be over (see sessions.go). If
+// it was not found, this waits for its transaction, for as long as lockWait.
 //
 // ONLY: the rows of a table that inherits from this one are a load of
 // their own, and may be complete. A partitioned table has no rows of its
@@ -34,13 +36,10 @@ func (d *Dumper) EmptyTable(ctx context.Context, cfg *config.Config, database, t
 		return err
 	}
 	if marked {
-		if err := inTransaction(ctx, conn, func() error {
+		return emptied(ctx, conn, target, func() error {
 			_, err := removeRows(ctx, conn, schema, name, condition)
 			return err
-		}); err != nil {
-			return fmt.Errorf("empty %s: %w", target, err)
-		}
-		return nil
+		})
 	}
 	var relkind string
 	if err := conn.QueryRow(ctx, `SELECT c.relkind::text FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
@@ -51,10 +50,28 @@ func (d *Dumper) EmptyTable(ctx context.Context, cfg *config.Config, database, t
 	if relkind == "p" {
 		only = ""
 	}
-	if _, err := conn.Exec(ctx, "TRUNCATE TABLE "+only+target); err != nil {
-		return fmt.Errorf("empty %s: %w", target, err)
+	return emptied(ctx, conn, target, func() error {
+		_, err := conn.Exec(ctx, "TRUNCATE TABLE "+only+target)
+		return err
+	})
+}
+
+// emptied runs do, which empties target, in a transaction that does not wait
+// for a lock for ever.
+func emptied(ctx context.Context, conn *pgx.Conn, target string, do func() error) error {
+	err := inTransaction(ctx, conn, func() error {
+		if err := limitLockWait(ctx, conn); err != nil {
+			return err
+		}
+		return do()
+	})
+	if err == nil {
+		return nil
 	}
-	return nil
+	if why := explainLockWait(ctx, conn, err, target); why != err {
+		return exitcode.Wrap(exitcode.Refused, fmt.Errorf("empty %s: %w", target, why))
+	}
+	return fmt.Errorf("empty %s: %w", target, err)
 }
 
 // AlreadyExists reports whether err is the server's refusal to create an

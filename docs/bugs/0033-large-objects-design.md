@@ -412,7 +412,8 @@ Where this differs from what is above, this holds.
   cut keeps the transaction open, and the next attempt waited for it for ever.
   The session has a random `application_name`, which is on record before it takes
   a lock. That is safer than its process ID, which another session can get, also
-  behind a connection pooler. The table load has nothing like it.
+  behind a connection pooler. Since bug 34 every session of a restore has such
+  a name, `dbdr-...`, from its start, and large objects have none of their own.
 - **The check of the roles (change 1)** tests `SET` only for owners of large
   objects. For the schema file it is `MEMBER`, as in v0.24.1: `ALTER ... OWNER TO`
   the owner that an object already has needs no `SET`.

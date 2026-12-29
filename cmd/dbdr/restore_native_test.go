@@ -53,6 +53,7 @@ func resetFake(t *testing.T) {
 	t.Setenv("DBDR_PASSWORD", "x")
 	lastFake = nil
 	fakeNonEmpty, fakeLoadErr, fakeLoadFailTable, fakeAfterErr = nil, nil, "", nil
+	fakeUnreadable, fakeWriting = nil, nil
 	t.Cleanup(func() { fakeNonEmpty, fakeLoadErr, fakeLoadFailTable, fakeAfterErr = nil, nil, "", nil })
 }
 
@@ -336,7 +337,7 @@ func TestRestore_PortableLoadIsGuarded(t *testing.T) {
 	if err := runRestore(args); err != nil {
 		t.Fatal(err)
 	}
-	if want := []string{"before", "load portable", "after"}; !reflect.DeepEqual(lastFake.events, want) {
+	if want := []string{"check shop.a", "check shop.b", "before", "load portable", "after"}; !reflect.DeepEqual(lastFake.events, want) {
 		t.Errorf("events %v, want %v", lastFake.events, want)
 	}
 	if want := []dumper.TableRef{{Database: "shop", Table: "a"}, {Database: "shop", Table: "b"}}; !reflect.DeepEqual(lastFake.guardTables, want) || !lastFake.portable {
@@ -348,7 +349,7 @@ func TestRestore_PortableLoadIsGuarded(t *testing.T) {
 	if err := runRestore(args); err == nil || !strings.Contains(err.Error(), "disk full") {
 		t.Errorf("got %v, want the load error", err)
 	}
-	if want := []string{"before", "load portable", "after"}; !reflect.DeepEqual(lastFake.events, want) {
+	if want := []string{"check shop.a", "check shop.b", "before", "load portable", "after"}; !reflect.DeepEqual(lastFake.events, want) {
 		t.Errorf("a failed load: events %v, want %v", lastFake.events, want)
 	}
 

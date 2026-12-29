@@ -169,6 +169,11 @@ type Config struct {
 	// ViewsFire is for a restore: the archive was made with
 	// --rebuild-mv-data, and materialized views stay on during the load.
 	ViewsFire bool
+	// SessionName is for a restore: what its sessions are called on a server
+	// that has names for them (PostgreSQL), with a number after it. It is new
+	// for each run.
+	SessionName string
+
 	// RenamedFrom is for a restore: the database that the archive was made
 	// of, if --database gives its tables to another one.
 	RenamedFrom string

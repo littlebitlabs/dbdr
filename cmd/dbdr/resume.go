@@ -242,6 +242,19 @@ func resumeRestore(ctx context.Context, d dumper.Dumper, cfg *config.Config, rar
 	if r.Continues() {
 		fmt.Fprintf(safe.Stderr, "resuming the restore: %d table(s) are loaded\n", r.FinishedTables())
 	}
+	if se, ok := d.(dumper.SessionEnder); ok {
+		// First the sessions of the runs that ended, then the name of this one's.
+		if r.Continues() {
+			for _, name := range r.Sessions() {
+				if err := se.EndSessions(ctx, name); err != nil {
+					return err
+				}
+			}
+		}
+		if err := r.AddSession(cfg.SessionName); err != nil {
+			return err
+		}
+	}
 	r.Expect = expectedRows(rargs)
 	cfg.Loaded = r
 	cfg.BeforeTable = func(ctx context.Context, table string) (bool, error) {

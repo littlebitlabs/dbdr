@@ -16,10 +16,13 @@
 //	            COPY FROM STDIN.
 //	drop-commit The same for the first COMMIT that a client sends on its own,
 //	            after a statement that has created a large object.
-//	cut-client  The first connection that writes to a large object, once -after
-//	            bytes have been passed on since: the client's side is closed,
-//	            and the server's stays open, as when a line is cut. The
-//	            server's session goes on waiting for the rest.
+//	cut-client  The first connection that has passed on -after bytes since a
+//	            request with the text -on: the client's side is closed, and the
+//	            server's stays open, as when a line is cut. The server's session
+//	            goes on waiting for the rest. -on is lo_put (writes to a large
+//	            object) if it is not given, and copy-done is the end of the
+//	            rows of a COPY. A client that goes away without a word, on any
+//	            connection, leaves the server's side open too.
 //	cut-mid     The first connection that carries an INSERT: both sides are
 //	            closed once -after request bytes have been passed on. The
 //	            server has stored part of the rows.
@@ -27,6 +30,9 @@
 //	            HTTP/1.0, as a reverse proxy with default settings does.
 //	            The server then cannot use chunked encoding, so a response
 //	            that fails part-way ends like a complete one.
+//
+// With -rename, the name that dbdr gives a PostgreSQL session is changed on the
+// way, as a connection pooler may do.
 //
 // Every other connection passes through untouched. Each fault is logged
 // to standard error.
@@ -48,7 +54,9 @@ func main() {
 	listen := flag.Int("listen", 0, "port to listen on (127.0.0.1)")
 	upstream := flag.Int("upstream", 0, "port to forward to (127.0.0.1)")
 	mode := flag.String("mode", "", "drop-reply | drop-copy | drop-commit | cut-client | cut-mid | http10")
-	after := flag.Int64("after", 0, "cut-mid: request bytes to pass on before cutting")
+	after := flag.Int64("after", 0, "cut-mid, cut-client: request bytes to pass on before cutting")
+	on := flag.String("on", "lo_put", "cut-client: the text, in lower case, that the bytes are counted from")
+	rename := flag.Bool("rename", false, "change the names of dbdr's PostgreSQL sessions")
 	flag.Parse()
 
 	switch *mode {
@@ -73,7 +81,7 @@ func main() {
 	}
 	log.Printf("faultproxy: 127.0.0.1:%d -> 127.0.0.1:%d, mode %s", *listen, *upstream, *mode)
 
-	p := &proxy{upstream: fmt.Sprintf("127.0.0.1:%d", *upstream), mode: *mode, after: *after}
+	p := &proxy{upstream: fmt.Sprintf("127.0.0.1:%d", *upstream), mode: *mode, after: *after, on: *on, rename: *rename}
 	for {
 		c, err := ln.Accept()
 		if err != nil {
@@ -87,6 +95,8 @@ type proxy struct {
 	upstream string
 	mode     string
 	after    int64
+	on       string
+	rename   bool
 
 	created atomic.Bool // drop-commit: a large object was created
 
@@ -109,7 +119,11 @@ func (p *proxy) claim(chunk []byte) bool {
 		}
 		return p.created.Load() && bytes.Contains(chunk, []byte("COMMIT\x00")) && p.spend()
 	case "cut-client":
-		return bytes.Contains(chunk, []byte("lo_put")) && p.spend()
+		// Spent when it is cut: other requests can have the text too.
+		if p.on == "copy-done" {
+			return bytes.HasSuffix(chunk, []byte{'c', 0, 0, 0, 4})
+		}
+		return bytes.Contains(bytes.ToLower(chunk), []byte(p.on))
 	case "drop-reply", "cut-mid":
 	default:
 		return false
@@ -118,7 +132,8 @@ func (p *proxy) claim(chunk []byte) bool {
 	if len(head) > 600 {
 		head = head[:600]
 	}
-	if !bytes.HasPrefix(head, []byte("POST ")) || !bytes.Contains(head, []byte("INSERT")) {
+	// In the address, that is: a question about INSERTs has it in its body.
+	if !bytes.HasPrefix(head, []byte("POST ")) || !bytes.Contains(head, []byte("query=INSERT")) {
 		return false
 	}
 	return p.spend()
@@ -153,6 +168,9 @@ func (p *proxy) handle(client net.Conn) {
 	if p.mode == "cut-client" && len(first) == 16 && binary.BigEndian.Uint32(first[4:]) == 80877102 {
 		return // a cancel request would not get through a line that was cut
 	}
+	if p.rename {
+		first = bytes.Replace(first, []byte("application_name\x00dbdr"), []byte("application_name\x00pool"), 1)
+	}
 	if p.mode == "http10" {
 		first = bytes.Replace(first, []byte(" HTTP/1.1\r\n"), []byte(" HTTP/1.0\r\n"), 1)
 	}
@@ -176,12 +194,12 @@ func (p *proxy) handle(client net.Conn) {
 			}
 			if faulty.Load() && (p.mode == "cut-mid" || p.mode == "cut-client") {
 				sent += int64(len(chunk))
-				if sent >= p.after && p.mode == "cut-client" {
+				if sent >= p.after && p.mode == "cut-client" && p.spend() {
 					log.Printf("faultproxy: cut the client off after %d request bytes", sent)
 					client.Close()
 					select {} // the server's side stays open
 				}
-				if sent >= p.after {
+				if sent >= p.after && p.mode == "cut-mid" {
 					log.Printf("faultproxy: cut the connection after %d request bytes", sent)
 					client.Close()
 					server.Close()
@@ -190,6 +208,9 @@ func (p *proxy) handle(client net.Conn) {
 			}
 			n, err := client.Read(buf)
 			if err != nil {
+				if p.mode == "cut-client" {
+					select {}
+				}
 				if tcp, ok := server.(*net.TCPConn); ok {
 					_ = tcp.CloseWrite()
 				}

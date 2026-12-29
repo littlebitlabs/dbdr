@@ -54,6 +54,7 @@ import (
 
 	"github.com/littlebitlabs/dbdr/internal/compress"
 	"github.com/littlebitlabs/dbdr/internal/config"
+	"github.com/littlebitlabs/dbdr/internal/dumper"
 	"github.com/littlebitlabs/dbdr/internal/increment"
 	"github.com/littlebitlabs/dbdr/internal/report"
 	"github.com/littlebitlabs/dbdr/internal/resume"
@@ -706,9 +707,11 @@ func (d *Dumper) HasRows(ctx context.Context, cfg *config.Config, database, tabl
 		return false, err
 	}
 	if marked {
-		return hasRows(ctx, conn, rowsWhere(schema, name, condition))
+		has, err := hasRows(ctx, conn, rowsWhere(schema, name, condition))
+		return has, d.notReadable(quoteIdent(schema)+"."+quoteIdent(name), err)
 	}
-	return hasRows(ctx, conn, quoteIdent(schema)+"."+quoteIdent(name))
+	has, err := hasRows(ctx, conn, quoteIdent(schema)+"."+quoteIdent(name))
+	return has, d.notReadable(quoteIdent(schema)+"."+quoteIdent(name), err)
 }
 
 func hasRows(ctx context.Context, conn *pgx.Conn, target string) (bool, error) {
@@ -738,7 +741,8 @@ func retryableLoadError(err error, connClosed bool) bool {
 // has its reply, the rows are there and dbdr cannot know. So a COPY is
 // repeated only after a lost connection, only if the table was empty
 // before the load, and only after the table has been emptied again
-// (bug 0010). Every other failure ends the load.
+// (bug 0010). The session of the failed attempt is ended before that, or what
+// it did would not be final (bug 0034). Every other failure ends the load.
 func (d *Dumper) RestoreNative(ctx context.Context, cfg *config.Config, database, table string, open func() (io.ReadCloser, error)) error {
 	conn, err := d.ensureDB(ctx, database)
 	if err != nil {
@@ -763,6 +767,9 @@ func (d *Dumper) RestoreNative(ctx context.Context, cfg *config.Config, database
 	}
 
 	hadRows, err := d.HasRows(ctx, cfg, database, table)
+	if nr := (*dumper.NotReadable)(nil); errors.As(err, &nr) {
+		hadRows, err = true, nil // --append: it may, so the load is not repeated
+	}
 	if err != nil {
 		return fmt.Errorf("load %s: check for existing rows: %w", target, err)
 	}
@@ -803,26 +810,21 @@ func (d *Dumper) RestoreNative(ctx context.Context, cfg *config.Config, database
 		}
 		time.Sleep(backoff)
 
+		lost := nameOf(conn)
 		newConn, cerr := d.ensureDB(ctx, database)
 		if cerr != nil {
 			return fail(fmt.Sprintf("not retried, because reconnecting failed (%v); %s", cerr, unknown))
 		}
 		conn = newConn
-		if terr := d.emptyAgain(ctx, conn, cfg, database, table, schema, name); terr != nil {
+		terr := endSessions(ctx, conn, lost)
+		if terr == nil {
+			terr = d.EmptyTable(ctx, cfg, database, table)
+		}
+		if terr != nil {
 			return fail(fmt.Sprintf("not retried, because the table could not be emptied first (%v); %s", terr, unknown))
 		}
 		fmt.Fprintf(safe.Stderr, "\n  retrying %s (attempt %d/%d) after: %v; table emptied...", target, attempt+1, maxAttempts, err)
 	}
-}
-
-// emptyAgain empties a table that was empty before a load of it whose end is
-// not known.
-func (d *Dumper) emptyAgain(ctx context.Context, conn *pgx.Conn, cfg *config.Config, database, table, schema, name string) error {
-	if _, ok := cfg.ExtensionCondition(database, table); ok {
-		return d.EmptyTable(ctx, cfg, database, table)
-	}
-	_, err := conn.Exec(ctx, "TRUNCATE TABLE "+quoteIdent(schema)+"."+quoteIdent(name))
-	return err
 }
 
 func copyFromOpen(ctx context.Context, conn *pgx.Conn, query string, open func() (io.ReadCloser, error)) error {

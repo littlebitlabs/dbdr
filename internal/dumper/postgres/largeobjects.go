@@ -2,9 +2,7 @@ package postgres
 
 import (
 	"context"
-	"crypto/rand"
 	"encoding/binary"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -641,44 +639,12 @@ func largeGone(database string) error {
 	return exitcode.Wrap(exitcode.Refused, fmt.Errorf("large objects that this restore had loaded into %s are no longer there: something else removed them. Create the database anew, delete the --resume file and restore from the beginning", database))
 }
 
-// endLargeSession ends the session of an earlier attempt, if the server still
-// has it. When a line is cut the server does not notice, and goes on waiting
-// with an open transaction; one that creates the same objects would wait for
-// that for as long. A login may end its own sessions.
-func endLargeSession(ctx context.Context, conn *pgx.Conn, name string) error {
-	if name == "" {
-		return nil
-	}
-	for wait := 0; ; wait++ {
-		var left int
-		if err := conn.QueryRow(ctx, `SELECT count(pg_catalog.pg_terminate_backend(pid)) FROM pg_catalog.pg_stat_activity
-			WHERE application_name = $1 AND usename = session_user AND pid <> pg_catalog.pg_backend_pid()`, name).Scan(&left); err != nil {
-			return fmt.Errorf("end the session of an earlier attempt: %w", err)
-		}
-		if left == 0 {
-			return nil
-		}
-		if wait == 120 {
-			return fmt.Errorf("the session of an earlier attempt to load large objects, %q in pg_stat_activity, does not end; end it, or wait, and run this again", name)
-		}
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(500 * time.Millisecond):
-		}
-	}
-}
-
-// settleLarge finds out what became of an earlier attempt: it ends its session
-// and looks whether the transaction is committed whose COMMIT was sent, or
-// about to be. The server's record of transactions cannot tell. After a crash
-// it can give an ID again that it had not written down, to anybody. So the
-// objects must be there, and be that transaction's.
+// settleLarge finds out what became of an earlier attempt, whose session is over:
+// whether the transaction is committed whose COMMIT was sent, or about to be. The
+// server's record of transactions cannot tell. After a crash it can give an ID
+// again that it had not written down, to anybody. So the objects must be there,
+// and be that transaction's.
 func settleLarge(ctx context.Context, conn *pgx.Conn, database string, s *resume.LargeLoad, list dumper.Opener) error {
-	if err := endLargeSession(ctx, conn, s.Session); err != nil {
-		return err
-	}
-	s.Session = ""
 	if s.TxID == 0 {
 		return nil
 	}
@@ -767,15 +733,23 @@ func landed(want, there, ours int64) int {
 // transaction that was committed.
 func (d *Dumper) LoadLargeObjects(ctx context.Context, cfg *config.Config, database string, list, data dumper.Opener) error {
 	state := cfg.Loaded.LargeObjects(database)
+	lost := "" // the session of the attempt before
 	for attempt := 1; ; attempt++ {
 		before := state.Last
 		conn, err := d.ensureDB(ctx, database)
 		if err == nil {
-			if err = settleLarge(ctx, conn, database, &state, list); err == nil {
+			if err = endSessions(ctx, conn, lost); err == nil {
+				lost = nameOf(conn)
+				err = settleLarge(ctx, conn, database, &state, list)
+			}
+			if err == nil {
 				err = loadLarge(ctx, conn, cfg, database, &state, list, data)
 			}
 			if err != nil && !conn.IsClosed() {
 				_, _ = conn.Exec(context.WithoutCancel(ctx), "ROLLBACK")
+				// A session that has created an object keeps no lock on the
+				// first of them, one that has written to it does on the second.
+				err = explainLockWait(context.WithoutCancel(ctx), conn, err, `"pg_catalog"."pg_largeobject_metadata"`, `"pg_catalog"."pg_largeobject"`)
 			}
 		}
 		if state.TxID == 0 {
@@ -784,7 +758,6 @@ func (d *Dumper) LoadLargeObjects(ctx context.Context, cfg *config.Config, datab
 			}
 		}
 		if err == nil {
-			_, _ = conn.Exec(ctx, "RESET application_name")
 			return nil
 		}
 		if state.Last > before {
@@ -830,19 +803,6 @@ type largeLoader struct {
 
 func loadLarge(ctx context.Context, conn *pgx.Conn, cfg *config.Config, database string, state *resume.LargeLoad, list, data dumper.Opener) error {
 	l := &largeLoader{ctx: ctx, conn: conn, cfg: cfg, database: database, state: state, send: &pgconn.Batch{}, sum: largeobject.NewSum()}
-	// So that this session can be found and ended if the line to it is cut.
-	// It is on record before the session takes any lock.
-	name := make([]byte, 8)
-	if _, err := rand.Read(name); err != nil {
-		return err
-	}
-	state.Session = "dbdr large objects " + hex.EncodeToString(name)
-	if err := cfg.Loaded.SetLargeObjects(database, *state); err != nil {
-		return err
-	}
-	if _, err := conn.Exec(ctx, "SELECT pg_catalog.set_config('application_name', $1, false)", state.Session); err != nil {
-		return err
-	}
 	var err error
 	if l.defaults, err = largeDefaults(ctx, conn); err != nil {
 		return err
@@ -868,11 +828,7 @@ func loadLarge(ctx context.Context, conn *pgx.Conn, cfg *config.Config, database
 	if err := l.sameArchive(); err != nil {
 		return err
 	}
-	if err := l.commit(); err != nil {
-		return err
-	}
-	state.Session = ""
-	return nil
+	return l.commit()
 }
 
 // errServer marks what is not the archive's fault.
@@ -975,6 +931,8 @@ func (l *largeLoader) Begin(o *largeobject.Object) error {
 	if !l.open {
 		l.sql("BEGIN")
 		l.sql("SET LOCAL statement_timeout = 0")
+		// Another session that is creating an object of the same number.
+		l.sql(limitLockWaitSQL)
 		l.open, l.role = true, ""
 	}
 	// The object is made by its owner. ALTER ... OWNER TO after it would take
@@ -1116,7 +1074,7 @@ func (l *largeLoader) commit() error {
 	if tag := res.CommandTag.String(); tag != "COMMIT" {
 		return errServer{fmt.Errorf("the server answered %s to a COMMIT", tag)}
 	}
-	*l.state = resume.LargeLoad{Last: last, Digest: digest, Session: l.state.Session}
+	*l.state = resume.LargeLoad{Last: last, Digest: digest}
 	l.open, l.batch = false, largeBatch{}
 	return nil
 }

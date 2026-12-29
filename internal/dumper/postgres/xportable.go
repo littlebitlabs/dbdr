@@ -588,6 +588,9 @@ func (d *Dumper) LoadPortableData(ctx context.Context, cfg *config.Config, r io.
 			if readErr != nil {
 				return fmt.Errorf("postgres: load %s: %w", name, readErr)
 			}
+			if retryableLoadError(err, conn.IsClosed()) {
+				return fmt.Errorf("postgres: load %s: %w; the connection was lost, so the table may or may not hold this load", name, err)
+			}
 			return fmt.Errorf("postgres: load %s: %w", name, err)
 		}
 		fmt.Fprintf(safe.Stderr, "  %s: %d row(s)\n", name, rowCount)

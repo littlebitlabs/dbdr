@@ -141,6 +141,9 @@ func (l *nativeLoader) hasRows(ctx context.Context, database, table string) (boo
 	if serverCode(err) == noFile {
 		return false, nil
 	}
+	if denied(err) {
+		return false, &dumper.NotReadable{Grant: fmt.Sprintf("GRANT SELECT ON %s TO %s", l.tableName(database, table), quoteIdent(l.cfg.Username)), Err: err}
+	}
 	if err != nil {
 		return false, err
 	}
@@ -199,6 +202,9 @@ func (l *nativeLoader) load(ctx context.Context, database, table string, open fu
 	name := database + "." + table
 
 	hadRows, err := l.hasRows(ctx, database, table)
+	if nr := (*dumper.NotReadable)(nil); errors.As(err, &nr) {
+		hadRows, err = true, nil // --append: it may, so the load is not repeated
+	}
 	if err != nil {
 		return fmt.Errorf("load %s: check for existing rows: %w", name, err)
 	}
@@ -826,7 +832,7 @@ func (d *Dumper) EmptyTable(ctx context.Context, cfg *config.Config, database, t
 
 func (l *nativeLoader) emptyTable(ctx context.Context, database, table string) error {
 	name := database + "." + table
-	if err := l.waitForStatement(ctx, "INSERT INTO "+l.tableName(database, table)); err != nil {
+	if err := l.waitForStatement(ctx, insertsInto(database, l.hidden.of(database, table))...); err != nil {
 		return err
 	}
 	has, err := l.hasRows(ctx, database, table)
@@ -844,20 +850,68 @@ func (l *nativeLoader) emptyTable(ctx context.Context, database, table string) e
 	return err
 }
 
+// insertsInto are the beginnings of dbdr's own INSERTs into a table: a native
+// load and a portable one spell a name in two ways.
+func insertsInto(database, table string) []string {
+	return slices.Compact([]string{"INSERT INTO " + tableName(database, table), "INSERT INTO " + driverIdent(database) + "." + driverIdent(table)})
+}
+
+// running are the IDs of the statements that start in one of these ways, as far
+// as the login may see them, on the server that answers.
+func (l *nativeLoader) running(ctx context.Context, starts ...string) ([]string, error) {
+	var conds []string
+	for _, s := range starts {
+		conds = append(conds, "startsWith(query, "+quoteString(s)+")")
+	}
+	out, err := l.query(ctx, "SELECT query_id FROM system.processes WHERE "+strings.Join(conds, " OR ")+" ORDER BY query_id FORMAT TabSeparated")
+	if err != nil || out == "" {
+		return nil, err
+	}
+	return strings.Split(out, "\n"), nil
+}
+
+// giveUp is what helps against an INSERT whose client is gone. KILL QUERY does
+// not: it takes effect only when the server stops waiting for more rows.
+const giveUp = "If it is what is left of a restore that was cut off, the server ends it by itself, 5 minutes after it lost the client if its receive_timeout is the default. Then run this again"
+
+// Writing is part of dumper.RowChecker. An INSERT whose client is gone goes on
+// until the server gives up waiting for the rest of it.
+func (d *Dumper) Writing(ctx context.Context, cfg *config.Config, tables []dumper.TableRef) ([]string, error) {
+	l, err := d.loader(cfg)
+	if err != nil {
+		return nil, err
+	}
+	var out []string
+	for _, t := range tables {
+		ids, err := l.running(ctx, insertsInto(t.Database, l.hidden.of(t.Database, t.Table))...)
+		if denied(err) {
+			fmt.Fprintln(safe.Stderr, "note: this login may not read system.processes, so it was not looked at whether an INSERT into the tables is still running. If a load of them was interrupted, wait until the server has ended it")
+			return nil, nil
+		}
+		if err != nil {
+			return nil, fmt.Errorf("look for a running INSERT into %s.%s: %w", t.Database, t.Table, err)
+		}
+		for _, id := range ids {
+			out = append(out, fmt.Sprintf("an INSERT into %s.%s is still running (query_id %s). %s", t.Database, t.Table, id, giveUp))
+		}
+	}
+	return out, nil
+}
+
 // waitForStatement returns once the server runs no statement that starts
-// like this.
-func (l *nativeLoader) waitForStatement(ctx context.Context, start string) error {
+// in one of these ways.
+func (l *nativeLoader) waitForStatement(ctx context.Context, starts ...string) error {
 	deadline := time.Now().Add(settleTimeout)
 	for {
-		out, err := l.query(ctx, "SELECT count() FROM system.processes WHERE startsWith(query, "+quoteString(start)+") FORMAT TabSeparated")
+		ids, err := l.running(ctx, starts...)
 		if err != nil {
-			return fmt.Errorf("could not confirm that the server has finished %s: %w", start, err)
+			return fmt.Errorf("could not confirm that the server has finished %s: %w", starts[0], err)
 		}
-		if out == "0" {
+		if len(ids) == 0 {
 			return nil
 		}
 		if time.Now().After(deadline) {
-			return fmt.Errorf("%s is still running on the server after %s", start, settleTimeout)
+			return fmt.Errorf("%s is still running on the server after %s (query_id %s). %s", starts[0], settleTimeout, ids[0], giveUp)
 		}
 		l.wait(500 * time.Millisecond)
 	}

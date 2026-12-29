@@ -85,8 +85,10 @@ Three things happen before that loop.
 
 - If `--database` was given, every entry is pointed at it
   (`retargetEntries`). An archive of more than one database is refused.
-- Unless `--append` was given, every table is asked whether it holds
-  rows (`dumper.RowChecker`). If any does, nothing is loaded.
+- Unless `--append` was given, the backend looks whether something else is
+  writing to one of the tables, and then whether any holds rows
+  (`dumper.RowChecker`). If so, nothing is loaded. A portable load does the
+  same for the tables in its files.
 - A backend that implements `dumper.LoadGuard` prepares the destination
   and returns the function that undoes it; restore defers that function,
   so it runs however the load ends. ClickHouse uses this to keep views from
@@ -241,7 +243,8 @@ have a very good reason:
 - **`CREATE DATABASE IF NOT EXISTS`** (ClickHouse), or its `Exec`
   equivalent (Postgres), so a schema file contains everything it needs.
 - **No load into a table that holds rows** unless `--append` is given.
-  A native load adds to a table; run twice, it doubles it.
+  A load adds to a table; run twice, it doubles it. Nor into one that
+  another session is writing to, such as a restore that was cut off.
 - **Only its own rows are ever removed.** `--resume` empties one table: the
   one its state file says it had begun to load, and which was empty then.
 - **A chain is checked before the server is touched.** With `--increment`,

@@ -551,7 +551,7 @@ dbdr: dry run: 1 check(s) failed; no file was written
 | `disk` | the selected tables' size on the server against the free space where the output would go, plus the largest spool file of a native dump | ClickHouse: the uncompressed size to load against the server's free disk. PostgreSQL does not tell a client its free disk, so the line is a note |
 | `large objects` | Postgres: the login may read every one, and how many there are; or that they are not in the dump | Postgres: no number of one in the dump is taken in the database |
 | `roles` | | Postgres: the server has every role the schema file and the large objects name, and the login may make its owner roles an owner |
-| `empty` | | every table to be loaded is empty, native or portable; with `--append`, tables that hold rows are a note |
+| `empty` | | every table to be loaded is empty, native or portable, and nothing else is writing to one; with `--append`, tables that hold rows are a note |
 | `encrypt`, `decrypt` | the public keys load; their ids | every encrypted file opens with the key and is authentic from start to end (if not, the run ends with exit status 6 before it connects) |
 
 Limits of the checks, so that a pass is read for what it is:
@@ -1214,14 +1214,25 @@ it was DEFLATE-compressed or stored raw, so this works the same way for
 either `--compress` setting the dump used. Run `dbdr restore` with no
 arguments for its full flag reference.
 
-**What restore checks before and during a native load.**
+**What restore checks before and during a load of data.**
 
-- **Tables that already hold rows are refused.** A native load adds to a
-  table, so a restore run twice, or against the wrong database, would
-  double the data and report success. Before loading anything, restore
-  checks every table in the archive; if any holds rows it stops, names
-  them, and loads nothing. Pass `--append` if adding to existing rows is
-  what you want.
+- **Tables that already hold rows are refused** (exit 4). A load, native or
+  portable, adds to a table, so a restore run twice, or against the wrong
+  database, would double the data and report success. Before loading
+  anything, restore checks every table that it is about to load; if any
+  holds rows it stops, names them, and loads nothing. If you repeat a load
+  that failed, `TRUNCATE` those tables first. `--append` is for rows that are
+  meant to be there, such as a second dump into one table. The login needs
+  `SELECT` on the tables for this check, or `--append`. (Up to v0.24.1 a
+  portable load was not checked.)
+- **Tables that something else is writing to are refused** (exit 4), unless
+  you pass `--append`. A restore whose line was cut can still be going on at
+  the server, and its rows show up a moment later. On PostgreSQL the message
+  has the process ID, and the statement that ends it. A ClickHouse server ends
+  an interrupted `INSERT` by itself, after its `receive_timeout` (5 minutes by
+  default); `KILL QUERY` does not end it sooner. There, dbdr sees what
+  `system.processes` shows the login: usually its own statements, on the
+  server it is connected to and not on others of a cluster.
 - **`--database` is honoured or refused, never ignored.** With a `.zip`
   and no `--schema`, every table is loaded into the database you name
   instead of the one the dump was taken from -- a copy beside the
@@ -1230,14 +1241,22 @@ arguments for its full flag reference.
   text, so with `--schema` the name must match the file's or be left out;
   a different one is an error before anything is connected to.
 - **A retry never doubles rows.** If a table's load ends in a network
-  error, the server may have stored none, some or all of its rows. The
+  error, the server may have stored none, some or all of its rows. A native
   load is repeated only if the table was empty before it; restore first
-  waits for the failed attempt to stop on the server, empties the table
-  (`TRUNCATE`), and says so. If the table held rows before the load
+  ends the session of the failed attempt (PostgreSQL) or waits for it to stop
+  (ClickHouse), empties the table, and says so. If the table held rows before the load
   (`--append`), or a materialized view that is still attached reads from
   it, the load is not repeated and restore exits non-zero, saying the
   table may hold part of the load. An error the server reports (bad data,
   a missing table) is never retried.
+  A portable load is not repeated by itself; `--resume` does it.
+- **Postgres: sessions have names.** Those of a restore are called
+  `dbdr-<random>-<number>.` in `pg_stat_activity`, and dbdr ends the ones that
+  an interrupted attempt left there. For a restore, connect to the server
+  directly and not through a connection pooler: one that changes the name
+  leaves the old session in place, and the restore then stops after a minute
+  and says which process to end. The same goes for `--resume` with another
+  login.
 - **Postgres: triggers do not fire for loaded rows.** The rows already
   went through them once, at the source. When schema and data are
   restored in one run the triggers are created after the rows. When rows
@@ -1861,7 +1880,7 @@ also does if the database has no table.
 - **They are loaded after the tables**, in transactions of up to 1,000 objects or
   16 MiB. Each object comes whole or not at all. A lost connection is taken up
   again, `--fetch-retries` times; dbdr first ends the session that was cut off
-  (it has the name `dbdr large objects ...` in `pg_stat_activity`), or that would
+  (see [what restore checks](#restoring)), or that would
   keep the new one waiting.
 - **`--resume` goes on only with the same large objects.** If the archive has
   others than were loaded, because one of the two is damaged, the restore is refused.

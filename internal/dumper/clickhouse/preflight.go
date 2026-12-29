@@ -178,7 +178,16 @@ func (d *Dumper) PreflightRestore(ctx context.Context, cfg *config.Config, plan 
 	}
 	checks = append(checks, g)
 
-	var nonEmpty, absent, unlike []string
+	var nonEmpty, absent, unlike, unread, busy []string
+	if !plan.Append {
+		refs := make([]dumper.TableRef, len(plan.Tables))
+		for i, t := range plan.Tables {
+			refs[i] = dumper.TableRef{Database: plan.Database, Table: t}
+		}
+		if busy, err = d.Writing(ctx, cfg, refs); err != nil {
+			return nil, err
+		}
+	}
 	for _, t := range plan.Tables {
 		var exists uint64
 		if err := d.conn.QueryRow(ctx, "SELECT count() FROM system.tables WHERE database = ? AND name = ?", plan.Database, t).Scan(&exists); err != nil {
@@ -200,7 +209,10 @@ func (d *Dumper) PreflightRestore(ctx context.Context, cfg *config.Config, plan 
 			}
 		}
 		var n uint64
-		if err := d.conn.QueryRow(ctx, fmt.Sprintf("SELECT count() FROM %s.%s", quoteIdent(plan.Database), quoteIdent(t))).Scan(&n); err != nil && !isNoFile(err) {
+		if err := d.conn.QueryRow(ctx, fmt.Sprintf("SELECT count() FROM %s.%s", quoteIdent(plan.Database), quoteIdent(t))).Scan(&n); denied(err) {
+			unread = append(unread, t)
+			continue
+		} else if err != nil && !isNoFile(err) {
 			return nil, fmt.Errorf("check %s.%s for rows: %w", plan.Database, t, err)
 		}
 		if n > 0 {
@@ -212,6 +224,12 @@ func (d *Dumper) PreflightRestore(ctx context.Context, cfg *config.Config, plan 
 	case len(absent) > 0 && !plan.AppliesSchema:
 		e.Status = dumper.CheckFail
 		e.Detail = fmt.Sprintf("%d table(s) to load do not exist in database %q and no --schema is given to create them: %s", len(absent), plan.Database, strings.Join(absent, ", "))
+	case len(busy) > 0:
+		e.Status = dumper.CheckFail
+		e.Detail = strings.Join(busy, ". ")
+	case len(unread) > 0 && !plan.Append:
+		e.Status = dumper.CheckFail
+		e.Detail = fmt.Sprintf("the login may not read %s, so it cannot be seen whether they hold rows (GRANT SELECT ON them, or --append)", strings.Join(unread, ", "))
 	case len(nonEmpty) > 0 && plan.Append:
 		e.Status = dumper.CheckNote
 		e.Detail = fmt.Sprintf("%d table(s) already hold rows and --append adds to them: %s", len(nonEmpty), strings.Join(nonEmpty, ", "))

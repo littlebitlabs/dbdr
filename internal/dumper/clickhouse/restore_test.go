@@ -78,14 +78,17 @@ func (f *fakeServer) handler(w http.ResponseWriter, r *http.Request) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	switch {
-	case strings.HasPrefix(stmt, "SELECT count() FROM system.processes"):
+	case strings.Contains(stmt, " FROM system.processes"):
 		f.seen = append(f.seen, "processes")
+		found, none := "1\n", "0\n"
+		if strings.HasPrefix(stmt, "SELECT query_id") {
+			found, none = "q1\n", ""
+		}
 		if f.stillRunning > 0 {
 			f.stillRunning--
-			_, _ = io.WriteString(w, "1\n")
-			return
+			none = found
 		}
-		_, _ = io.WriteString(w, "0\n")
+		_, _ = io.WriteString(w, none)
 	case strings.HasPrefix(stmt, "SELECT name, default_kind FROM system.columns"):
 		_, _ = io.WriteString(w, f.columns)
 	case strings.HasPrefix(stmt, "SELECT count() FROM system.tables"):

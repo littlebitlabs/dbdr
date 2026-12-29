@@ -3,6 +3,8 @@ package main
 import (
 	"archive/zip"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -230,6 +232,7 @@ func runRestore(args []string) (err error) {
 	// it: each backend then falls back to a database every server has
 	// ("default" / "postgres"). Every later call still gets connCfg, with
 	// the real target in Database, and addresses it explicitly.
+	connCfg.SessionName = newSessionName()
 	connectCfg := *connCfg
 	connectCfg.Database = ""
 	if err := d.Connect(ctx, &connectCfg); err != nil {
@@ -380,7 +383,7 @@ func runRestore(args []string) (err error) {
 				return usageError(fmt.Errorf("--database (or -db) is required to load %s without a paired --schema", rargs.DataPath))
 			}
 			rargs.Tables.Reset()
-			if err := restorePortableData(ctx, d, connCfg, files); err != nil {
+			if err := restorePortableData(ctx, d, connCfg, files, rargs); err != nil {
 				return notApplied(err)
 			}
 			// With a schema file the patterns were checked against it
@@ -698,6 +701,13 @@ func portableRefs(cfg *config.Config, files *dumpFiles, rargs *restoreArgs) ([]d
 	return refs, nil
 }
 
+// newSessionName is what the sessions of one run are called at the server.
+func newSessionName() string {
+	b := make([]byte, 8)
+	_, _ = rand.Read(b) // never fails
+	return "dbdr-" + hex.EncodeToString(b)
+}
+
 // checkLoad has the backend refuse a load that cannot be right, before the
 // schema is applied.
 func checkLoad(ctx context.Context, d dumper.Dumper, cfg *config.Config, files *dumpFiles, rargs *restoreArgs, schemaStmts []string) error {
@@ -733,22 +743,32 @@ func checkLoad(ctx context.Context, d dumper.Dumper, cfg *config.Config, files *
 	return err
 }
 
-// checkTablesEmpty refuses a load into tables that already hold rows. A
-// native load adds to what is there, so a restore run twice, or run
-// against the wrong database, doubles the data and reports success. It
-// looks at every table before any is loaded, so a refusal changes
-// nothing at the destination.
-func checkTablesEmpty(ctx context.Context, rc dumper.RowChecker, cfg *config.Config, entries []nativeEntry) error {
+// checkTablesEmpty refuses a load into tables that already hold rows, or
+// that something else is writing to. A load adds to what is there, so a
+// restore run twice, or run against the wrong database, doubles the data and
+// reports success. It looks at every table before any is loaded, so a refusal
+// changes nothing at the destination.
+func checkTablesEmpty(ctx context.Context, rc dumper.RowChecker, cfg *config.Config, tables []dumper.TableRef) error {
+	busy, err := rc.Writing(ctx, cfg, tables)
+	if err != nil {
+		return err
+	}
+	if len(busy) > 0 {
+		return exitcode.Wrap(exitcode.Refused, fmt.Errorf("something else is writing to the tables to load, such as an earlier restore that was cut off. Nothing was loaded.\n%s", strings.Join(busy, "\n")))
+	}
 	var nonEmpty []string
 	var hints strings.Builder
-	for _, e := range entries {
-		has, err := rc.HasRows(ctx, cfg, e.Database, e.Table)
+	for _, t := range tables {
+		has, err := rc.HasRows(ctx, cfg, t.Database, t.Table)
+		if nr := (*dumper.NotReadable)(nil); errors.As(err, &nr) {
+			return exitcode.Wrap(exitcode.Refused, fmt.Errorf("check %s.%s for existing rows: %w. Nothing was loaded. Let the login read it (%s), or pass --append to load without this check", t.Database, t.Table, err, nr.Grant))
+		}
 		if err != nil {
-			return fmt.Errorf("check %s.%s for existing rows: %w", e.Database, e.Table, err)
+			return fmt.Errorf("check %s.%s for existing rows: %w", t.Database, t.Table, err)
 		}
 		if has {
-			nonEmpty = append(nonEmpty, e.Database+"."+e.Table)
-			hint, err := extensionHint(ctx, rc, cfg, e)
+			nonEmpty = append(nonEmpty, t.Database+"."+t.Table)
+			hint, err := extensionHint(ctx, rc, cfg, t)
 			if err != nil {
 				return err
 			}
@@ -759,14 +779,39 @@ func checkTablesEmpty(ctx context.Context, rc dumper.RowChecker, cfg *config.Con
 		return nil
 	}
 	return exitcode.Wrap(exitcode.Refused, fmt.Errorf("%d destination table(s) already hold rows: %s. Nothing was loaded. "+
-		"Loading would add the archive's rows to them; pass --append if that is what you want%s",
+		"If you repeat a load that failed, TRUNCATE the listed tables first; pass --append only to add to rows that are meant to be there%s",
 		len(nonEmpty), strings.Join(nonEmpty, ", "), hints.String()))
+}
+
+// untouched are the tables without those that an earlier run loaded, or was
+// loading: they may hold rows.
+func untouched(cfg *config.Config, tables []dumper.TableRef) []dumper.TableRef {
+	return slices.DeleteFunc(slices.Clone(tables), func(t dumper.TableRef) bool {
+		return cfg.Loaded.Finished(t.Database, t.Table) != nil || cfg.Loaded.InProgress(t.Database, t.Table)
+	})
+}
+
+// portableLoads are the tables that this run loads: those in the data files,
+// and not those of the schema file, which can have more.
+func (fs *dumpFiles) portableLoads(cfg *config.Config, dataPath string) ([]dumper.TableRef, error) {
+	tables, err := fs.portableTables(fs.rows, dataPath)
+	if err != nil {
+		return nil, err
+	}
+	var refs []dumper.TableRef
+	for _, t := range keptTables(cfg.Tables, tables) {
+		ref := dumper.TableRef{Database: cfg.Database, Table: portableTableName(t, cfg.DatabaseType)}
+		if !slices.Contains(fs.leaveOut, ref) && !slices.Contains(refs, ref) {
+			refs = append(refs, ref)
+		}
+	}
+	return refs, nil
 }
 
 // extensionHint says what to do about the rows of a table that an extension
 // makes. Where the dump has every row of the table, the extension's own can
 // go. Where it has only a user's, they must stay: no dump brings them back.
-func extensionHint(ctx context.Context, rc dumper.RowChecker, cfg *config.Config, e nativeEntry) (string, error) {
+func extensionHint(ctx context.Context, rc dumper.RowChecker, cfg *config.Config, e dumper.TableRef) (string, error) {
 	t, ok := rc.(dumper.ExtensionTeller)
 	if !ok {
 		return "", nil
@@ -875,11 +920,7 @@ func restoreData(ctx context.Context, d dumper.Dumper, cfg *config.Config, files
 		}
 	}
 	if rc, ok := d.(dumper.RowChecker); ok && !rargs.Append {
-		// What an earlier run loaded, or was loading, may hold rows.
-		untouched := slices.DeleteFunc(slices.Clone(entries), func(e nativeEntry) bool {
-			return cfg.Loaded.Finished(e.Database, e.Table) != nil || cfg.Loaded.InProgress(e.Database, e.Table)
-		})
-		if err := checkTablesEmpty(ctx, rc, cfg, untouched); err != nil {
+		if err := checkTablesEmpty(ctx, rc, cfg, untouched(cfg, tableRefs(entries))); err != nil {
 			return err
 		}
 	}
@@ -1115,11 +1156,23 @@ func (fs *dumpFiles) loadPortableSchema(path string) (*schema.Database, error) {
 // data lives in its own "<base>_<table>.dbdata" alongside the grouped
 // file --data itself names, so a single dbdr.DumpPortableData
 // invocation can produce several files that all need loading here.
-func restorePortableData(ctx context.Context, d dumper.Dumper, cfg *config.Config, fs *dumpFiles) (err error) {
-	if guard, ok := d.(dumper.LoadGuard); ok {
+func restorePortableData(ctx context.Context, d dumper.Dumper, cfg *config.Config, fs *dumpFiles, rargs *restoreArgs) (err error) {
+	guard, guarded := d.(dumper.LoadGuard)
+	if guarded {
 		if err := guard.PutBack(ctx, cfg); err != nil {
 			return err
 		}
+	}
+	if rc, ok := d.(dumper.RowChecker); ok && !rargs.Append {
+		tables, err := fs.portableLoads(cfg, rargs.DataPath)
+		if err != nil {
+			return err
+		}
+		if err := checkTablesEmpty(ctx, rc, cfg, untouched(cfg, tables)); err != nil {
+			return err
+		}
+	}
+	if guarded {
 		left := func(t dumper.TableRef) bool { return slices.Contains(fs.leaveOut, t) }
 		after, perr := prepareLoad(ctx, guard, cfg, slices.DeleteFunc(slices.Clone(fs.tables), left))
 		if perr != nil {
@@ -1589,10 +1642,13 @@ Flags:
   --result-json            Write one JSON result of the run to this file ("-" for
                            stdout): outcome, exit code, error class and message,
                            tables, files. Exit codes are listed in dbdr --help
-  --append                 Load a native .zip into tables that already hold rows.
-                           Without it the restore stops before loading anything if
-                           any destination table is not empty. With it, a table that
-                           held rows is never retried after a network error
+  --append                 Add to rows that are meant to be in the tables. Without
+                           it a restore of data, native or portable, stops before
+                           loading anything if a table it loads holds rows or
+                           something else is writing to one. To repeat a load that
+                           failed, TRUNCATE the tables instead. With --append, a
+                           table that held rows is never retried after a network
+                           error
   --section                Postgres: apply only this part of a schema.sql. pre-data is
                            what rows need (types, functions, tables); post-data is
                            the rest (indexes, foreign keys, triggers, policies,

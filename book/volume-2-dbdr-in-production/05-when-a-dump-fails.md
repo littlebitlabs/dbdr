@@ -169,8 +169,9 @@ backup.
 - A restore that failed partway has *already written* some objects and
   rows. Drop the destination database and restore again. Don't try to
   carry on from where it stopped. `dbdr` will refuse to anyway: it does
-  not load a native archive into tables that already hold rows unless
-  you pass `--append`. The exception is a restore begun with
+  not load data into tables that already hold rows, or that the failed
+  restore is still writing to, unless you pass `--append`. That flag is not
+  for this: it would double the rows. The exception is a restore begun with
   `--resume=<file>`: run the same command again and it goes on, because
   its state file says which tables are whole.
 - If a restore's last lines say that materialized views are *still off*,

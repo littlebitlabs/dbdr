@@ -63,6 +63,9 @@ type Dumper struct {
 	// without Exec's signature needing a database parameter.
 	currentDatabase string
 
+	// dialed is how many connections were made.
+	dialed int
+
 	// restore is what Connect was given: a CREATE EXTENSION statement has
 	// to know which of the extension's rows the dump holds (see
 	// createExtension).
@@ -124,6 +127,10 @@ func (d *Dumper) ensureDB(ctx context.Context, database string) (*pgx.Conn, erro
 		if n.Code == "01007" || n.Code == "01006" { // not granted, not revoked
 			d.notGranted = n.Message
 		}
+	}
+	if run := d.restore.SessionName; run != "" {
+		d.dialed++
+		cc.RuntimeParams["application_name"] = sessionName(run, d.dialed)
 	}
 	conn, err := pgx.ConnectConfig(ctx, cc)
 	if err != nil {

@@ -29,6 +29,11 @@ type restoreState struct {
 	Tables map[string]*Loaded `json:"finished_tables"`
 	// Current is the table being loaded. It was empty before.
 	Current string `json:"current,omitempty"`
+	// Sessions are the Config.SessionName of every run so far. A session may
+	// still be there, and hold its locks, when its run is not. The runs before
+	// the last are kept because one with another login may not have been able
+	// to end theirs.
+	Sessions []string `json:"sessions,omitempty"`
 	// Detached are ClickHouse materialized views, as SQL names, that
 	// the run took off for the load.
 	Detached []string `json:"detached,omitempty"`
@@ -54,9 +59,6 @@ type LargeLoad struct {
 	TxID     int64  `json:"txid,omitempty"`
 	TxLast   uint32 `json:"txid_last_oid,omitempty"`
 	TxDigest string `json:"txid_digest,omitempty"`
-	// Session is the name that the server has of the session that loads. It
-	// may still be there, and hold its locks, when its client is not.
-	Session string `json:"session,omitempty"`
 }
 
 // StoppedView is a ClickHouse view whose schedule is off.
@@ -93,6 +95,18 @@ func OpenRestore(path, dbdrVersion string, now time.Time, s Settings) (*Restore,
 
 // Continues reports whether an earlier run is being gone on with.
 func (r *Restore) Continues() bool { return r != nil && r.found }
+
+// Sessions are the names of the earlier runs' sessions.
+func (r *Restore) Sessions() []string { return r.state.Sessions }
+
+// AddSession records the name of this run's.
+func (r *Restore) AddSession(name string) error {
+	r.state.Sessions = append(r.state.Sessions, name)
+	if !r.kept {
+		return nil // written with the first step, before which nothing is locked
+	}
+	return r.save()
+}
 
 // FinishedTables is how many tables are loaded.
 func (r *Restore) FinishedTables() int { return len(r.state.Tables) }

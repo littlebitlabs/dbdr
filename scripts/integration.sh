@@ -56,6 +56,7 @@
 #        pg-extension                                  (bug 0032)
 #        pg-large-objects pg-large-objects-faults      (bug 0033)
 #        pg-not-owner                                  (bugs 0026, 0032)
+#        pg-load-cut ch-load-cut                       (bug 0034)
 #        pg-vector   (needs pgvector in the Postgres image; issue #32)
 #
 # Environment overrides:
@@ -111,7 +112,7 @@ CASES=()
 for arg in "$@"; do
   case "$arg" in
     --keep) KEEP=1 ;;
-    -h|--help) sed -n '2,79p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,80p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) CASES+=("$arg") ;;
   esac
 done
@@ -123,7 +124,7 @@ ALL_CASES=(ch-sql ch-native ch-portable-ch ch-portable-pg pg-native pg-portable-
   s3-formats s3-failures resume-dump resume-restore ch-incremental pg-incremental
   portable-missing-file portable-schemas ch-mv-inner ch-mv-target hostile-names
   portable-values pg-not-valid ch-materialized
-  ch-sql-types pg-dotted-names pg-schema-complete pg-reported pg-extension pg-not-owner pg-large-objects pg-large-objects-faults
+  ch-sql-types pg-dotted-names pg-schema-complete pg-reported pg-extension pg-not-owner pg-large-objects pg-large-objects-faults pg-load-cut ch-load-cut
   ch-view-through ch-view-refresh ch-view-renamed ch-detached ch-engines portable-views portable-again)
 [ ${#CASES[@]} -eq 0 ] && CASES=("${ALL_CASES[@]}")
 for c in "${CASES[@]}"; do
@@ -225,15 +226,16 @@ build_dbdr() {
   (cd "$ROOT" && go build -o "$WORK/dbdr" ./cmd/dbdr && go build -o "$WORK/faultproxy" ./scripts/faultproxy)
 }
 
-# start_proxy <upstream port> <mode> [after bytes] -- listens on $PROXY.
+# start_proxy <upstream port> <mode> [after bytes] [argument...] -- listens on $PROXY.
 # Only ever one at a time; stop_proxy ends the one this script started.
 start_proxy() {
   stop_proxy
   local args=(-listen="$PROXY" -upstream="$1" -mode="$2")
-  [ -n "${3:-}" ] && args+=(-after="$3")
+  [ -n "${3:-}" ] && args+=(-after="$3" "${@:4}")
   "$WORK/faultproxy" "${args[@]}" 2>>"$WORK/faultproxy.log" &
   PROXY_PID=$!
   for _ in $(seq 1 50); do
+    kill -0 "$PROXY_PID" 2>/dev/null || break # another one may have the port
     if (exec 3<>"/dev/tcp/127.0.0.1/$PROXY") 2>/dev/null; then return 0; fi
     sleep 0.1
   done
@@ -3292,7 +3294,7 @@ case_resume-restore() {
   rm -f "$st"; res_drop_dst
   pg_q $IT_NAME-pg-dst postgres "CREATE DATABASE it_res" >/dev/null
   pg_q $IT_NAME-pg-dst it_res "CREATE TABLE a (id bigint, v text); INSERT INTO a VALUES (1, 'mine')" >/dev/null
-  rc_is "resume-restore (rows of someone else)" 4 "did not load" "$WORK/dbdr" restore -e=postgres -un=postgres -pn="$PG_DST" --tls=disable \
+  rc_is "resume-restore (rows of someone else)" 4 "already hold rows: it_res.public.a. Nothing was loaded" "$WORK/dbdr" restore -e=postgres -un=postgres -pn="$PG_DST" --tls=disable \
     --resume="$st" -db=it_res -d="$d/p.dbdata" --include-table=a
   expect_eq "resume-restore (they are still there)" "1|mine" "$(pg_q $IT_NAME-pg-dst it_res "SELECT * FROM a")"
   [ ! -e "$st" ] || { echo "FAIL resume-restore: a refused restore left a state" >&2; return 1; }
@@ -5895,6 +5897,273 @@ case_pg-large-objects-faults() {
   [ -z "$failed" ] || { echo "FAIL pg-large-objects-faults: parts$failed" >&2; return 1; }
 }
 
+# Bug 0034: a load of tables whose line is cut, or that is run again.
+#
+# The proxy leaves the server's side of a line that was cut open, so the
+# server's session goes on waiting for rows, with its locks.
+lc_pg() { "$WORK/dbdr" restore -e=postgres -un="${LC_LOGIN:-it_lc_plain}" -pn="${LC_PORT:-$PROXY}" --tls=disable --no-owner --no-privileges "$@"; }
+lc_pg_data() { "$WORK/dbdr" restore -e=postgres -un="${LC_LOGIN:-it_lc_plain}" -pn="${LC_PORT:-$PROXY}" --tls=disable "$@"; }
+lc_new() { lo_drop_dst it_lc; rm -f "$LC/state"*; }
+lc_rows() { pg_q $IT_NAME-pg-dst it_lc "SET statement_timeout = 5000; SELECT count(*) || ' ' || count(DISTINCT id) FROM $1" | tail -1; }
+lc_schema() { lc_new; LC_PORT=$PG_DST lc_pg -s="$LC/s.sql"; }
+lc_cut() { start_proxy "$PG_DST" cut-client "${1:-10000000}" -on="${2:-from stdin}" "${@:3}"; }
+lc_ended() { docker logs $IT_NAME-pg-dst 2>&1 | grep -c "terminating connection due to administrator command" || true; }
+lc_left() { pg_q $IT_NAME-pg-dst postgres "SELECT count(*) FROM pg_stat_activity WHERE datname = 'it_lc' AND pid <> pg_backend_pid()"; }
+# lc_run <label> <exit status> <text> <most seconds> <command...>
+lc_run() {
+  local label="$1" want="$2" needle="$3" most="$4" t0=$SECONDS pid rc=0; shift 4
+  "$@" >"$LC/out" 2>&1 & pid=$!
+  while kill -0 $pid 2>/dev/null; do
+    [ $((SECONDS - t0)) -lt "$most" ] || { pkill -KILL -P $pid 2>/dev/null || true; kill -KILL $pid 2>/dev/null || true; wait $pid 2>/dev/null || true; echo "FAIL $label: it hangs" >&2; tail -3 "$LC/out" >&2; return 1; }
+    sleep 0.2
+  done
+  wait $pid || rc=$?
+  [ $rc = "$want" ] && grep -qF -- "$needle" "$LC/out" || { echo "FAIL $label: exit status $rc, want $want and [$needle]:" >&2; tail -5 "$LC/out" >&2; return 1; }
+  echo "ok   $label (exit $rc: $needle)"
+}
+# lc_pending on|off -- a commit waits for a standby that is not there
+lc_pending() {
+  if [ "$1" = on ]; then pg_q $IT_NAME-pg-dst postgres "ALTER SYSTEM SET synchronous_standby_names = 'nobody'" >/dev/null
+  else pg_q $IT_NAME-pg-dst postgres "ALTER SYSTEM RESET synchronous_standby_names" >/dev/null; fi
+  pg_q $IT_NAME-pg-dst postgres "SELECT pg_reload_conf()" >/dev/null; sleep 0.5
+}
+
+lc_1() { # the retry of the same run
+  local t n
+  for t in k n; do
+    for r in "" "--resume=$LC/state"; do
+      lc_new; lc_cut; n="$(lc_ended)"
+      lc_run "pg-load-cut (1: $t, cut in the middle $r)" 0 "table emptied" 40 lc_pg -s="$LC/$t.sql" -d="$LC/$t.zip" $r || return 1
+      expect_eq "pg-load-cut (1: rows of $t)" "200000 200000" "$(lc_rows $t)"
+      expect_eq "pg-load-cut (1: one session was ended, and no other)" $((n + 1)) "$(lc_ended)"
+    done
+  done
+}
+lc_2() { # killed twice, then finished; the server keeps both sessions
+  local t cmd
+  for t in k n; do
+    lc_new; lc_cut 1000000000
+    cmd=("$WORK/dbdr" restore -e=postgres -un=it_lc_plain -pn="$PROXY" --tls=disable --no-owner --no-privileges -s="$LC/$t.sql" -d="$LC/$t.zip" --resume="$LC/state" --max-rate=5MB)
+    res_kill "pg-load-cut (2, first)" KILL "$LC/state" "bool(s.get('current'))" "${cmd[@]}"
+    lc_run_kill "${cmd[@]}"
+    lc_run "pg-load-cut (2: $t, killed twice, then --resume)" 0 "emptied, to be loaded again" 40 "${cmd[@]}" --max-rate=1000MB || return 1
+    expect_eq "pg-load-cut (2: rows of $t)" "200000 200000" "$(lc_rows $t)"
+    expect_eq "pg-load-cut (2: no session is left)" 0 "$(lc_left)"
+  done
+}
+lc_run_kill() { # the second of them, once its COPY runs
+  "$@" >"$LC/out" 2>&1 & local pid=$! i
+  for i in $(seq 100); do
+    grep -q "loading it_lc" "$LC/out" && break
+    kill -0 $pid 2>/dev/null || { echo "FAIL pg-load-cut (2, second): it ended" >&2; tail -3 "$LC/out" >&2; return 1; }
+    sleep 0.2
+  done
+  sleep 1; kill -KILL $pid 2>/dev/null; wait $pid 2>/dev/null || true
+  grep -q "loading it_lc" "$LC/out" || { echo "FAIL pg-load-cut (2, second): it hangs" >&2; tail -3 "$LC/out" >&2; return 1; }
+}
+lc_3() { # a pooler has changed the name, so the session is not found
+  lc_schema; lc_cut 10000000 "from stdin" -rename
+  lc_run "pg-load-cut (3: the name is not found)" 5 "pg_terminate_backend(" 90 lc_pg_data -d="$LC/n.zip" || return 1
+  grep -q "it_lc_plain" "$LC/out" || { echo "FAIL pg-load-cut (3): the login is not named" >&2; tail -3 "$LC/out"; return 1; }
+  # What it says helps.
+  local pid; pid="$(grep -o 'pg_terminate_backend([0-9]*)' "$LC/out" | head -1)"
+  pg_q $IT_NAME-pg-dst postgres "SELECT $pid" >/dev/null; sleep 0.5
+  LC_PORT=$PG_DST lc_pg_data -d="$LC/n.zip"
+  expect_eq "pg-load-cut (3: rows)" "200000 200000" "$(lc_rows n)"
+}
+lc_4() { # an extension's rows: the commit is going on when the line is cut
+  local r
+  for r in "" -rename; do
+    lc_new; LC_LOGIN=postgres LC_PORT=$PG_DST lc_pg -s="$LC/x.sql"
+    lc_pending on; lc_cut 1 copy-done $r
+    ( sleep 8; lc_pending off ) & local w=$!
+    LC_LOGIN=postgres lc_run "pg-load-cut (4: a commit that is going on, extension $r)" 0 "table emptied" 60 lc_pg_data -d="$LC/x.zip" || { wait $w; return 1; }
+    wait $w
+    expect_eq "pg-load-cut (4: rows of an extension's table)" "200000 200000" "$(lc_rows x)"
+  done
+  # With a key, cut in the middle.
+  lc_new; LC_LOGIN=postgres LC_PORT=$PG_DST lc_pg -s="$LC/x.sql"; lc_cut
+  LC_LOGIN=postgres lc_run "pg-load-cut (4: extension, cut in the middle)" 0 "table emptied" 60 lc_pg_data -d="$LC/x.zip" || return 1
+  expect_eq "pg-load-cut (4: rows)" "200000 200000" "$(lc_rows x)"
+}
+lc_5() { # --resume as another login, which may not end the session
+  lc_schema; lc_cut 1000000000
+  pg_q $IT_NAME-pg-dst it_lc "GRANT ALL ON n TO it_lc_other" >/dev/null
+  res_kill "pg-load-cut (5)" KILL "$LC/state" "bool(s.get('current'))" "$WORK/dbdr" restore -e=postgres -un=it_lc_plain -pn="$PROXY" --tls=disable -d="$LC/n.zip" --resume="$LC/state" --max-rate=5MB
+  LC_LOGIN=it_lc_other lc_run "pg-load-cut (5: --resume as another login)" 4 "it_lc_plain" 90 lc_pg_data -d="$LC/n.zip" --resume="$LC/state" || return 1
+  grep -q "pg_terminate_backend(" "$LC/out" || { echo "FAIL pg-load-cut (5): the way out is not named" >&2; return 1; }
+  lc_run "pg-load-cut (5: as the first login)" 0 "emptied, to be loaded again" 40 lc_pg_data -d="$LC/n.zip" --resume="$LC/state" || return 1
+  expect_eq "pg-load-cut (5: rows)" "200000 200000" "$(lc_rows n)"
+}
+lc_6() { # run again by hand, without --resume, while the first load is there
+  local t f
+  for t in k n; do for f in zip dbdata; do
+    lc_schema; lc_cut
+    lc_run "pg-load-cut (6: $t.$f, cut)" 5 "may or may not hold this load" 40 lc_pg_data -d="$LC/$t.$f" -db=it_lc --fetch-retries=0 || return 1
+    lc_run "pg-load-cut (6: $t.$f, again)" 4 "pg_terminate_backend(" 20 lc_pg_data -d="$LC/$t.$f" -db=it_lc --fetch-retries=0 || return 1
+    LC_PORT=$PG_DST lc_run "pg-load-cut (6: $t.$f, dry run)" 4 "pg_terminate_backend(" 20 lc_pg_data -d="$LC/$t.$f" -db=it_lc --dry-run || return 1
+  done; done
+  # A TRUNCATE that a killed dbdr has left waiting. Nobody can read the table.
+  lc_schema
+  docker exec $IT_NAME-pg-dst psql -U postgres -d it_lc -c "BEGIN; SELECT count(*) FROM n; SELECT pg_sleep(25)" >/dev/null 2>&1 & local a=$!; sleep 1
+  docker exec $IT_NAME-pg-dst psql -U postgres -d it_lc -c "TRUNCATE n" >/dev/null 2>&1 & local b=$!; sleep 1
+  LC_PORT=$PG_DST lc_run "pg-load-cut (6: a TRUNCATE is waiting)" 4 "pg_terminate_backend(" 10 lc_pg_data -d="$LC/n.zip" || return 1
+  pg_q $IT_NAME-pg-dst postgres "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = 'it_lc' AND pid <> pg_backend_pid()" >/dev/null; wait $a $b 2>/dev/null || true
+  # A commit that is going on.
+  for f in zip dbdata; do
+    lc_schema; lc_pending on; lc_cut 1 copy-done
+    lc_run "pg-load-cut (6: the reply is lost, $f)" 5 "may or may not hold this load" 40 lc_pg_data -d="$LC/n.$f" -db=it_lc --fetch-retries=0 || { lc_pending off; return 1; }
+    lc_run "pg-load-cut (6: the commit is going on, $f again)" 4 "pg_terminate_backend(" 20 lc_pg_data -d="$LC/n.$f" -db=it_lc --fetch-retries=0 || { lc_pending off; return 1; }
+    lc_pending off
+    lc_run "pg-load-cut (6: it is done, $f again)" 4 "TRUNCATE" 20 lc_pg_data -d="$LC/n.$f" -db=it_lc || return 1
+    expect_eq "pg-load-cut (6: rows)" "200000 200000" "$(lc_rows n)"
+  done
+}
+lc_7() { # what is in the way, and what is not
+  export LC_PORT=$PG_DST; local f pid
+  hold() { docker exec $IT_NAME-pg-dst psql -U postgres -d it_lc -c "$1" >/dev/null 2>&1 & pid=$!; sleep 1; }
+  drop_hold() { pg_q $IT_NAME-pg-dst postgres "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = 'it_lc' AND pid <> pg_backend_pid()" >/dev/null; wait $pid 2>/dev/null || true; }
+  for f in zip dbdata; do
+    lc_schema; hold "BEGIN; LOCK TABLE n IN SHARE UPDATE EXCLUSIVE MODE; SELECT pg_sleep(60)"
+    lc_run "pg-load-cut (7: a lock such as of autovacuum, $f)" 0 "done in" 20 lc_pg_data -d="$LC/n.$f" -db=it_lc || return 1; drop_hold
+    lc_schema; hold "BEGIN; INSERT INTO k VALUES (0, 'x'); SELECT pg_sleep(60)"
+    lc_run "pg-load-cut (7: another table is written to, $f)" 0 "done in" 20 lc_pg_data -d="$LC/n.$f" -db=it_lc || return 1; drop_hold
+    lc_schema; hold "BEGIN; INSERT INTO n VALUES (0, 'x'); SELECT pg_sleep(60)"
+    lc_run "pg-load-cut (7: a live writer, $f)" 4 "it_lc" 20 lc_pg_data -d="$LC/n.$f" -db=it_lc || return 1
+    lc_run "pg-load-cut (7: a live writer, $f, --append)" 0 "done in" 20 lc_pg_data -d="$LC/n.$f" -db=it_lc --append || return 1; drop_hold
+    lc_schema; pg_q $IT_NAME-pg-dst it_lc "BEGIN; INSERT INTO n VALUES (0, 'x'); PREPARE TRANSACTION 'it''lc'" >/dev/null
+    lc_run "pg-load-cut (7: a prepared transaction, $f)" 4 "ROLLBACK PREPARED 'it''lc'" 20 lc_pg_data -d="$LC/n.$f" -db=it_lc || { pg_q $IT_NAME-pg-dst it_lc "ROLLBACK PREPARED 'it''lc'"; return 1; }
+    pg_q $IT_NAME-pg-dst it_lc "ROLLBACK PREPARED 'it''lc'" >/dev/null
+  done
+  unset LC_PORT
+}
+lc_8() { # a portable load into tables that hold rows
+  export LC_PORT=$PG_DST; local p="-db=it_lc"
+  lc_new; lc_run "pg-load-cut (8: --schema and --data, new database)" 0 "done in" 20 "$WORK/dbdr" restore -e=postgres -un=it_lc_plain -pn=$PG_DST --tls=disable -s="$LC/all.dbschema" -d="$LC/all.dbdata" || return 1
+  lc_run "pg-load-cut (8: again)" 4 "it_lc.public.k, it_lc.public.n" 20 lc_pg_data -d="$LC/all.dbdata" $p || return 1
+  grep -q "TRUNCATE" "$LC/out" && grep -q -- "--append" "$LC/out" || { echo "FAIL pg-load-cut (8): the ways out are not named" >&2; return 1; }
+  expect_eq "pg-load-cut (8: rows)" "200000 200000" "$(lc_rows n)"
+  pg_q $IT_NAME-pg-dst it_lc "TRUNCATE n" >/dev/null
+  lc_run "pg-load-cut (8: one table beside a full one, all)" 4 "it_lc.public.k." 20 lc_pg_data -d="$LC/all.dbdata" $p || return 1
+  lc_run "pg-load-cut (8: --include-table beside a full one)" 0 "n: 200000 row(s)" 20 lc_pg_data -d="$LC/all.dbdata" $p --include-table=n || return 1
+  pg_q $IT_NAME-pg-dst it_lc "TRUNCATE n" >/dev/null
+  lc_run "pg-load-cut (8: --exclude-table)" 0 "n: 200000 row(s)" 20 lc_pg_data -d="$LC/all.dbdata" $p --exclude-table=public.k || return 1
+  lc_run "pg-load-cut (8: a second dump into one table)" 4 "--append" 20 lc_pg_data -d="$LC/n.dbdata" $p || return 1
+  lc_run "pg-load-cut (8: with --append)" 0 "n: 200000 row(s)" 20 lc_pg_data -d="$LC/n.dbdata" $p --append || return 1
+  expect_eq "pg-load-cut (8: rows, --append)" "400000 200000" "$(lc_rows n)"
+  # A login that may only write.
+  pg_q $IT_NAME-pg-dst it_lc "TRUNCATE n; GRANT INSERT ON n TO it_lc_other" >/dev/null
+  local f; for f in dbdata zip; do
+    LC_LOGIN=it_lc_other lc_run "pg-load-cut (8: a login without SELECT, $f)" 4 'GRANT SELECT ON "public"."n" TO "it_lc_other"' 20 lc_pg_data -d="$LC/n.$f" $p || return 1
+    LC_LOGIN=it_lc_other lc_run "pg-load-cut (8: a login without SELECT, $f, --append)" 0 "done in" 20 lc_pg_data -d="$LC/n.$f" $p --append || return 1
+  done
+  expect_eq "pg-load-cut (8: rows, two times --append)" "400000 200000" "$(lc_rows n)"
+  unset LC_PORT
+}
+lc_9() { # tables and large objects, and the line is cut in either
+  local on n
+  for on in "from stdin" lo_put; do
+    lo_drop_dst it_lc2; lc_cut 5000000 "$on"; n="$(lc_ended)"
+    lc_run "pg-load-cut (9: cut at $on)" 0 "done in" 60 lc_pg -s="$LC/2.sql" -d="$LC/2.zip" || return 1
+    compare "pg-load-cut (9: large objects)" "$(lo_sum $IT_NAME-pg-src it_lc2)" "$(lo_sum $IT_NAME-pg-dst it_lc2)"
+    expect_eq "pg-load-cut (9: rows)" 100000 "$(pg_q $IT_NAME-pg-dst it_lc2 "SELECT count(*) FROM t")"
+    expect_eq "pg-load-cut (9: one session was ended, and no other)" $((n + 1)) "$(lc_ended)"
+  done
+  # The name is not found: large objects do not wait for ever either.
+  lo_drop_dst it_lc2; lc_cut 5000000 lo_put -rename
+  lc_run "pg-load-cut (9: large objects, the name is not found)" 1 "pg_terminate_backend(" 90 lc_pg -s="$LC/2.sql" -d="$LC/2.zip" || return 1
+}
+case_pg-load-cut() {
+  LC="$WORK/lc"; mkdir -p "$LC"; local t f failed="" rc
+  pg_done it_lc; pg_done it_lc2 it_lc_plain it_lc_other; pg_fresh it_lc it_lc2; pg_roles_fresh it_lc_plain it_lc_other
+  pg_q $IT_NAME-pg-dst postgres "ALTER ROLE it_lc_plain CREATEDB" >/dev/null
+  # PREPARE TRANSACTION is off by default.
+  pg_q $IT_NAME-pg-dst postgres "ALTER SYSTEM SET max_prepared_transactions = 5" >/dev/null
+  docker restart $IT_NAME-pg-dst >/dev/null; sleep 1; wait_for $IT_NAME-pg-dst pg_q $IT_NAME-pg-dst postgres "SELECT 1"
+  local make="INSERT INTO %s SELECT g, repeat(md5(g::text), 6) FROM generate_series(1, 200000) g"
+  pg_q $IT_NAME-pg-src it_lc "CREATE TABLE k (id int PRIMARY KEY, v text); CREATE TABLE n (id int, v text); $(printf "$make" k); $(printf "$make" n)" >/dev/null
+  pg_q $IT_NAME-pg-src it_lc2 "CREATE TABLE t (id int, v text); INSERT INTO t SELECT g, repeat(md5(g::text), 6) FROM generate_series(1, 100000) g; SELECT lo_from_bytea(5, (SELECT string_agg(sha512(g::text::bytea), '' ORDER BY g) FROM generate_series(1, 200000) g))" >/dev/null
+  dbdr_pg_src -db=it_lc --only=schema -o="$LC/s.sql"
+  dbdr_pg_src -db=it_lc --only=schema -fmt=portable -o="$LC/all.dbschema"; dbdr_pg_src -db=it_lc --only=data -fmt=portable -o="$LC/all.dbdata"
+  for t in k n; do
+    dbdr_pg_src -db=it_lc --only=schema --include-table=$t -o="$LC/$t.sql"
+    dbdr_pg_src -db=it_lc --only=data -fmt=native --include-table=$t -o="$LC/$t.zip"; dbdr_pg_src -db=it_lc --only=data -fmt=portable --include-table=$t -o="$LC/$t.dbdata"
+  done
+  dbdr_pg_src -db=it_lc2 --only=schema -o="$LC/2.sql"; dbdr_pg_src -db=it_lc2 --only=data -fmt=native -o="$LC/2.zip"
+  # An extension that registers a table for dumps.
+  for t in src dst; do docker exec -u 0 $IT_NAME-pg-$t sh -c 'cd "$(pg_config --sharedir)/extension" && echo "default_version = '"'1'"'" >it_lcx.control && echo "CREATE TABLE x (id int, v text); SELECT pg_extension_config_dump('"'x', ''"');" >it_lcx--1.sql'; done
+  pg_fresh it_lc; pg_q $IT_NAME-pg-src it_lc "CREATE EXTENSION it_lcx; $(printf "$make" x)" >/dev/null
+  dbdr_pg_src -db=it_lc --only=schema -o="$LC/x.sql"; dbdr_pg_src -db=it_lc --only=data -fmt=native -o="$LC/x.zip"
+  for f in ${LC_PARTS:-1 2 3 4 5 6 7 8 9}; do
+    set +e; ( trap stop_proxy EXIT; set -e; "lc_$f" ); rc=$?; set -e
+    [ $rc = 0 ] || failed="$failed $f"
+  done
+  lc_pending off; pg_q $IT_NAME-pg-dst postgres "ALTER SYSTEM RESET max_prepared_transactions" >/dev/null
+  pg_done it_lc; pg_done it_lc2 it_lc_plain it_lc_other
+  [ -z "$failed" ] || { echo "FAIL pg-load-cut: parts$failed" >&2; return 1; }
+}
+
+lcc_run() { local a="$1" b="$2" c="$3" d="$4"; shift 4; lc_run "ch-load-cut ($a)" "$b" "$c" "$d" "$WORK/dbdr" restore -un=default --tls=disable "$@"; }
+lcc_rows() { ch_q $IT_NAME-ch-dst "SELECT concat(toString(count()), ' ', toString(uniqExact(id))) FROM it_lc.\`$1\`"; }
+lcc_1() { # portable: the native protocol
+  local t s="$LC/c.dbschema" d i
+  for t in t a-b; do
+    d="$LC/$t.dbdata"; ch_q $IT_NAME-ch-dst "DROP DATABASE IF EXISTS it_lc SYNC"
+    start_proxy "$CH_DST_TCP" cut-client 15000000 -on="insert into"
+    lcc_run "portable $t: cut" 5 "may hold part" 40 -pn="$PROXY" -s="$s" -d="$d" --include-table="$t" --resume="$LC/state-$t" || return 1
+    lcc_run "portable $t: again without --resume" 4 "still running" 20 -pn="$CH_DST_TCP" --http-port="$CH_DST_HTTP" -d="$d" -db=it_lc || return 1
+    lcc_run "portable $t: dry run" 4 "still running" 20 -pn="$CH_DST_TCP" --http-port="$CH_DST_HTTP" -d="$d" -db=it_lc --dry-run || return 1
+    lcc_run "portable $t: --resume while it runs" 1 "still running" 60 -pn="$PROXY" -s="$s" -d="$d" --include-table="$t" --resume="$LC/state-$t" || return 1
+    # Not KILL QUERY: it ends no INSERT that waits for rows.
+    for i in $(seq 90); do [ "$(ch_q $IT_NAME-ch-dst "SELECT count() FROM system.processes WHERE query LIKE 'INSERT INTO%it_lc%'")" = 0 ] && break; sleep 1; done
+    stop_proxy
+    lcc_run "portable $t: once it is over, without --resume" 4 "it_lc.$t" 20 -pn="$CH_DST_TCP" --http-port="$CH_DST_HTTP" -d="$d" -db=it_lc || return 1
+    start_proxy "$CH_DST_TCP" cut-client 1500000000 -on="insert into"
+    lcc_run "portable $t: once it is over, with --resume" 0 "emptied" 40 -pn="$PROXY" -s="$s" -d="$d" --include-table="$t" --resume="$LC/state-$t" || return 1
+    expect_eq "ch-load-cut (portable $t: rows)" "300000 300000" "$(lcc_rows $t)"; stop_proxy
+  done
+}
+lcc_2() { # native: HTTP
+  ch_q $IT_NAME-ch-dst "DROP DATABASE IF EXISTS it_lc SYNC"; "$WORK/dbdr" restore -un=default --tls=disable -pn="$CH_DST_TCP" --http-port="$CH_DST_HTTP" -s="$LC/c.sql"
+  start_proxy "$CH_DST_HTTP" cut-client 15000000 -on="insert+into"
+  local a=(-pn="$CH_DST_TCP" --http-port="$PROXY" -d="$LC/t.zip" --fetch-retries=0)
+  lcc_run "native: cut" 5 "may now hold part" 40 "${a[@]}" || return 1
+  lcc_run "native: again" 4 "still running" 20 "${a[@]}" || return 1
+  sleep 35 # the server gives it up
+  lcc_run "native: again, once it is over" 0 "done in" 20 "${a[@]}" || return 1
+  expect_eq "ch-load-cut (native: rows)" "300000 300000" "$(lcc_rows t)"
+}
+lcc_3() { # a login that may not read
+  ch_q $IT_NAME-ch-dst "DROP DATABASE IF EXISTS it_lc SYNC"; "$WORK/dbdr" restore -un=default --tls=disable -pn="$CH_DST_TCP" --http-port="$CH_DST_HTTP" -s="$LC/c.sql"
+  ch_q $IT_NAME-ch-dst "DROP USER IF EXISTS it_lc_w"; ch_q $IT_NAME-ch-dst "CREATE USER it_lc_w IDENTIFIED BY '$PASSWORD'"
+  ch_q $IT_NAME-ch-dst "GRANT INSERT ON it_lc.* TO it_lc_w"
+  local f a; for f in dbdata zip; do
+    a=(restore -un=it_lc_w --tls=disable -pn="$CH_DST_TCP" --http-port="$CH_DST_HTTP" -d="$LC/t.$f" -db=it_lc)
+    lc_run "ch-load-cut (a login without SELECT, $f)" 4 'GRANT SELECT ON `it_lc`.`t` TO `it_lc_w`' 20 "$WORK/dbdr" "${a[@]}" || return 1
+  done
+  lc_run "ch-load-cut (a login without SELECT, --append)" 0 "done in" 20 "$WORK/dbdr" restore -un=it_lc_w --tls=disable -pn="$CH_DST_TCP" --http-port="$CH_DST_HTTP" -d="$LC/t.dbdata" -db=it_lc --append || return 1
+  expect_eq "ch-load-cut (rows)" "300000 300000" "$(lcc_rows t)"; ch_q $IT_NAME-ch-dst "DROP USER it_lc_w"
+}
+case_ch-load-cut() {
+  LC="$WORK/lcc"; mkdir -p "$LC"; local t f failed="" rc
+  ch_fresh it_lc
+  for t in t a-b; do ch_q $IT_NAME-ch-src "CREATE TABLE it_lc.\`$t\` (id UInt32, v String) ENGINE = MergeTree ORDER BY id"
+    ch_q $IT_NAME-ch-src "INSERT INTO it_lc.\`$t\` SELECT number, concat(hex(SHA256(toString(number))), hex(SHA256(toString(number + 1)))) FROM numbers(300000)"
+    dbdr_ch_src -db=it_lc --only=data -fmt=portable --include-table="$t" -o="$LC/$t.dbdata"; done
+  dbdr_ch_src -db=it_lc --only=schema -o="$LC/c.sql"; dbdr_ch_src -db=it_lc --only=schema -fmt=portable -o="$LC/c.dbschema"
+  dbdr_ch_src -db=it_lc --only=data -fmt=native --include-table=t -o="$LC/t.zip"
+  # How long the server keeps an INSERT whose client is gone; 300 by default.
+  docker exec -u 0 $IT_NAME-ch-dst sh -c 'echo "<clickhouse><profiles><default><receive_timeout>70</receive_timeout></default></profiles></clickhouse>" >/etc/clickhouse-server/users.d/it_lc.xml'
+  ch_q $IT_NAME-ch-dst "SYSTEM RELOAD CONFIG"
+  for f in ${LC_PARTS:-1 2 3}; do
+    set +e; ( trap stop_proxy EXIT; set -e; "lcc_$f" ); rc=$?; set -e
+    [ $rc = 0 ] || failed="$failed $f"
+  done
+  docker exec -u 0 $IT_NAME-ch-dst rm /etc/clickhouse-server/users.d/it_lc.xml; ch_q $IT_NAME-ch-dst "SYSTEM RELOAD CONFIG"
+  ch_fresh it_lc; ch_q $IT_NAME-ch-src "DROP DATABASE it_lc SYNC"
+  [ -z "$failed" ] || { echo "FAIL ch-load-cut: parts$failed" >&2; return 1; }
+}
+
 # ---------------------------------------------------------------- main
 
 build_dbdr
@@ -5911,7 +6180,7 @@ for c in "${CASES[@]}"; do
   # that errors fails that case and the run carries on with the next.
   # (Not inside an `if`: bash ignores errexit in a condition.)
   set +e
-  ( set -e; "case_$c" )
+  ( trap stop_proxy EXIT; set -e; "case_$c" )
   rc=$?
   set -e
   stop_proxy

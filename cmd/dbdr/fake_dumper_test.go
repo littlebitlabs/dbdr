@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -33,6 +34,8 @@ type fakeDumper struct {
 	connected   bool
 	events      []string // restore calls, in order: "check db.t", "before", "load db.t", "after"
 	guardTables []dumper.TableRef
+	watched     []dumper.TableRef // given to Writing
+	ended       []string          // given to EndSessions, and how many are in the state file then
 	afterCtxErr error
 	putBack     []string // the events before PutBack was called, or nil
 
@@ -130,7 +133,16 @@ func (f *fakeDumper) HasRows(ctx context.Context, cfg *config.Config, database, 
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.events = append(f.events, "check "+database+"."+table)
+	if fakeUnreadable[database+"."+table] {
+		return false, &dumper.NotReadable{Grant: "GRANT SELECT ON x TO u", Err: errors.New("denied")}
+	}
 	return fakeNonEmpty[database+"."+table], nil
+}
+func (f *fakeDumper) Writing(ctx context.Context, cfg *config.Config, tables []dumper.TableRef) ([]string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.watched = tables
+	return fakeWriting, nil
 }
 
 // PutBack and BeforeLoad make the fake a dumper.LoadGuard.
@@ -170,6 +182,8 @@ func (f *fakeDumper) BeforeLoad(ctx context.Context, cfg *config.Config, tables 
 
 var (
 	fakeNonEmpty      map[string]bool // "db.table" -> already holds rows
+	fakeUnreadable    map[string]bool // HasRows: may not be read
+	fakeWriting       []string        // returned by Writing
 	fakeLoadErr       error           // returned by RestoreNative for fakeLoadFailTable
 	fakeLoadFailTable string
 	fakeCheckErr      error           // returned by CheckLoad
@@ -189,12 +203,24 @@ var (
 // resumableFake is the fake with what --resume needs of a backend.
 type resumableFake struct{ *fakeDumper }
 
-var fakeResumes bool
+var (
+	fakeResumes   bool
+	fakeStateFile string // that EndSessions looks into
+)
 
 func (f resumableFake) EmptyTable(ctx context.Context, cfg *config.Config, database, table string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.events = append(f.events, "empty "+database+"."+table)
+	return nil
+}
+func (f resumableFake) EndSessions(ctx context.Context, name string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	raw, _ := os.ReadFile(fakeStateFile)
+	var s struct{ Sessions []string }
+	_ = json.Unmarshal(raw, &s)
+	f.ended = append(f.ended, fmt.Sprintf("%s of %d", name, len(s.Sessions)))
 	return nil
 }
 func (f resumableFake) AlreadyExists(err error) bool                 { return false }

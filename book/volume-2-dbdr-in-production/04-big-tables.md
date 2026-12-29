@@ -131,9 +131,9 @@ reports fails at once, because it would only fail the same way again.
 Each retry prints a line.
 
 On restore the same flag governs a native load, with one more rule: a
-table is loaded again only if it was empty before the load. `dbdr` waits
-for the failed attempt to stop on the server, empties the table, says
-so, and sends it again. If the table already held rows (`--append`), or
+table is loaded again only if it was empty before the load. `dbdr` ends
+the session of the failed attempt (PostgreSQL) or waits for it to stop
+(ClickHouse), empties the table, says so, and sends it again. If the table already held rows (`--append`), or
 an attached materialized view reads from it, there is no retry and the
 restore exits non-zero. `--fetch-retries=0` turns retries off, which
 is useful when you would rather see the first failure than wait.

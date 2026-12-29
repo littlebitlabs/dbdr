@@ -272,6 +272,16 @@ func (d *Dumper) PreflightRestore(ctx context.Context, cfg *config.Config, plan 
 			problems = append(problems, fmt.Sprintf("no CREATE on database %q (needed to create schemas)", plan.Database))
 		}
 	}
+	var busy []string
+	if !plan.Append {
+		refs := make([]dumper.TableRef, len(plan.Tables))
+		for i, t := range plan.Tables {
+			refs[i] = dumper.TableRef{Database: plan.Database, Table: t}
+		}
+		if busy, err = d.Writing(ctx, cfg, refs); err != nil {
+			return nil, err
+		}
+	}
 	for _, t := range plan.Tables {
 		schema, name, err := tableOf(ctx, conn, cfg, t)
 		if err != nil {
@@ -326,7 +336,16 @@ func (d *Dumper) PreflightRestore(ctx context.Context, cfg *config.Config, plan 
 		if byPolicy[tablekey.Postgres(schema, name)] {
 			notes = append(notes, fmt.Sprintf("row-level security policies apply to this login on %s: a row a policy rejects stops the load", t))
 		}
+		if len(busy) > 0 {
+			continue // the look could wait for ever
+		}
 		has, err := d.HasRows(ctx, cfg, plan.Database, t)
+		if nr := (*dumper.NotReadable)(nil); errors.As(err, &nr) {
+			if !plan.Append {
+				problems = append(problems, fmt.Sprintf("the login may not read %s, so it cannot be seen whether it holds rows (%s, or --append)", t, nr.Grant))
+			}
+			continue
+		}
 		if exitcode.Of(err) == exitcode.Refused {
 			problems = append(problems, err.Error())
 			continue
@@ -350,6 +369,9 @@ func (d *Dumper) PreflightRestore(ctx context.Context, cfg *config.Config, plan 
 		}
 	}
 	switch {
+	case len(busy) > 0:
+		e.Status = dumper.CheckFail
+		e.Detail = "something else is writing to the tables to load: " + strings.Join(busy, ". ")
 	case len(nonEmpty) > 0 && plan.Append:
 		e.Status = dumper.CheckNote
 		e.Detail = fmt.Sprintf("%d table(s) already hold rows and --append adds to them: %s", len(nonEmpty), strings.Join(nonEmpty, ", "))

@@ -223,7 +223,7 @@ A database that the base does not have gets a full archive.
 | `--database` | `-db` | the schema's name | destination database, created by a portable schema restore if it doesn't exist; required for a `.dbdata` given without a schema |
 | `--fetch-retries` | | `5` | |
 | `--max-threads`, `--max-memory`, `--max-rate` | | | as for a dump |
-| `--append` | | off | load a native archive into tables that already hold rows |
+| `--append` | | off | add to tables that already hold rows, or that something else is writing to; native and portable. Not for repeating a load that failed: `TRUNCATE` the tables |
 | `--resume` | | | state file of a restore that can be gone on with (A.3a) |
 | `--section` | | all | Postgres: apply only `pre-data` or `post-data` of the schema file (`post-data` includes owners and grants; not with `--data`) |
 | `--no-owner` | | off | Postgres: leave out `ALTER ... OWNER TO`; the restoring login owns everything, large objects too |
