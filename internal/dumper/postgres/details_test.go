@@ -15,7 +15,7 @@ func TestColumnDetailStatements(t *testing.T) {
 	got := columnDetailStatements(columnDetail{Relation: relRef{"s", "t"}, Name: `a"b`, Storage: "e", Compression: "l", Statistics: &n,
 		Options: []string{"n_distinct=-0.5"}, ViewDefault: "42"})
 	on := `ALTER TABLE ONLY "s"."t" ALTER COLUMN "a""b" `
-	want := []string{on + "SET DEFAULT 42", on + "SET STORAGE EXTERNAL", on + "SET COMPRESSION lz4", on + "SET STATISTICS 500", on + `SET ("n_distinct"='-0.5')`}
+	want := []string{on + "SET DEFAULT 42", on + "SET STORAGE EXTERNAL", "-- dbdr:optional\n" + on + "SET COMPRESSION lz4", on + "SET STATISTICS 500", on + `SET ("n_distinct"='-0.5')`}
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("got %q", got)
 	}
@@ -27,11 +27,18 @@ func TestColumnDetailStatements(t *testing.T) {
 func TestCreateTableClauses(t *testing.T) {
 	e := tbl("t")
 	e.Unlogged, e.AccessMethod, e.Options = true, "columnar", []string{"fillfactor=70", "toast.autovacuum_enabled=false"}
-	e.Columns[0].Collation, e.Columns[1].NotNull18 = `public.nocase`, `CONSTRAINT "a there" NOT NULL NO INHERIT`
+	e.Options = append(e.Options, "autovacuum_vacuum_max_threshold=9", "toast.vacuum_max_eager_freeze_failure_rate=0")
+	e.Columns[0].Collation, e.Columns[1].NotNullName, e.Columns[1].NoInherit = `public.nocase`, "a there", true
 	want := `CREATE UNLOGGED TABLE "public"."t" (
     "id" integer COLLATE public.nocase NOT NULL,
-    "ts" date CONSTRAINT "a there" NOT NULL NO INHERIT
-) USING "columnar" WITH ("fillfactor"='70', toast."autovacuum_enabled"='false')`
+    "ts" date CONSTRAINT "a there" NOT NULL
+) USING "columnar" WITH ("fillfactor"='70', toast."autovacuum_enabled"='false');
+-- dbdr:optional
+ALTER TABLE "public"."t" SET ("autovacuum_vacuum_max_threshold"='9');
+-- dbdr:optional
+ALTER TABLE "public"."t" SET (toast."vacuum_max_eager_freeze_failure_rate"='0');
+-- dbdr:optional
+ALTER TABLE "public"."t" ALTER CONSTRAINT "a there" NO INHERIT`
 	if got := createTableStatement(e); got != want {
 		t.Errorf("got %s", got)
 	}
@@ -94,7 +101,7 @@ func TestIdentityPersistence(t *testing.T) {
 		{Schema: "public", Name: "b", SeqOwnerSchema: "public", SeqOwnerTable: "u"},
 		{Schema: "public", Name: "c", SeqOwnerSchema: "public", SeqOwnerTable: "u", Unlogged: true},
 	}
-	want := []string{`ALTER SEQUENCE "public"."a" SET UNLOGGED`, `ALTER SEQUENCE "public"."b" SET LOGGED`}
+	want := []string{"-- dbdr:optional\n" + `ALTER SEQUENCE "public"."a" SET UNLOGGED`, "-- dbdr:optional\n" + `ALTER SEQUENCE "public"."b" SET LOGGED`}
 	if got := identityPersistence(seqs, tables, 170000); !reflect.DeepEqual(got, want) {
 		t.Errorf("got %q", got)
 	}
@@ -113,12 +120,28 @@ func TestCommentStatement(t *testing.T) {
 		{comment{Type: "table constraint", Identity: `c on public.t`, Text: "x"}, `COMMENT ON CONSTRAINT c on public.t IS 'x'`},
 		{comment{Type: "function", Identity: `public.f(integer)`, Text: "x"}, `COMMENT ON FUNCTION public.f(integer) IS 'x'`},
 		{comment{Type: "operator", Identity: `public.===`, Text: "x"}, ""},
+		// COMMENT ON AGGREGATE, unlike CREATE and ALTER ROUTINE, wants a star.
+		{comment{Type: "aggregate", Identity: `public.cnt()`, Text: "x"}, `COMMENT ON AGGREGATE public.cnt(*) IS 'x'`},
+		{comment{Type: "aggregate", Identity: `public."f()"(integer[])`, Text: "x"}, `COMMENT ON AGGREGATE public."f()"(integer[]) IS 'x'`},
+		// Of something the restore may not have made.
+		{comment{Type: "schema", Identity: `public`, Text: "x", Optional: true}, "-- dbdr:optional\nCOMMENT ON SCHEMA public IS 'x'"},
 		// Whatever the database is called where it is restored.
 		{comment{Type: "database", Identity: `shop`, Text: "it's"}, `DO 'BEGIN EXECUTE pg_catalog.format(''COMMENT ON DATABASE %I IS %L'', pg_catalog.current_database(), ''it''''s''); END'`},
 	} {
 		if got := commentStatement(c.in); got != c.want {
 			t.Errorf("got  %s\nwant %s", got, c.want)
 		}
+	}
+}
+
+func TestUnloggedSequence(t *testing.T) {
+	e := &entity{Schema: "public", Name: "s", Kind: kindSequence, SeqDataType: "bigint", SeqStart: 1, SeqMin: 1, SeqMax: 9, SeqIncrement: 1, SeqLastValue: 3, Unlogged: true}
+	want := `CREATE SEQUENCE "public"."s" AS bigint START WITH 1 INCREMENT BY 1 MINVALUE 1 MAXVALUE 9;
+-- dbdr:optional
+ALTER SEQUENCE "public"."s" SET UNLOGGED;
+SELECT pg_catalog.setval('"public"."s"', 3, true)`
+	if got := createSequenceStatement(e); got != want {
+		t.Errorf("got %s", got)
 	}
 }
 

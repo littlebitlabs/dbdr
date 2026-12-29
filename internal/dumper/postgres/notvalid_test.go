@@ -22,6 +22,11 @@ func TestNotValidStatements(t *testing.T) {
 	if s := createTableStatement(parent); strings.Contains(s, "v_ok") {
 		t.Errorf("created with it: %s", s)
 	}
+	// PostgreSQL 18 alone has this one.
+	child.NotValid = []namedDef{{Name: "n", Def: "NOT NULL v NOT VALID"}}
+	if got := notValidStatements([]*entity{child}); !reflect.DeepEqual(got, []string{"-- dbdr:optional\n" + `ALTER TABLE "public"."c" ADD CONSTRAINT "n" NOT NULL v NOT VALID`}) {
+		t.Errorf("%q", got)
+	}
 	d := domainDef{Schema: "public", Name: "d", BaseType: "integer", NotValid: nv}
 	if s := domainStatement(d); strings.Contains(s, "v_ok") {
 		t.Errorf("created with it: %s", s)

@@ -52,8 +52,10 @@ It also reads three kinds of comment line that a Postgres schema file
 carries. `-- dbdr:section <name>` opens a section: `pre-data`,
 `post-data`, `owners` or `grants`. `-- dbdr:role <section> <name>` names
 a role that section's statements mention. `-- dbdr:optional` says that the
-next statement is about an object of an extension, and that the restore
-goes on, with a warning, if the server refuses it. `sqlFile.plan` turns the
+restore goes on, with a warning, if the server refuses the next
+statement: it is about something the restore may not have made (an
+object of an extension, the comment on the database), or that an older
+server does not know. `sqlFile.plan` turns the
 sections into two lists: the statements to run before the rows are
 loaded, and the ones to run after. A foreign key or a trigger that does
 not exist yet cannot refuse a loaded row or fire for it. The roles are

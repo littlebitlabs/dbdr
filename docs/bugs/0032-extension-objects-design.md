@@ -249,6 +249,10 @@ function is not a member.
   granted"; dbdr now prints that as a warning for every object.
 - `REVOKE` and `GRANT` on a language (`plpgsql` belongs to an extension) and on a
   foreign server of an extension are written as well.
+- **The roles in privileges on members (change 8)** are not among the roles that
+  the restore needs either. A managed service grants its own roles privileges on
+  the objects of extensions, and the restore to another server would be refused.
+  A `GRANT` to a role that is not there is a warning.
 - A sequence that a user added to an extension's table is written, without the
   link to its column.
 - Rows that a policy, `ONLY` or an unreadable table hides are treated as anywhere

@@ -54,11 +54,14 @@
 #        ch-sql-types pg-dotted-names pg-schema-complete
 #        pg-reported                                   (bug 0026)
 #        pg-extension                                  (bug 0032)
+#        pg-not-owner                                  (bugs 0026, 0032)
 #        pg-vector   (needs pgvector in the Postgres image; issue #32)
 #
 # Environment overrides:
 #   CH_IMAGE   ClickHouse image   (default clickhouse/clickhouse-server:26.10.40.7)
 #   PG_IMAGE   Postgres image     (default postgres:17.10-alpine)
+#   PG_DST_IMAGE  that of the destination (default PG_IMAGE); pg-not-owner
+#                 also checks a source of 18 with a destination of 17
 #   IT_REQUIRE_VECTOR=1  fail pg-vector, not skip it, if the Postgres
 #                        image has no pgvector (CI sets it for the
 #                        pgvector/pgvector image)
@@ -86,6 +89,7 @@ FIXTURE="$ROOT/book/volume-1-inside-dbdr/shop-database.sql"
 
 CH_IMAGE="${CH_IMAGE:-clickhouse/clickhouse-server:26.10.40.7}"
 PG_IMAGE="${PG_IMAGE:-postgres:17.10-alpine}"
+PG_DST_IMAGE="${PG_DST_IMAGE:-$PG_IMAGE}"
 # Below the ports Linux (32768 and up) and macOS (49152 and up) hand to
 # outgoing connections: one of those, even closed a minute ago, keeps a
 # server from listening on its port.
@@ -106,7 +110,7 @@ CASES=()
 for arg in "$@"; do
   case "$arg" in
     --keep) KEEP=1 ;;
-    -h|--help) sed -n '2,75p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,78p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) CASES+=("$arg") ;;
   esac
 done
@@ -118,7 +122,7 @@ ALL_CASES=(ch-sql ch-native ch-portable-ch ch-portable-pg pg-native pg-portable-
   s3-formats s3-failures resume-dump resume-restore ch-incremental pg-incremental
   portable-missing-file portable-schemas ch-mv-inner ch-mv-target hostile-names
   portable-values pg-not-valid ch-materialized
-  ch-sql-types pg-dotted-names pg-schema-complete pg-reported pg-extension
+  ch-sql-types pg-dotted-names pg-schema-complete pg-reported pg-extension pg-not-owner
   ch-view-through ch-view-refresh ch-view-renamed ch-detached ch-engines portable-views portable-again)
 [ ${#CASES[@]} -eq 0 ] && CASES=("${ALL_CASES[@]}")
 for c in "${CASES[@]}"; do
@@ -176,7 +180,7 @@ start_servers() {
   docker run -d --name $IT_NAME-pg-src -p "127.0.0.1:$PG_SRC:5432" \
     -e POSTGRES_PASSWORD="$PASSWORD" "$PG_IMAGE" >/dev/null
   docker run -d --name $IT_NAME-pg-dst -p "127.0.0.1:$PG_DST:5432" \
-    -e POSTGRES_PASSWORD="$PASSWORD" "$PG_IMAGE" >/dev/null
+    -e POSTGRES_PASSWORD="$PASSWORD" "$PG_DST_IMAGE" >/dev/null
 
   for c in $IT_NAME-ch-src $IT_NAME-ch-dst; do wait_for "$c" ch_q "$c" "SELECT 1"; done
   for c in $IT_NAME-pg-src $IT_NAME-pg-dst; do wait_for "$c" pg_q "$c" postgres "SELECT 1"; done
@@ -5317,6 +5321,91 @@ SQL
     expect_eq "pg-extension (a dump by the older dbdr, rows)" "$(ext_rows $IT_NAME-pg-src)" "$(ext_rows $IT_NAME-pg-dst)"
   else echo "skip pg-extension (an older dbdr, IT_OLD_DBDR): not given"; fi
   pg_done it_ext it_ext_app it_ext_reader
+}
+
+# A managed server: somebody else made the database, a schema and the
+# extensions, and the login may only create. What it may not do to those is a
+# warning, and so is what an older server does not know.
+own_comments() { pg_q "$1" it_own "SELECT string_agg(x, ', ' ORDER BY x COLLATE \"C\") FROM (SELECT i.type || ' ' || i.identity AS x FROM pg_description d, LATERAL pg_identify_object(d.classoid, d.objoid, d.objsubid) i WHERE d.description LIKE 'ours%' AND d.classoid NOT IN ('pg_namespace'::regclass, 'pg_extension'::regclass, 'pg_constraint'::regclass)) t" | tr -d '\r'; }
+own_rows() { pg_q "$1" it_own "SELECT cnt(*) || ' ' || \"odd()\"(id) || ' ' || many(1, id) || ' ' || anyof(ARRAY[id])::text || ' ' || nextval('u_id_seq') FROM u" | tr -d '\r'; }
+case_pg-not-owner() {
+  local w="$WORK/own" c src18 dst18 want; rm -rf "$w"; mkdir -p "$w"
+  pg_done it_own it_own_app it_own_reader it_own_cloud
+  pg_fresh it_own
+  pg_roles_fresh it_own_app it_own_reader
+  pg_q $IT_NAME-pg-src postgres "CREATE ROLE it_own_cloud" >/dev/null
+  src18="$(pg_q $IT_NAME-pg-src postgres "SELECT current_setting('server_version_num')::int >= 180000" | tr -d '\r')"
+  dst18="$(pg_q $IT_NAME-pg-dst postgres "SELECT current_setting('server_version_num')::int >= 180000" | tr -d '\r')"
+  pg_load $IT_NAME-pg-src it_own <<'SQL'
+CREATE EXTENSION citext; CREATE EXTENSION pg_stat_statements;
+CREATE SCHEMA made; CREATE TABLE made.t (id int); COMMENT ON TABLE made.t IS 'ours';
+COMMENT ON DATABASE it_own IS 'ours'; COMMENT ON SCHEMA public IS 'ours'; COMMENT ON SCHEMA made IS 'ours'; COMMENT ON EXTENSION citext IS 'ours';
+-- As a managed service does, with a role that other servers do not have.
+GRANT SELECT ON pg_stat_statements TO it_own_cloud WITH GRANT OPTION;
+CREATE AGGREGATE cnt(*) (SFUNC = int8inc, STYPE = int8, INITCOND = '0');
+CREATE AGGREGATE "odd()"(int) (SFUNC = int4pl, STYPE = int);
+CREATE FUNCTION addup(int, VARIADIC int[]) RETURNS int LANGUAGE sql AS 'SELECT $1 + $2[1] + $2[2]';
+CREATE AGGREGATE many(VARIADIC int[]) (SFUNC = addup, STYPE = int, INITCOND = '0');
+CREATE AGGREGATE anyof(anycompatiblearray) (SFUNC = array_cat, STYPE = anycompatiblearray);
+CREATE AGGREGATE mid(float8 ORDER BY anyelement) (SFUNC = ordered_set_transition, STYPE = internal, FINALFUNC = percentile_disc_final, FINALFUNC_EXTRA);
+CREATE FUNCTION fnone() RETURNS int LANGUAGE sql AS 'SELECT 1'; CREATE FUNCTION fsome(a int, OUT b int, VARIADIC c text[]) LANGUAGE sql AS 'SELECT 1';
+CREATE PROCEDURE pnone() LANGUAGE sql AS 'SELECT 1'; CREATE PROCEDURE pout(a int, OUT b int, INOUT c text) LANGUAGE sql AS 'SELECT 1, ''x''';
+COMMENT ON AGGREGATE cnt(*) IS 'ours'; COMMENT ON AGGREGATE "odd()"(int) IS 'ours'; COMMENT ON AGGREGATE many(VARIADIC int[]) IS 'ours'; COMMENT ON AGGREGATE anyof(anycompatiblearray) IS 'ours';
+COMMENT ON AGGREGATE mid(float8 ORDER BY anyelement) IS 'left out';
+COMMENT ON FUNCTION fnone() IS 'ours'; COMMENT ON FUNCTION fsome(int, text[]) IS 'ours'; COMMENT ON PROCEDURE pnone() IS 'ours'; COMMENT ON PROCEDURE pout(int, text) IS 'ours';
+DO $$ DECLARE r text; BEGIN FOR r IN SELECT oid::regprocedure FROM pg_proc WHERE pronamespace = 'public'::regnamespace AND proname IN ('cnt', 'odd()', 'many', 'anyof', 'addup', 'fnone', 'fsome', 'pnone', 'pout') LOOP
+  EXECUTE 'ALTER ROUTINE ' || r || ' OWNER TO it_own_reader'; EXECUTE 'REVOKE EXECUTE ON ROUTINE ' || r || ' FROM PUBLIC'; EXECUTE 'GRANT EXECUTE ON ROUTINE ' || r || ' TO it_own_app'; END LOOP; END $$;
+CREATE UNLOGGED TABLE u (id serial PRIMARY KEY, v text COMPRESSION lz4); INSERT INTO u (v) VALUES ('a'), ('b');
+CREATE TYPE zz AS ENUM ('last'); COMMENT ON TYPE zz IS 'ours';
+SQL
+  if [ $src18 = t ]; then pg_load $IT_NAME-pg-src it_own <<'SQL'
+CREATE TABLE nn (a int CONSTRAINT a_there NOT NULL NO INHERIT, b int, c int CONSTRAINT "c there" NOT NULL) WITH (fillfactor = 70, autovacuum_vacuum_max_threshold = 99);
+ALTER TABLE nn ADD CONSTRAINT b_there NOT NULL b NOT VALID;
+COMMENT ON CONSTRAINT a_there ON nn IS 'ours'; INSERT INTO nn VALUES (1, 2, 3);
+SQL
+  fi
+  # Before 18 a child must have the NOT NULL of its parent.
+  [ $src18$dst18 != tt ] || pg_q $IT_NAME-pg-src it_own "CREATE TABLE nn_kid () INHERITS (nn)" >/dev/null
+  want="$(own_comments $IT_NAME-pg-src)"
+  dbdr_pg_src -db=it_own --only=data -fmt=native --schema-output="$w/x.sql" -o="$w/x.zip"
+  local nn="SELECT string_agg(conrelid::regclass || ' ' || conname || ' ' || connoinherit || ' ' || convalidated, ', ' ORDER BY conrelid::regclass::text, conname) FROM pg_constraint WHERE contype = 'n' AND conrelid = 'nn'::regclass"
+  local plain="SELECT string_agg(attname || ' ' || attnotnull, ', ' ORDER BY attnum) FROM pg_attribute WHERE attrelid = 'nn'::regclass AND attnum > 0"
+
+  # A superuser: owners and grants too, and pg_dump sees no difference.
+  own_dump() { docker exec "$1" pg_dump -U postgres --schema-only it_own | grep -v -E '^\\(un)?restrict |^--|it_own_cloud|^$'; }
+  restore_pg_dst -s="$w/x.sql" -d="$w/x.zip" 2>"$w/s.err" || { cat "$w/s.err" >&2; return 1; }
+  expect_eq "pg-not-owner (superuser, comments)" "$want" "$(own_comments $IT_NAME-pg-dst)"
+  if [ $src18 = $dst18 ]; then
+    # nn_kid is made with INHERITS, and mid is on the list of what is left out.
+    expect_eq "pg-not-owner (superuser: only the role that is not there)" 1 "$(grep -c '^warning: not applied' "$w/s.err")"
+    grep -q 'role "it_own_cloud" does not exist' "$w/s.err"
+    pg_q $IT_NAME-pg-src it_own "DROP TABLE IF EXISTS nn_kid; DROP AGGREGATE mid(float8 ORDER BY anyelement)" >/dev/null; pg_q $IT_NAME-pg-dst it_own "DROP TABLE IF EXISTS nn_kid" >/dev/null
+    compare "pg-not-owner (superuser, pg_dump of source and restore)" "$(own_dump $IT_NAME-pg-src)" "$(own_dump $IT_NAME-pg-dst)"
+  fi
+
+  # The login that owns nothing that was there before.
+  pg_q $IT_NAME-pg-dst postgres "DROP DATABASE it_own WITH (FORCE)" >/dev/null; pg_q $IT_NAME-pg-dst postgres "CREATE DATABASE it_own" >/dev/null
+  pg_q $IT_NAME-pg-dst it_own "CREATE EXTENSION citext; CREATE EXTENSION pg_stat_statements; CREATE SCHEMA made; GRANT CREATE ON DATABASE it_own TO it_own_app; GRANT ALL ON SCHEMA public, made TO it_own_app" >/dev/null
+  "$WORK/dbdr" restore -e=postgres -un=it_own_app -pn="$PG_DST" --tls=disable -s="$w/x.sql" -d="$w/x.zip" --no-owner --no-privileges 2>"$w/a.err" || { cat "$w/a.err" >&2; return 1; }
+  for c in "must be owner of database" "must be owner of schema public" "must be owner of schema made" "must be owner of extension citext"; do
+    grep -qF "$c" "$w/a.err" || { echo "FAIL pg-not-owner: no warning: $c" >&2; cat "$w/a.err" >&2; return 1; }
+  done
+  expect_eq "pg-not-owner (every other comment is there)" "$want" "$(own_comments $IT_NAME-pg-dst)"
+  expect_eq "pg-not-owner (aggregates, and the next number of an unlogged sequence)" "$(own_rows $IT_NAME-pg-src)" "$(own_rows $IT_NAME-pg-dst)"
+  expect_eq "pg-not-owner (unlogged, lz4)" "u u l" "$(pg_q $IT_NAME-pg-dst it_own "SELECT (SELECT relpersistence::text FROM pg_class WHERE relname = 'u') || ' ' || (SELECT relpersistence::text FROM pg_class WHERE relname = 'u_id_seq') || ' ' || (SELECT attcompression::text FROM pg_attribute WHERE attrelid = 'u'::regclass AND attname = 'v')" | tr -d '\r')"
+  if [ $src18 = t ] && [ $dst18 = t ]; then
+    expect_eq "pg-not-owner (NOT NULL of PostgreSQL 18)" "nn a_there true true, nn b_there false false, nn c there false true" "$(pg_q $IT_NAME-pg-dst it_own "$nn" | tr -d '\r')"
+    expect_eq "pg-not-owner (warnings)" 4 "$(grep -c '^warning: not applied' "$w/a.err")"
+  elif [ $src18 = t ]; then
+    expect_eq "pg-not-owner (from 18 to an older server: columns)" "a true, b false, c true" "$(pg_q $IT_NAME-pg-dst it_own "$plain" | tr -d '\r')"
+    for c in 'ALTER CONSTRAINT "a_there" NO INHERIT' 'NOT NULL b NOT VALID' 'autovacuum_vacuum_max_threshold' 'COMMENT ON CONSTRAINT a_there'; do
+      grep "^warning: not applied" "$w/a.err" | grep -qF "$c" || { echo "FAIL pg-not-owner: no warning about $c" >&2; cat "$w/a.err" >&2; return 1; }
+    done
+    expect_eq "pg-not-owner (from 18 to an older server: warnings)" 8 "$(grep -c '^warning: not applied' "$w/a.err")"
+  else
+    expect_eq "pg-not-owner (warnings)" 4 "$(grep -c '^warning: not applied' "$w/a.err")"
+  fi
+  pg_done it_own it_own_app it_own_reader it_own_cloud
 }
 
 # ---------------------------------------------------------------- main

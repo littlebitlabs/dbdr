@@ -51,7 +51,8 @@ func columnDetailStatements(c columnDetail) []string {
 		out = append(out, column+"SET STORAGE "+s)
 	}
 	if s := map[string]string{"p": "pglz", "l": "lz4"}[c.Compression]; s != "" {
-		out = append(out, column+"SET COMPRESSION "+s)
+		// PostgreSQL 14, and lz4 only if the server is built with it.
+		out = append(out, optional(column+"SET COMPRESSION "+s))
 	}
 	if c.Statistics != nil {
 		out = append(out, column+fmt.Sprintf("SET STATISTICS %d", *c.Statistics))
@@ -146,11 +147,22 @@ type comment struct {
 	Identity string // the object's name in SQL, as pg_identify_object gives it
 	Text     string
 	Table    string // key of the table or view it belongs to, or ""
+	// Optional: the restore may not own the object, or the server not have
+	// it (see optional).
+	Optional bool
 }
 
 // commentStatement is the COMMENT ON statement, or "" for a type of
 // object no schema file has.
 func commentStatement(c comment) string {
+	s := commentSQL(c)
+	if s != "" && c.Optional {
+		s = optional(s)
+	}
+	return s
+}
+
+func commentSQL(c comment) string {
 	kind := map[string]string{
 		"table": "TABLE", "view": "VIEW", "materialized view": "MATERIALIZED VIEW", "sequence": "SEQUENCE", "index": "INDEX",
 		"table column": "COLUMN", "view column": "COLUMN", "materialized view column": "COLUMN", "composite type column": "COLUMN",
@@ -163,6 +175,11 @@ func commentStatement(c comment) string {
 	case "database":
 		// The database can be restored under another name.
 		return "DO " + quoteLiteral("BEGIN EXECUTE pg_catalog.format('COMMENT ON DATABASE %I IS %L', pg_catalog.current_database(), "+quoteLiteral(c.Text)+"); END")
+	case "aggregate":
+		// CREATE and ALTER ROUTINE take "()" for one without arguments.
+		if rest, ok := strings.CutSuffix(name, "()"); ok {
+			name = rest + "(*)"
+		}
 	case "domain constraint":
 		// "name on schema.domain", both as identifiers: the last " on "
 		// outside quotes is the word.
@@ -192,7 +209,10 @@ func lastWord(s, word string) int {
 
 // introspectComments returns the comments on what a schema file holds.
 // Those that every database or extension starts with are not written: to
-// set them again could need rights the restore does not have.
+// set them again could need rights the restore does not have. Those on what
+// can be there before the restore, and belong to somebody else, are optional:
+// the database, a schema, an extension. So is one on a NOT NULL constraint,
+// which has a name only from PostgreSQL 18 on.
 func introspectComments(ctx context.Context, conn *pgx.Conn) ([]comment, error) {
 	rows, err := conn.Query(ctx, `
 		WITH o AS (
@@ -211,7 +231,9 @@ func introspectComments(ctx context.Context, conn *pgx.Conn) ([]comment, error) 
 		SELECT i.type, i.identity, o.description,
 		       coalesce((SELECT `+tablekey.PostgresSQL("n.nspname", "c.relname")+`
 		                 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE c.oid = o.rel AND c.relkind <> 'c'), ''),
-		       o.classoid = 'pg_class'::regclass AND i.type LIKE '%index' AND EXISTS (SELECT 1 FROM pg_class c WHERE c.oid = o.rel AND c.relkind = 'm')
+		       o.classoid = 'pg_class'::regclass AND i.type LIKE '%index' AND EXISTS (SELECT 1 FROM pg_class c WHERE c.oid = o.rel AND c.relkind = 'm'),
+		       o.classoid IN ('pg_namespace'::regclass, 'pg_extension'::regclass)
+		         OR o.classoid = 'pg_constraint'::regclass AND EXISTS (SELECT 1 FROM pg_constraint con WHERE con.oid = o.objoid AND con.contype = 'n')
 		FROM o CROSS JOIN LATERAL pg_identify_object(o.classoid, o.objoid, o.objsubid) i
 		WHERE coalesce(i.schema, '') NOT IN ('pg_catalog', 'information_schema') AND coalesce(i.schema, '') NOT LIKE 'pg\_%'
 		  AND NOT EXISTS (SELECT 1 FROM pg_depend xd WHERE xd.classid = o.classoid AND xd.objid = o.objoid AND xd.deptype = 'e')
@@ -223,7 +245,7 @@ func introspectComments(ctx context.Context, conn *pgx.Conn) ([]comment, error) 
 		  AND NOT (o.classoid = 'pg_proc'::regclass AND EXISTS (SELECT 1 FROM pg_aggregate a WHERE a.aggfnoid = o.objoid AND `+unsupportedAggregate+`))
 		  AND NOT (o.classoid = 'pg_type'::regclass AND EXISTS (SELECT 1 FROM pg_range r WHERE r.rngtypid = o.objoid AND r.rngcanonical::oid <> 0))
 		UNION ALL
-		SELECT 'database', quote_ident(b.datname), s.description, '', false
+		SELECT 'database', quote_ident(b.datname), s.description, '', false, true
 		FROM pg_shdescription s JOIN pg_database b ON b.oid = s.objoid AND s.classoid = 'pg_database'::regclass
 		WHERE b.datname = current_database()
 		ORDER BY 1, 2`)
@@ -235,7 +257,7 @@ func introspectComments(ctx context.Context, conn *pgx.Conn) ([]comment, error) 
 	for rows.Next() {
 		var c comment
 		var onMatviewIndex bool
-		if err := rows.Scan(&c.Type, &c.Identity, &c.Text, &c.Table, &onMatviewIndex); err != nil {
+		if err := rows.Scan(&c.Type, &c.Identity, &c.Text, &c.Table, &onMatviewIndex, &c.Optional); err != nil {
 			return nil, err
 		}
 		if !onMatviewIndex {

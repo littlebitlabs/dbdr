@@ -2036,10 +2036,20 @@ by hand is 24.8.
   database with the server's default. The schema file has the source's, and
   `dbdr restore` and its `--dry-run` say so if the two differ: text can then
   sort in another order. To have the source's, create the database first.
-- **Postgres: restoring to an older version.** An unlogged sequence needs
-  PostgreSQL 15, `SET COMPRESSION` 14, and a `NOT NULL ... NO INHERIT` 18. The
-  schema file has them only if the source uses them, and an older server
-  refuses the statement.
+- **Postgres: restoring to an older version.** What an older server does not
+  know, and no row depends on, is a warning with the statement, and the
+  restore goes on: an unlogged sequence (15), the compression of a column (14,
+  and `lz4` only where the server has it), newer autovacuum options of a
+  table, and `NOT NULL` with `NO INHERIT` or `NOT VALID` (18). Without the
+  last, the column has no `NOT NULL` there. A restore stops if it would
+  change what the database means: a view with `security_invoker` needs 15, a
+  collation needs a provider and locale that the server has, `VIRTUAL` columns
+  and `NOT ENFORCED` constraints need 18, and before 18 a table that inherits
+  from another needs each `NOT NULL` of it.
+- **Postgres: a database, schema or extension that somebody else made**, as on
+  a managed server. Only its owner may comment on it, so the comment is a
+  warning, and the restore goes on. The login needs `CREATE` on the database
+  and on the schemas; use `--no-owner --no-privileges`.
 - **Names.** Table and column names may have any character, except that a
   portable dump with a ClickHouse name that is not UTF-8 is refused (exit 4)
   before anything is written. If a column has other characters than letters, digits and `_`, a

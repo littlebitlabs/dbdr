@@ -328,12 +328,9 @@ func (c *schemaContents) roles() map[string][]string {
 		}
 		add(sectionGrants, g.Grantee)
 	}
-	for _, p := range c.memberPrivileges {
-		// The object's owner is whoever creates the extension there.
-		if p.Grantee != p.Object.Owner {
-			add(sectionGrants, p.Grantee)
-		}
-	}
+	// Not those of memberPrivileges. A managed service grants its own roles
+	// privileges on the objects of extensions, and no other server has these
+	// roles. Such a GRANT is optional.
 	for _, roles := range out {
 		sort.Strings(roles)
 	}
@@ -360,11 +357,10 @@ func block(w io.Writer, title string, stmts []string) {
 	fmt.Fprintln(w)
 }
 
-// optionalBlock is block for statements that a restore may go on without. It
-// reads the line before each (see sqlFile).
+// optionalBlock is block for statements that are all optional.
 func optionalBlock(w io.Writer, title string, stmts []string) {
 	for i, s := range stmts {
-		stmts[i] = "-- dbdr:optional\n" + s
+		stmts[i] = optional(s)
 	}
 	block(w, title, stmts)
 }

@@ -61,6 +61,33 @@ func optionList(options []string) string {
 	return strings.Join(parts, ", ")
 }
 
+// newerOptions are the storage parameters of a table that came after
+// PostgreSQL 12: with one of them in its CREATE TABLE, an older server would
+// not make the table. They are about when to vacuum, and no row depends on
+// them.
+var newerOptions = map[string]bool{
+	"autovacuum_vacuum_insert_threshold": true, "autovacuum_vacuum_insert_scale_factor": true, // 13
+	"autovacuum_vacuum_max_threshold": true, "vacuum_max_eager_freeze_failure_rate": true, // 18
+}
+
+func splitOptions(options []string) (all, newer []string) {
+	for _, o := range options {
+		name, _, _ := strings.Cut(o, "=")
+		if newerOptions[strings.TrimPrefix(name, "toast.")] {
+			newer = append(newer, o)
+		} else {
+			all = append(all, o)
+		}
+	}
+	return all, newer
+}
+
+// optional marks a statement that a restore goes on without, with a warning,
+// if the server refuses it: one about an object that the restore may not have
+// made, and so may not change, or one that an older server does not know and
+// that no row and no other object depends on.
+func optional(statement string) string { return "-- dbdr:optional\n" + statement }
+
 func using(accessMethod string) string {
 	if accessMethod == "" {
 		return ""
@@ -95,7 +122,16 @@ func createTableStatement(e *entity) string {
 	if e.PartitionKey != "" {
 		b.WriteString(" PARTITION BY " + e.PartitionKey)
 	}
-	b.WriteString(using(e.AccessMethod) + withOptions(e.Options))
+	options, newer := splitOptions(e.Options)
+	b.WriteString(using(e.AccessMethod) + withOptions(options))
+	for _, o := range newer {
+		b.WriteString(";\n" + optional(fmt.Sprintf("ALTER TABLE %s SET (%s)", e.qualifiedName(), optionList([]string{o}))))
+	}
+	for _, c := range e.Columns {
+		if c.NoInherit {
+			b.WriteString(";\n" + optional(fmt.Sprintf("ALTER TABLE %s ALTER CONSTRAINT %s NO INHERIT", e.qualifiedName(), quoteIdent(c.NotNullName))))
+		}
+	}
 
 	if !e.indexesAfterData() {
 		for _, idx := range e.IndexDefs {
@@ -137,8 +173,9 @@ func columnDDL(c column) string {
 		parts = append(parts, "DEFAULT", c.Default)
 	}
 	switch {
-	case c.NotNull18 != "":
-		parts = append(parts, c.NotNull18)
+	case c.NotNullName != "":
+		// An older server takes the name and forgets it.
+		parts = append(parts, "CONSTRAINT", quoteIdent(c.NotNullName), "NOT NULL")
 	case c.NotNull:
 		parts = append(parts, "NOT NULL")
 	}
@@ -162,12 +199,11 @@ func createSequenceStatement(e *entity) string {
 		cycle = fmt.Sprintf(" CACHE %d", e.SeqCache) + cycle
 	}
 	var b strings.Builder
-	unlogged := ""
-	if e.Unlogged {
-		unlogged = "UNLOGGED "
+	fmt.Fprintf(&b, "CREATE SEQUENCE %s AS %s START WITH %d INCREMENT BY %d MINVALUE %d MAXVALUE %d%s",
+		e.qualifiedName(), e.SeqDataType, e.SeqStart, e.SeqIncrement, e.SeqMin, e.SeqMax, cycle)
+	if e.Unlogged { // PostgreSQL 15
+		b.WriteString(";\n" + optional(fmt.Sprintf("ALTER SEQUENCE %s SET UNLOGGED", e.qualifiedName())))
 	}
-	fmt.Fprintf(&b, "CREATE %sSEQUENCE %s AS %s START WITH %d INCREMENT BY %d MINVALUE %d MAXVALUE %d%s",
-		unlogged, e.qualifiedName(), e.SeqDataType, e.SeqStart, e.SeqIncrement, e.SeqMin, e.SeqMax, cycle)
 	if s := setvalStatement(e); s != "" {
 		b.WriteString(";\n" + s)
 	}
@@ -242,7 +278,11 @@ func notValidStatements(ordered []*entity) []string {
 	var out []string
 	for i := len(ordered) - 1; i >= 0; i-- {
 		for _, c := range ordered[i].NotValid {
-			out = append(out, fmt.Sprintf("ALTER TABLE %s ADD CONSTRAINT %s %s", ordered[i].qualifiedName(), quoteIdent(c.Name), c.Def))
+			s := fmt.Sprintf("ALTER TABLE %s ADD CONSTRAINT %s %s", ordered[i].qualifiedName(), quoteIdent(c.Name), c.Def)
+			if strings.HasPrefix(c.Def, "NOT NULL ") { // PostgreSQL 18
+				s = optional(s)
+			}
+			out = append(out, s)
 		}
 	}
 	return out

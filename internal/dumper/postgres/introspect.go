@@ -230,15 +230,14 @@ func introspectColumns(ctx context.Context, conn *pgx.Conn, entities []*entity) 
 		       COALESCE(to_jsonb(a)->>'attgenerated', ''),
 		       COALESCE(CASE WHEN a.attcollation <> 0 AND a.attcollation <> t.typcollation
 		                     THEN `+collationName("a.attcollation")+` END, ''),
-		       COALESCE((SELECT CASE WHEN con.conname <> c.relname || '_' || a.attname || '_not_null'
-		                             THEN 'CONSTRAINT ' || quote_ident(con.conname) || ' ' ELSE '' END || 'NOT NULL'
-		                        || CASE WHEN con.connoinherit THEN ' NO INHERIT' ELSE '' END
-		                 FROM pg_constraint con WHERE con.conrelid = c.oid AND con.contype = 'n' AND con.conkey = ARRAY[a.attnum]), '')
+		       COALESCE(nn.conname::text, ''), COALESCE(nn.connoinherit, false)
 		FROM pg_attribute a
 		JOIN pg_class c ON c.oid = a.attrelid
 		JOIN pg_namespace n ON n.oid = c.relnamespace
 		JOIN pg_type t ON t.oid = a.atttypid
 		LEFT JOIN pg_attrdef ad ON ad.adrelid = a.attrelid AND ad.adnum = a.attnum
+		LEFT JOIN pg_constraint nn ON nn.conrelid = c.oid AND nn.contype = 'n' AND nn.conkey = ARRAY[a.attnum]
+		     AND (nn.connoinherit OR nn.conname <> c.relname || '_' || a.attname || '_not_null')
 		WHERE c.relkind IN ('r', 'p')
 		  AND a.attnum > 0 AND NOT a.attisdropped
 		ORDER BY n.nspname, c.relname, a.attnum`)
@@ -251,7 +250,7 @@ func introspectColumns(ctx context.Context, conn *pgx.Conn, entities []*entity) 
 		var schema, name string
 		var col column
 		var identity, generated string
-		if err := rows.Scan(&schema, &name, &col.Name, &col.Type, &col.NotNull, &col.Default, &col.Comment, &identity, &generated, &col.Collation, &col.NotNull18); err != nil {
+		if err := rows.Scan(&schema, &name, &col.Name, &col.Type, &col.NotNull, &col.Default, &col.Comment, &identity, &generated, &col.Collation, &col.NotNullName, &col.NoInherit); err != nil {
 			return fmt.Errorf("scan pg_attribute row: %w", err)
 		}
 		e, ok := byKey[tablekey.Postgres(schema, name)]
@@ -323,7 +322,7 @@ func introspectConstraintsAndIndexes(ctx context.Context, conn *pgx.Conn, entiti
 		}
 		for i := range e.Columns {
 			if e.Columns[i].Name == notNull {
-				e.Columns[i].NotNull, e.Columns[i].NotNull18 = false, ""
+				e.Columns[i].NotNull, e.Columns[i].NotNullName, e.Columns[i].NoInherit = false, "", false
 			}
 		}
 		switch {

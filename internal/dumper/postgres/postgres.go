@@ -308,7 +308,12 @@ func (d *Dumper) Exec(ctx context.Context, statement string) error {
 			return err
 		}
 		if _, err := maint.Exec(ctx, fmt.Sprintf("CREATE DATABASE %s", quoteIdent(name))); err != nil && !isDuplicateDatabase(err) {
-			return fmt.Errorf("create database %q: %w", name, err)
+			// The server looks at the right to create one first, and only
+			// then whether it is there.
+			var there bool
+			if !isInsufficientPrivilege(err) || maint.QueryRow(ctx, "SELECT EXISTS (SELECT 1 FROM pg_database WHERE datname = $1)", name).Scan(&there) != nil || !there {
+				return fmt.Errorf("create database %q: %w", name, err)
+			}
 		}
 		d.currentDatabase = name
 		// Ensure the connection is dialed now so a later Exec on this

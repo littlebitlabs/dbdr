@@ -19,8 +19,9 @@ type schemaStmt struct {
 	Section string
 	// Optional: the restore goes on if the server refuses it. A line
 	// "-- dbdr:optional" comes before such a statement. It is about an object
-	// of an extension, which may be another version at the destination, or
-	// not the login's to change (bug 0032).
+	// that the restore did not make, and may not change, or that is another
+	// version there (an extension's), or it needs a newer server (bugs 0026
+	// and 0032).
 	Optional bool
 }
 

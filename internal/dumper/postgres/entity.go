@@ -30,10 +30,13 @@ type column struct {
 
 	// Not part of what a row is made of, so not of the shape an increment
 	// compares (see shape).
-	Collation string  `json:"-"` // in SQL; "" if it is the type's own
-	NotNull18 string  `json:"-"` // PostgreSQL 18: a NOT NULL constraint's clause, if it is not the one a new column has
-	Sequence  *entity `json:"-"` // an identity column's sequence
-	Comment   string  // col_description() result; "" if the column has no comment
+	Collation string `json:"-"` // in SQL; "" if it is the type's own
+	// PostgreSQL 18: the name of the NOT NULL constraint, if it is not the one
+	// a new column has or if NoInherit is set, for which it is needed.
+	NotNullName string  `json:"-"`
+	NoInherit   bool    `json:"-"`
+	Sequence    *entity `json:"-"` // an identity column's sequence
+	Comment     string  // col_description() result; "" if the column has no comment
 
 	// Identity is "ALWAYS", "BY DEFAULT", or "" (not an identity column;
 	// a plain nextval() default, if any, is in Default instead). Mirrors

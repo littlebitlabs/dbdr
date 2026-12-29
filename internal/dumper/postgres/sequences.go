@@ -177,7 +177,7 @@ func identityPersistence(seqs []*entity, tables map[string]*entity, serverVersio
 		if s.Unlogged {
 			word = "UNLOGGED"
 		}
-		out = append(out, fmt.Sprintf("ALTER SEQUENCE %s SET %s", s.qualifiedName(), word))
+		out = append(out, optional(fmt.Sprintf("ALTER SEQUENCE %s SET %s", s.qualifiedName(), word)))
 	}
 	return out
 }

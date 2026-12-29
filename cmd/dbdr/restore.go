@@ -477,7 +477,7 @@ func execStatements(ctx context.Context, d dumper.Dumper, cfg *config.Config, ph
 		if err := cfg.Loaded.Step(phase, session(stmt), func() error {
 			err := d.Exec(ctx, stmt)
 			if t, ok := d.(dumper.ExtensionTeller); ok && optional[stmt] && t.Refused(err) {
-				fmt.Fprintf(safe.Stderr, "warning: not applied, and the restore goes on: %s\n  %v\n  It is about an object of an extension. Run it yourself, as a role that may, if this database needs it\n", stmt, err)
+				fmt.Fprintf(safe.Stderr, "warning: not applied, and the restore goes on: %s\n  %v\n  The object is not one that this login may change, or the server does not have or know it. Run it yourself, as a role that may, if this database needs it\n", stmt, err)
 				return nil
 			}
 			return err

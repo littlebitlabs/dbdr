@@ -285,11 +285,31 @@ provider. The query runs against an empty catalog.
   name. An archive by an older dbdr does not say where the schema's name ends.
   The restore asks the server, and refuses (exit 4) if two tables there read
   the same, as in v0.23.2.
+- **Statements that may be refused.** The final review found that a restore
+  which worked with v0.23.2 could stop at a statement that is new here. Such a
+  statement now has the line `-- dbdr:optional` before it (see
+  [bug 0032](0032-extension-objects-design.md)): the restore prints it with the
+  server's error, and goes on.
+  - A login that does not own the database, a schema or an extension may not
+    comment on it.
+  - An older server does not know `SET UNLOGGED` for a sequence, `SET
+    COMPRESSION`, newer autovacuum options, `NO INHERIT` or `NOT VALID` of a
+    `NOT NULL`, or a comment on a `NOT NULL`. These are statements of their own
+    now, so the table or sequence is made in any case. PostgreSQL 18 sets `NO
+    INHERIT` with `ALTER TABLE .. ALTER CONSTRAINT`.
+  - A view with `security_invoker` and a collation still stop the restore where
+    the server cannot make them. Without them the view would give other rights,
+    and text would compare differently.
+- `COMMENT ON AGGREGATE` needs `(*)` for an aggregate without arguments. `ALTER`,
+  `GRANT` and `REVOKE` on a `ROUTINE`, and `DROP ROUTINE`, take `()`.
+- A restore no longer needs `CREATEDB` if the database is there. The server looks
+  at that right before it says that the database exists.
 - `testdata/catalogs.txt` is the list of catalogs. A unit test compares it with
   the queries, and `pg-schema-complete` with the server.
 
-Integration cases: `ch-sql-types`, `pg-dotted-names`, `pg-schema-complete` and
-`pg-reported`.
+Integration cases: `ch-sql-types`, `pg-dotted-names`, `pg-schema-complete`,
+`pg-reported` and `pg-not-owner`. The last was also run from PostgreSQL 18 to
+17 (`PG_DST_IMAGE`). A server older than 17 was not at hand.
 
 ClickHouse 24.8 was tested after the merge: there `formatRowNoNewline` cuts off
 the last character of a row, so `formatRow` is used, and dbdr checks that each
