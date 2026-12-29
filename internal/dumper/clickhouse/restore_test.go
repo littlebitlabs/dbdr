@@ -42,6 +42,8 @@ type fakeServer struct {
 	noOwn  bool     // the server shows no such table
 	tables []string // the table of each count, insert and truncate, as SQL names
 
+	columns string // answer to the lookup of a table's columns (JSONEachRow)
+
 	inserts int
 }
 
@@ -74,6 +76,8 @@ func (f *fakeServer) handler(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		_, _ = io.WriteString(w, "0\n")
+	case strings.HasPrefix(stmt, "SELECT name, default_kind FROM system.columns"):
+		_, _ = io.WriteString(w, f.columns)
 	case strings.HasPrefix(stmt, "SELECT count() FROM system.tables"):
 		f.seen = append(f.seen, "exists "+stmt[strings.Index(stmt, "name = "):])
 		n := "1\n"

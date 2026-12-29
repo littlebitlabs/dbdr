@@ -32,6 +32,7 @@
 #        portable-missing-file                         (bug 0020)
 #        portable-schemas                              (bug 0021)
 #        portable-values                               (bugs 0027, 0028)
+#        pg-not-valid ch-materialized                  (bug 0028)
 #   and one per feature:
 #        pg-password-file                              (issue #26)
 #        pg-left-out                                   (issue #39)
@@ -100,7 +101,7 @@ CASES=()
 for arg in "$@"; do
   case "$arg" in
     --keep) KEEP=1 ;;
-    -h|--help) sed -n '2,73p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,74p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) CASES+=("$arg") ;;
   esac
 done
@@ -111,7 +112,7 @@ ALL_CASES=(ch-sql ch-native ch-portable-ch ch-portable-pg pg-native pg-portable-
   pg-objects pg-load-order pg-row-security load-limits pg-vector ch-encrypt pg-encrypt
   s3-formats s3-failures resume-dump resume-restore ch-incremental pg-incremental
   portable-missing-file portable-schemas ch-mv-inner ch-mv-target hostile-names
-  portable-values)
+  portable-values pg-not-valid ch-materialized)
 [ ${#CASES[@]} -eq 0 ] && CASES=("${ALL_CASES[@]}")
 for c in "${CASES[@]}"; do
   [[ " ${ALL_CASES[*]} " == *" $c "* ]] || { echo "unknown case: $c" >&2; exit 2; }
@@ -4062,6 +4063,96 @@ SQL
   else echo "skip portable-values (an older dbdr, IT_OLD_DBDR): not given"; fi
   pg_done it_val; pg_done it_valc
   ch_q $IT_NAME-ch-src "DROP DATABASE it_val SYNC"; ch_q $IT_NAME-ch-src "DROP DATABASE it_valc SYNC"
+}
+
+# Constraints that the rows of the source break (bug 0028).
+case_pg-not-valid() {
+  pg_fresh it_nv
+  pg_load $IT_NAME-pg-src it_nv <<'SQL'
+CREATE DOMAIN pos AS int;
+CREATE TABLE plain (id int PRIMARY KEY, v int, p pos, w int CONSTRAINT w_ok CHECK (w > 0));
+INSERT INTO plain VALUES (1, -1, -1, 1);
+ALTER DOMAIN pos ADD CONSTRAINT pos_ok CHECK (VALUE > 0) NOT VALID;
+ALTER TABLE plain ADD CONSTRAINT v_ok CHECK (v > 0) NOT VALID;
+CREATE TABLE top (id int, v int) PARTITION BY RANGE (id);
+CREATE TABLE part1 PARTITION OF top FOR VALUES FROM (0) TO (10);
+CREATE TABLE part2 PARTITION OF top FOR VALUES FROM (10) TO (20);
+INSERT INTO top VALUES (1, -1), (11, -1);
+ALTER TABLE part1 ADD CONSTRAINT both_ok CHECK (v > 0) NOT VALID;
+ALTER TABLE top ADD CONSTRAINT both_ok CHECK (v > 0) NOT VALID;
+ALTER TABLE top ADD CONSTRAINT top_ok CHECK (v > 1) NOT VALID;
+CREATE TABLE par (id int, v int); CREATE TABLE chi () INHERITS (par); INSERT INTO chi VALUES (1, -1);
+ALTER TABLE chi ADD CONSTRAINT inh_ok CHECK (v > 0) NOT VALID; ALTER TABLE par ADD CONSTRAINT inh_ok CHECK (v > 0) NOT VALID;
+ANALYZE;
+SQL
+  local q="SELECT coalesce(nullif(conrelid::regclass::text, '-'), contypid::regtype::text), conname, convalidated, conislocal, coninhcount, pg_get_constraintdef(oid) FROM pg_constraint WHERE connamespace = 'public'::regnamespace AND contype <> 'n' OR conname LIKE '%nn' ORDER BY 1, 2"
+  if [ "$(pg_q $IT_NAME-pg-src it_nv "SHOW server_version_num")" -ge 180000 ]; then
+    pg_q $IT_NAME-pg-src it_nv "INSERT INTO plain VALUES (2, NULL, 1, 1); ALTER TABLE plain ADD CONSTRAINT v_nn NOT NULL v NOT VALID; ALTER TABLE plain ADD CONSTRAINT id_ne CHECK (id > 5) NOT ENFORCED; ALTER TABLE top ADD CONSTRAINT top_nn NOT NULL v NOT VALID" >/dev/null
+  fi
+  local fmt rows="SELECT * FROM plain ORDER BY id" want
+  want="$(pg_q $IT_NAME-pg-src it_nv "$q"; pg_q $IT_NAME-pg-src it_nv "$rows"; pg_q $IT_NAME-pg-src it_nv "SELECT * FROM top ORDER BY id")"
+  dbdr_pg_src -db=it_nv --only=data -fmt=native --schema-output="$WORK/nv.sql" -o="$WORK/nv.zip"
+  restore_pg_dst -s="$WORK/nv.sql" -d="$WORK/nv.zip"
+  compare "pg-not-valid (rows and constraints)" "$want" "$(pg_q $IT_NAME-pg-dst it_nv "$q"; pg_q $IT_NAME-pg-dst it_nv "$rows"; pg_q $IT_NAME-pg-dst it_nv "SELECT * FROM top ORDER BY id")"
+  expect_fail "pg-not-valid (table, a new row)" v_ok pg_q $IT_NAME-pg-dst it_nv "INSERT INTO plain VALUES (9, -5, 1, 1)"
+  expect_fail "pg-not-valid (domain, a new row)" pos_ok pg_q $IT_NAME-pg-dst it_nv "INSERT INTO plain VALUES (9, 5, -1, 1)"
+  expect_fail "pg-not-valid (partition, a new row)" top_ok pg_q $IT_NAME-pg-dst it_nv "INSERT INTO part2 VALUES (12, 1)"
+  pg_done it_nv
+}
+
+# The values of MATERIALIZED columns, which the server computed anew at the
+# destination (bug 0028).
+case_ch-materialized() {
+  ch_fresh it_mat
+  ch_multi $IT_NAME-ch-src <<'SQL'
+CREATE TABLE it_mat.t (id UInt32, r UInt64 MATERIALIZED rand64(), at DateTime64(6, 'UTC') MATERIALIZED now64(6), twice UInt32 MATERIALIZED id * 2, al UInt32 ALIAS id + 1, ep UInt32 EPHEMERAL 3) ENGINE = MergeTree ORDER BY id;
+INSERT INTO it_mat.t SELECT number FROM numbers(3000);
+CREATE TABLE it_mat.plain (id UInt32) ENGINE = MergeTree ORDER BY id;
+INSERT INTO it_mat.plain SELECT number FROM numbers(10);
+CREATE MATERIALIZED VIEW it_mat.mv (id UInt32, r UInt64 MATERIALIZED rand64()) ENGINE = MergeTree ORDER BY id AS SELECT id FROM it_mat.plain;
+INSERT INTO it_mat.plain SELECT number + 10 FROM numbers(10);
+SQL
+  local q="SELECT (SELECT sum(cityHash64(id, r, at, twice)) FROM it_mat.t), (SELECT count() FROM it_mat.plain), (SELECT sum(cityHash64(id, r)) FROM it_mat.mv)" want
+  want="$(ch_q $IT_NAME-ch-src "$q")"
+
+  dbdr_ch_src -db=it_mat --split-insert-size=500 --fetch-batch-size=1000 -o="$WORK/mat.sql"
+  dbdr_ch_src -db=it_mat --only=data -fmt=native --fetch-batch-size=1000 --schema-output="$WORK/mats.sql" -o="$WORK/mat.zip"
+  expect_eq "ch-materialized (tables with a column list)" "mv t" "$(unzip -p "$WORK/mat.zip" it_mat/columns.json | python3 -c 'import json, sys; print(*sorted(json.load(sys.stdin)["tables"]))')"
+  restore_ch_dst -s="$WORK/mats.sql" -d="$WORK/mat.zip"
+  compare "ch-materialized (native)" "$want" "$(ch_q $IT_NAME-ch-dst "$q")"
+  ch_q $IT_NAME-ch-dst "DROP DATABASE it_mat SYNC"
+
+  # Without the view: a file that is replayed sets it off.
+  dbdr_ch_src -db=it_mat --include-table=t --split-insert-size=500 --fetch-batch-size=1000 -o="$WORK/mat-t.sql"
+  ch_multi $IT_NAME-ch-dst < "$WORK/mat-t.sql"
+  local qt="SELECT count(), sum(cityHash64(id, r, at, twice)) FROM it_mat.t"
+  compare "ch-materialized (sql)" "$(ch_q $IT_NAME-ch-src "$qt")" "$(ch_q $IT_NAME-ch-dst "$qt")"
+  ch_q $IT_NAME-ch-dst "DROP DATABASE it_mat SYNC"
+
+  rc_is "ch-materialized (portable, what is left out)" 0 "it_mat.t.al: ALIAS column, holds no data, left out" \
+    dbdr_ch_src -db=it_mat --only=data -fmt=portable --fetch-batch-size=1000 --include-table=t --schema-output="$WORK/mat.dbschema" -o="$WORK/mat.dbdata"
+  restore_ch_dst -s="$WORK/mat.dbschema" -d="$WORK/mat.dbdata"
+  compare "ch-materialized (portable)" "$(ch_q $IT_NAME-ch-src "$qt")" "$(ch_q $IT_NAME-ch-dst "$qt")"
+  ch_q $IT_NAME-ch-dst "DROP DATABASE it_mat SYNC"
+
+  # A destination that computes the column, or has it not.
+  ch_q $IT_NAME-ch-dst "CREATE DATABASE it_mat"
+  ch_q $IT_NAME-ch-dst "CREATE TABLE it_mat.t (id UInt32, r UInt64 MATERIALIZED 7, at UInt8 ALIAS 1, more UInt8 MATERIALIZED 9) ENGINE = MergeTree ORDER BY id"
+  local out; out="$(restore_ch_dst -db=it_mat -d="$WORK/mat.zip" --include-table=t 2>&1)" || { echo "$out" >&2; return 1; }
+  [[ "$out" == *'does not store column(s) "at", "twice" of the archive, left out'* && "$out" == *'no values of the MATERIALIZED column(s) "more"'* ]] || { echo "FAIL ch-materialized (another table): $out" >&2; return 1; }
+  expect_eq "ch-materialized (another table)" "$(ch_q $IT_NAME-ch-src "SELECT sum(cityHash64(id, r)) FROM it_mat.t") 9" "$(ch_q $IT_NAME-ch-dst "SELECT sum(cityHash64(id, r)), any(more) FROM it_mat.t" | tr '\t' ' ')"
+  ch_q $IT_NAME-ch-dst "DROP DATABASE it_mat SYNC"
+
+  # An archive by v0.23.1, which left the values out.
+  local old="$ROOT/cmd/dbdr/testdata/v0.23.1"
+  rc_is "ch-materialized (archive by v0.23.1)" 0 'no values of the MATERIALIZED column(s) "m"; the server computed them anew' restore_ch_dst -s="$old/materialized.sql" -d="$old/materialized.zip"
+  expect_eq "ch-materialized (archive by v0.23.1, values)" "0 100 1 101 2 102" "$(ch_q $IT_NAME-ch-dst "SELECT id, m FROM it_mat.t ORDER BY id" | tr '\t\n' '  ' | sed 's/ $//')"
+  if [ -n "${IT_OLD_DBDR:-}" ]; then
+    ch_q $IT_NAME-ch-dst "DROP DATABASE it_mat SYNC"
+    "$IT_OLD_DBDR" restore -un=default -pn="$CH_DST_TCP" --http-port="$CH_DST_HTTP" --tls=disable -s="$WORK/mats.sql" -d="$WORK/mat.zip"
+    expect_eq "ch-materialized (loaded by the older dbdr)" "3000 8997000 3000" "$(ch_q $IT_NAME-ch-dst "SELECT count(), sum(twice), uniqExact(r) FROM it_mat.t" | tr '\t' ' ')"
+  else echo "skip ch-materialized (an older dbdr, IT_OLD_DBDR): not given"; fi
+  ch_q $IT_NAME-ch-src "DROP DATABASE it_mat SYNC"; ch_q $IT_NAME-ch-dst "DROP DATABASE IF EXISTS it_mat SYNC"
 }
 
 # ---------------------------------------------------------------- main

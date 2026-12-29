@@ -1786,6 +1786,11 @@ by hand is 24.8.
 - Named `Tuple` columns are formatted from a Go map, so element order in
   the emitted literal is not guaranteed to match the tuple's declared field
   order. Unnamed tuples and arrays are unaffected.
+- **`MATERIALIZED` columns (ClickHouse).** A dump holds their values and a
+  restore stores them (v0.24.1). An archive from before has none, and the
+  server computes the column anew at the destination, which for `now()` or
+  `rand()` gives other values; the restore names such columns. `dbdr verify`
+  does not see them: its checksum covers the columns of `SELECT *`.
 - Cross-database dependencies (e.g. a dictionary sourced from a different
   database) are not resolved; only relationships within the dumped
   database are ordered.

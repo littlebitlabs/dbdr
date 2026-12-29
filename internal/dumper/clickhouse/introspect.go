@@ -79,7 +79,7 @@ func introspect(ctx context.Context, conn driver.Conn, database string) ([]*enti
 	}
 
 	addStatementDependencies(order)
-	return order, nil
+	return order, readMaterialized(ctx, conn, database, order)
 }
 
 // addStatementDependencies adds the dependencies that system.tables does

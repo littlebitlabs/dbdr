@@ -208,6 +208,20 @@ func sortedForeignKeys(e *entity) []namedDef {
 	return fks
 }
 
+// notValidStatements returns the statements that add the constraints of
+// tables that are not valid, for tables in the given (dependency) order.
+// Children come first: PostgreSQL then merges the parent's with theirs,
+// and refuses a child's that it has from its parent already.
+func notValidStatements(ordered []*entity) []string {
+	var out []string
+	for i := len(ordered) - 1; i >= 0; i-- {
+		for _, c := range ordered[i].NotValid {
+			out = append(out, fmt.Sprintf("ALTER TABLE %s ADD CONSTRAINT %s %s", ordered[i].qualifiedName(), quoteIdent(c.Name), c.Def))
+		}
+	}
+	return out
+}
+
 // foreignKeyStatements returns the statements that add every foreign
 // key, for tables in the given order and by constraint name within a
 // table. They run after every table has been created and every

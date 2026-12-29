@@ -250,11 +250,17 @@ func introspectConstraintsAndIndexes(ctx context.Context, conn *pgx.Conn, entiti
 
 	conRows, err := conn.Query(ctx, `
 		SELECT n.nspname, c.relname, con.conname, pg_get_constraintdef(con.oid),
-		       con.contype = 'f', con.conparentid <> 0
+		       con.contype = 'f', con.conparentid <> 0,
+		       con.contype IN ('c', 'n') AND NOT con.convalidated, con.conislocal,
+		       CASE con.contype WHEN 'n' THEN (SELECT a.attname::text FROM pg_attribute a
+		                                       WHERE a.attrelid = con.conrelid AND a.attnum = con.conkey[1]) ELSE '' END
 		FROM pg_constraint con
 		JOIN pg_class c ON c.oid = con.conrelid
 		JOIN pg_namespace n ON n.oid = c.relnamespace
-		WHERE con.contype IN ('p', 'u', 'c', 'f')
+		WHERE (con.contype IN ('p', 'u', 'c', 'f')
+		       -- PostgreSQL 18 has a NOT NULL that is not valid. The others
+		       -- are written with their column.
+		       OR con.contype = 'n' AND NOT con.convalidated)
 		  -- A foreign key that references a partitioned table has one more
 		  -- pg_constraint row per partition, on the same referencing
 		  -- table. They are created by Postgres from the one real
@@ -269,15 +275,25 @@ func introspectConstraintsAndIndexes(ctx context.Context, conn *pgx.Conn, entiti
 
 	for conRows.Next() {
 		var schema, name, conname, def string
-		var foreignKey, fromParent bool
-		if err := conRows.Scan(&schema, &name, &conname, &def, &foreignKey, &fromParent); err != nil {
+		var notNull string // the column of a NOT NULL constraint
+		var foreignKey, fromParent, notValid, local bool
+		if err := conRows.Scan(&schema, &name, &conname, &def, &foreignKey, &fromParent, &notValid, &local, &notNull); err != nil {
 			return fmt.Errorf("scan pg_constraint row: %w", err)
 		}
 		e, ok := byKey[schema+"."+name]
 		if !ok {
 			continue
 		}
+		for i := range e.Columns {
+			if e.Columns[i].Name == notNull {
+				e.Columns[i].NotNull = false
+			}
+		}
 		switch {
+		case notValid && !local:
+			// Adding the parent's gives it to the child as well.
+		case notValid:
+			e.NotValid = append(e.NotValid, namedDef{Name: conname, Def: def})
 		case !foreignKey:
 			e.Constraints = append(e.Constraints, namedDef{Name: conname, Def: def})
 		case fromParent:

@@ -47,6 +47,8 @@ type schemaItem struct {
 	Create string // the statement(s), without the final ";"
 	Drop   string // the DROP statement --add-drop-statement writes
 
+	NotValid []string // the statements that add a domain's constraints that are not valid
+
 	Entity *entity // set for a table, view or sequence
 }
 
@@ -299,6 +301,7 @@ type domainDef struct {
 	Default      string
 	NotNull      bool
 	Checks       []namedDef
+	NotValid     []namedDef // to be added after the rows
 }
 
 func domainStatement(d domainDef) string {
@@ -360,6 +363,16 @@ func rangeStatement(r rangeDef) string {
 func collationName(oid string) string {
 	return fmt.Sprintf(`(SELECT quote_ident(cn.nspname) || '.' || quote_ident(co.collname)
 		FROM pg_collation co JOIN pg_namespace cn ON cn.oid = co.collnamespace WHERE co.oid = %s)`, oid)
+}
+
+// domainNotValidStatements returns the statements that add d's constraints
+// that are not valid.
+func domainNotValidStatements(d domainDef) []string {
+	var out []string
+	for _, c := range d.NotValid {
+		out = append(out, fmt.Sprintf("ALTER DOMAIN %s ADD CONSTRAINT %s %s", qualified(d.Schema, d.Name), quoteIdent(c.Name), c.Def))
+	}
+	return out
 }
 
 // introspectTypes returns the enum, domain, composite and range types
@@ -424,7 +437,8 @@ func introspectTypes(ctx context.Context, conn *pgx.Conn) ([]*schemaItem, error)
 		       coalesce(CASE WHEN t.typcollation <> 0 AND t.typcollation <> bt.typcollation
 		                     THEN `+collationName("t.typcollation")+` END, ''),
 		       ARRAY(SELECT con.conname::text FROM pg_constraint con WHERE con.contypid = t.oid AND con.contype = 'c' ORDER BY con.conname),
-		       ARRAY(SELECT pg_get_constraintdef(con.oid) FROM pg_constraint con WHERE con.contypid = t.oid AND con.contype = 'c' ORDER BY con.conname)
+		       ARRAY(SELECT pg_get_constraintdef(con.oid) FROM pg_constraint con WHERE con.contypid = t.oid AND con.contype = 'c' ORDER BY con.conname),
+		       ARRAY(SELECT con.convalidated FROM pg_constraint con WHERE con.contypid = t.oid AND con.contype = 'c' ORDER BY con.conname)
 		FROM pg_type t JOIN pg_namespace n ON n.oid = t.typnamespace JOIN pg_type bt ON bt.oid = t.typbasetype
 		WHERE `+userNamespace+` AND t.typtype = 'd' AND `+notExt)
 	if err != nil {
@@ -433,15 +447,22 @@ func introspectTypes(ctx context.Context, conn *pgx.Conn) ([]*schemaItem, error)
 	for rows.Next() {
 		var d domainDef
 		var names, defs []string
-		if err := rows.Scan(&d.Schema, &d.Name, &d.BaseType, &d.NotNull, &d.Default, &d.Collation, &names, &defs); err != nil {
+		var valid []bool
+		if err := rows.Scan(&d.Schema, &d.Name, &d.BaseType, &d.NotNull, &d.Default, &d.Collation, &names, &defs, &valid); err != nil {
 			rows.Close()
 			return nil, err
 		}
 		for i := range names {
-			d.Checks = append(d.Checks, namedDef{Name: names[i], Def: defs[i]})
+			def := namedDef{Name: names[i], Def: defs[i]}
+			if valid[i] {
+				d.Checks = append(d.Checks, def)
+			} else {
+				d.NotValid = append(d.NotValid, def)
+			}
 		}
 		it := typeItem(d.Schema, d.Name, "Domain", domainStatement(d))
 		it.Drop = "DROP DOMAIN IF EXISTS " + it.Name
+		it.NotValid = domainNotValidStatements(d)
 		items = append(items, it)
 	}
 	rows.Close()

@@ -32,6 +32,7 @@ type nativeLoader struct {
 	client *http.Client
 	cfg    *config.Config
 	hidden hiddenTables
+	said   map[string]bool // what say has printed
 
 	// sleep waits between attempts; nil means time.Sleep. Tests replace it.
 	sleep func(time.Duration)
@@ -50,7 +51,10 @@ func newNativeLoader(cfg *config.Config) (*nativeLoader, error) {
 func (d *Dumper) loader(cfg *config.Config) (*nativeLoader, error) {
 	l, err := newNativeLoader(cfg)
 	if err == nil {
-		l.hidden = d.hidden
+		if d.said == nil {
+			d.said = map[string]bool{}
+		}
+		l.hidden, l.said = d.hidden, d.said
 	}
 	return l, err
 }
@@ -190,7 +194,12 @@ func (l *nativeLoader) load(ctx context.Context, database, table string, open fu
 		return fmt.Errorf("load %s: look up dependent views: %w", name, err)
 	}
 
-	insert := fmt.Sprintf("INSERT INTO %s FORMAT Native", l.tableName(database, table))
+	dest, err := l.destKinds(ctx, database, table)
+	if err != nil {
+		return fmt.Errorf("load %s: look up its columns: %w", name, err)
+	}
+	insert, notes := insertStatement(l.tableName(database, table), l.cfg.DumpColumns[database+"/"+table], dest)
+	l.say(name, notes)
 	maxAttempts := l.cfg.FetchRetries + 1
 	if maxAttempts < 1 {
 		maxAttempts = 1

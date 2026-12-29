@@ -431,6 +431,12 @@ func (d *Dumper) dumpSchema(ctx context.Context, w io.Writer, cfg *config.Config
 
 	block(w, "Indexes (built once, after the rows are loaded)", indexStatements(ordered))
 
+	var notValid []string
+	for _, it := range c.items {
+		notValid = append(notValid, it.NotValid...)
+	}
+	block(w, "Constraints that are not valid (the rows were never checked against them)", append(notValid, notValidStatements(ordered)...))
+
 	// Foreign keys go in once every table exists, every partition is
 	// attached and the rows are loaded, so neither the order of the
 	// tables nor a cycle among them decides whether the file can be

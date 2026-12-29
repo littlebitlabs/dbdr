@@ -39,6 +39,10 @@ type entity struct {
 	Elsewhere dumper.TableRef
 	Unread    bool
 
+	// Stored is the columns that have values in the table, if one of them
+	// is MATERIALIZED (see readMaterialized).
+	Stored []config.Column
+
 	// dependsOn holds the names (within the same database) of entities
 	// that must be created before this one.
 	dependsOn map[string]struct{}

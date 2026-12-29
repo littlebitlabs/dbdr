@@ -289,7 +289,8 @@ file.
 | MV target tables' rows | yes, unless `--rebuild-mv-data` | n/a | yes, unless `--rebuild-mv-data` | yes |
 | Partitioned tables (PG) | n/a | parent with `PARTITION BY`, partitions attached | rows under the partitions only | one table, every row; partitions omitted |
 | Sequences, owned and standalone | n/a | `CREATE` + `setval` | n/a | omitted |
-| Constraints, indexes | in DDL | yes | n/a | `OrderKey` only, as a plain index |
+| Constraints, indexes | in DDL | yes; those that are `NOT VALID` after the rows | n/a | `OrderKey` only, as a plain index |
+| `MATERIALIZED` columns (CH) | in DDL, with their values | n/a | their values | ordinary columns with their values |
 | `ALIAS`, `EPHEMERAL` columns (CH) | in DDL | n/a | no data | omitted, with a note |
 | Column comments | in DDL | not written | n/a | yes, plus origin marker |
 | Extensions, functions, triggers, enum/domain/range/composite types, row-level policies, grants, owners (PG) | n/a | yes; roles themselves are not | n/a | **omitted** |

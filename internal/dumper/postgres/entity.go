@@ -59,6 +59,11 @@ type entity struct {
 	// CREATE TABLE's column list as "CONSTRAINT name clause".
 	Constraints []namedDef
 
+	// NotValid holds the constraints that the server has not checked for
+	// the rows the table already had. Rows may break them, so they are
+	// added once the rows are loaded (bug 0028).
+	NotValid []namedDef
+
 	// ForeignKeys holds the FOREIGN KEY constraints, in the same form.
 	// They are not written inside CREATE TABLE: each is added with ALTER
 	// TABLE after every table exists, so tables whose foreign keys form

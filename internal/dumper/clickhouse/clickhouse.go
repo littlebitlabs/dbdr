@@ -32,6 +32,8 @@ type Dumper struct {
 	partsDenied bool
 	// hidden is set while views are detached for a load (BeforeLoad).
 	hidden hiddenTables
+	// said is what a load has told once (see nativeLoader.say).
+	said map[string]bool
 
 	// facts are what the rows of the tables say about a portable dump of
 	// them, by "<database>/<table>" (see portableFacts).

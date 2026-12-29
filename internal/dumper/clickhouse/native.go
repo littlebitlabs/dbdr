@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net"
@@ -113,6 +114,7 @@ func (d *Dumper) DumpNative(ctx context.Context, zipPath string, cfg *config.Con
 	fetcher := &nativeFetcher{client: client, cfg: cfg, spool: spool}
 
 	var layer []increment.Table
+	columns := config.NativeColumnsFile{Version: 1, Tables: map[string][]config.Column{}}
 	for _, e := range ordered {
 		if !shouldDumpData(e, cfg.DumpMVData, mvTargets) {
 			continue
@@ -121,6 +123,9 @@ func (d *Dumper) DumpNative(ctx context.Context, zipPath string, cfg *config.Con
 		entryName := e.Database + "/" + e.Name + ".native"
 		if t := cfg.Resume.Finished(e.Database, e.Name); t != nil {
 			written = append(written, entryName)
+			if len(t.Columns) > 0 {
+				columns.Tables[e.Name] = t.Columns
+			}
 			if t.Layer != nil {
 				layer = append(layer, *t.Layer)
 			}
@@ -161,6 +166,9 @@ func (d *Dumper) DumpNative(ctx context.Context, zipPath string, cfg *config.Con
 				return written, err
 			}
 			written = append(written, entryName)
+			if len(e.Stored) > 0 {
+				columns.Tables[e.Name] = e.Stored
+			}
 		}
 		switch {
 		case held.Unchanged():
@@ -171,7 +179,7 @@ func (d *Dumper) DumpNative(ctx context.Context, zipPath string, cfg *config.Con
 		if err := d.recordState(ctx, cfg, e, st); err != nil {
 			return written, err
 		}
-		if err := archive.TableDone(ctx, e.Database, e.Name, resume.Finished{Shape: shape(e), Layer: &held}); err != nil {
+		if err := archive.TableDone(ctx, e.Database, e.Name, resume.Finished{Shape: shape(e), Columns: e.Stored, Layer: &held}); err != nil {
 			return written, err
 		}
 		layer = append(layer, held)
@@ -179,6 +187,20 @@ func (d *Dumper) DumpNative(ctx context.Context, zipPath string, cfg *config.Con
 	d.sayUseless(cfg)
 	if err := archive.Layer(cfg, cfg.Database, layer); err != nil {
 		return written, err
+	}
+	// The columns of the tables that have a MATERIALIZED one, whose values
+	// the server stores only if they are named (bug 0028).
+	if len(columns.Tables) > 0 && !archive.Whole() {
+		cw, err := archive.Entry(cfg.Database + "/" + config.NativeColumnsEntry)
+		if err == nil {
+			err = json.NewEncoder(cw).Encode(columns)
+		}
+		if err == nil {
+			err = archive.EndEntry()
+		}
+		if err != nil {
+			return written, fmt.Errorf("write the column lists to %q: %w", zipPath, err)
+		}
 	}
 	return written, archive.Close()
 }
@@ -483,7 +505,7 @@ func (f *nativeFetcher) wait(d time.Duration) {
 // (static) query. Only network failures are retried: an error the server
 // reported would be reported again (bug 0011).
 func fetchRangeNative(ctx context.Context, f *nativeFetcher, e *entity, predicate string, dst io.Writer) error {
-	query := fmt.Sprintf("SELECT * FROM %s.%s", quoteIdent(e.Database), quoteIdent(e.Name))
+	query := fmt.Sprintf("SELECT %s FROM %s.%s", e.selectList(), quoteIdent(e.Database), quoteIdent(e.Name))
 	if predicate != "" {
 		query += " WHERE " + predicate
 	}

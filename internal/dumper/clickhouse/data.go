@@ -97,7 +97,7 @@ func tableRanges(ctx context.Context, d *Dumper, e *entity, cfg *config.Config, 
 // w, in the order of the sorting key, and returns how many there were. A
 // transient failure is tried again.
 func writeRange(ctx context.Context, d *Dumper, w io.Writer, e *entity, cfg *config.Config, predicate string, keyExprs []string, spool *compress.Spool) (int, error) {
-	query := fmt.Sprintf("SELECT * FROM %s.%s%s", quoteIdent(e.Database), quoteIdent(e.Name), where(predicate))
+	query := fmt.Sprintf("SELECT %s FROM %s.%s%s", e.selectList(), quoteIdent(e.Database), quoteIdent(e.Name), where(predicate))
 	if len(keyExprs) > 0 {
 		query += " ORDER BY " + strings.Join(keyExprs, ", ")
 	}
@@ -269,7 +269,7 @@ func writeRows(ctx context.Context, conn driver.Conn, w io.Writer, e *entity, cf
 		scanTypes[i] = ct.ScanType()
 	}
 
-	insertPrefix := fmt.Sprintf("INSERT INTO %s.%s (%s)", quoteIdent(e.Database), quoteIdent(e.Name), strings.Join(quoteIdents(columns), ", "))
+	insertPrefix := fmt.Sprintf("INSERT INTO %s.%s (%s)", quoteIdent(e.Database), quoteIdent(e.Name), strings.Join(quoteIdents(columns), ", ")) + e.insertSettings()
 
 	batchSize := 1
 	if cfg.SplitInsert {
