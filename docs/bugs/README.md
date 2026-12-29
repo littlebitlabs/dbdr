@@ -39,6 +39,7 @@ tested). Each bug also has a GitHub issue.
 | 30 | [#51](https://github.com/littlebitlabs/dbdr/issues/51), [#53](https://github.com/littlebitlabs/dbdr/issues/53) | A ClickHouse dump with `--format=sql` leaves out rows that share a sorting key; `native` and `portable` hold some rows twice | fixed (v0.23.2) | [research](0030-sql-dump-skips-duplicate-keys-research.md) | [design](0030-sql-dump-skips-duplicate-keys-design.md) |
 | 31 | [#52](https://github.com/littlebitlabs/dbdr/issues/52) | A portable dump of PostgreSQL changes `numeric` values of 20 digits and more | fixed (v0.23.2) | [research](0031-portable-decimals-inexact-research.md) | [design](0031-portable-decimals-inexact-design.md) |
 | 32 | [#57](https://github.com/littlebitlabs/dbdr/issues/57) | PostgreSQL: a schema dump also writes the views and tables of an extension, such as `pg_stat_statements`, and cannot be restored | fixed (v0.24.1) | [research](0032-extension-objects-research.md) | [design](0032-extension-objects-design.md) |
+| 33 | - | PostgreSQL: large objects are in no dump. The columns that hold their numbers are, and point at nothing after a restore | design, waits for approval | [research](0033-large-objects-research.md) | [design](0033-large-objects-design.md) |
 
 Bugs 1 to 4 were found on 2026-11-27, while every transcript in the
 `book/` was checked against real ClickHouse 26.6 and Postgres 16
@@ -125,3 +126,7 @@ reproduced on ClickHouse 26.10.40.7 and 24.8. Three independent reviews
 approved its design that day, with changes. The fix is checked by the
 integration cases `ch-view-through`, `ch-view-refresh`, `ch-view-renamed`,
 `ch-detached`, `ch-engines` and `portable-views`, which CI runs on both.
+
+Bug 33 was found on 2026-12-29 while bug 26 was researched, and reproduced that
+day on PostgreSQL 17.10 and 18. v0.24.1 names what is missing. The design waits
+for approval.
