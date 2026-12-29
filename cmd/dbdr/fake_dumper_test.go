@@ -33,6 +33,7 @@ type fakeDumper struct {
 	events      []string // restore calls, in order: "check db.t", "before", "load db.t", "after"
 	guardTables []dumper.TableRef
 	afterCtxErr error
+	putBack     []string // the events before PutBack was called, or nil
 }
 
 var lastFake *fakeDumper
@@ -40,6 +41,9 @@ var lastFake *fakeDumper
 func init() {
 	dumper.Register(fakeEngine, func() dumper.Dumper {
 		lastFake = &fakeDumper{dumpErr: fakeDumpErr}
+		if fakeResumes {
+			return resumableFake{lastFake}
+		}
 		return lastFake
 	})
 }
@@ -103,7 +107,13 @@ func (f *fakeDumper) HasRows(ctx context.Context, cfg *config.Config, database, 
 	return fakeNonEmpty[database+"."+table], nil
 }
 
-// BeforeLoad makes the fake a dumper.LoadGuard.
+// PutBack and BeforeLoad make the fake a dumper.LoadGuard.
+func (f *fakeDumper) PutBack(ctx context.Context, cfg *config.Config) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.putBack = append([]string{}, f.events...)
+	return nil
+}
 func (f *fakeDumper) BeforeLoad(ctx context.Context, cfg *config.Config, tables []dumper.TableRef) (func(context.Context) error, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -124,6 +134,30 @@ var (
 	fakeLoadFailTable string
 	fakeAfterErr      error // returned by the function BeforeLoad hands back
 )
+
+// resumableFake is the fake with what --resume needs of a backend.
+type resumableFake struct{ *fakeDumper }
+
+var fakeResumes bool
+
+func (f resumableFake) EmptyTable(ctx context.Context, cfg *config.Config, database, table string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.events = append(f.events, "empty "+database+"."+table)
+	return nil
+}
+func (f resumableFake) AlreadyExists(err error) bool                 { return false }
+func (f resumableFake) SetsSession(statement string) bool            { return false }
+func (f resumableFake) ServerID(ctx context.Context) (string, error) { return "server", nil }
+func (f resumableFake) ServerVersion(ctx context.Context) (string, error) {
+	return "1", nil
+}
+func (f resumableFake) ProfileTable(ctx context.Context, cfg *config.Config, database, table string, checksum bool) (int64, string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.events = append(f.events, "count "+database+"."+table)
+	return 0, "", nil
+}
 
 func (f *fakeDumper) Finalize(ctx context.Context, cfg *config.Config) error { return nil }
 

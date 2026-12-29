@@ -26,7 +26,7 @@ func (d *Dumper) ProfileTable(ctx context.Context, cfg *config.Config, database,
 	if d.conn == nil {
 		return 0, "", fmt.Errorf("clickhouse: not connected")
 	}
-	target := quoteIdent(database) + "." + quoteIdent(table)
+	target := tableName(database, d.hidden.of(database, table))
 	var rows uint64
 	if !checksum {
 		err := d.conn.QueryRow(ctx, "SELECT count() FROM "+target).Scan(&rows)

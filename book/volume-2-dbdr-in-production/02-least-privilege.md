@@ -127,6 +127,7 @@ A native restore (`--data=<file>.zip`) needs these as well:
 | `SELECT` on the tables being loaded | restore refuses to load into a table that already holds rows, and has to look |
 | `TRUNCATE` on the same tables | a load that ends in a network error is repeated only after the table has been emptied again ([Chapter 4](04-big-tables.md)) |
 | `SELECT ON system.tables`, and `TABLE` rights to `DETACH`/`ATTACH` the database's materialized views (`DROP VIEW` and `CREATE VIEW` in ClickHouse's grant model) | a view is detached while the table it writes to is loaded from the archive, and attached again afterwards |
+| all of these on the whole database (`ON shop.*`), if a materialized view has no `TO` table | the view's rows are loaded into its hidden table, `.inner_id.<uuid>`, whose name is new after each restore; a grant on the view does not cover it |
 | `ALTER DELETE` on the tables, only with `--increment` | the partitions an increment replaces are dropped before their new rows are loaded |
 
 Without `TRUNCATE` a restore still works; it just cannot retry, and a

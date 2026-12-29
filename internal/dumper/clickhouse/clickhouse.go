@@ -29,6 +29,8 @@ type Dumper struct {
 	conn driver.Conn
 	// partsDenied: the login may not read system.parts (see noParts).
 	partsDenied bool
+	// hidden is set while views are detached for a load (BeforeLoad).
+	hidden hiddenTables
 }
 
 // New constructs an unconnected ClickHouse Dumper.

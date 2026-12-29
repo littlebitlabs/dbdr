@@ -27,6 +27,10 @@ type RowChecker interface {
 // uses it to keep a materialized view from firing while the data it
 // would produce is itself being loaded from the archive (bug 0013).
 type LoadGuard interface {
+	// PutBack undoes what a run that --resume goes on with, and that was
+	// killed, had prepared. It is called before anything looks at the
+	// tables.
+	PutBack(ctx context.Context, cfg *config.Config) error
 	// BeforeLoad is called once, before the first table of the archive
 	// is loaded. tables are the archive's entries. The returned after
 	// function is called once the load has ended, whether it succeeded or

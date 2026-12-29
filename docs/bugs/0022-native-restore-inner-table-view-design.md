@@ -2,8 +2,9 @@
 
 Research: [0022 research](0022-native-restore-inner-table-view-research.md).
 Issue: [#47](https://github.com/littlebitlabs/dbdr/issues/47).
-**Not approved yet; nothing is implemented.** Three decisions for the
-reviewer are marked below.
+**Approved on 2026-12-29** with the recommended option of each of the
+three decisions marked below, and implemented the same day; see "As
+implemented" at the end.
 
 ## Fix: load the rows into the view's own table while the view is off
 
@@ -170,3 +171,38 @@ anything.
   own.
 - Release note: native dumps of such databases, made by any version since
   v0.11.1, can now be restored; the dumps were complete.
+
+## As implemented
+
+`internal/dumper/clickhouse/restore.go`: `findHidden` looks the tables up
+before the first `DETACH`, and `hiddenTables` is what every statement of
+the load asks for a table's name. `LoadGuard` has a new method, `PutBack`,
+which `cmd/dbdr/restore.go` calls before the check for existing rows.
+Differences from the text above, and what was found on the way:
+
+- **The refusals look at what the run loads**, not at what the archive
+  holds. Otherwise `--exclude-table=mv`, which the refusal of an `APPEND`
+  view tells to use, would be refused too. The view is still off during the
+  load, by the rule of bug 0013.
+- **A hidden table that is not shown** is also what a login with a grant on
+  the view alone gets. The message says so. The exit status is 4.
+- **Loading an `APPEND` view by hand** takes more than an insert: it has
+  run when it was attached again. The refusal gives the steps, and they
+  were run: `SYSTEM STOP VIEW`, `TRUNCATE TABLE`, the insert, `SYSTEM START
+  VIEW`. The start does not make it run before its next time.
+- **The views that read from the view** are looked up for the hidden table.
+  On ClickHouse 26.10.40.7 a view that reads from another materialized view
+  does not run for rows that reach that one, whether they come from its
+  source or are inserted into it; so nothing is missed.
+
+Limits:
+
+- `--dry-run` does not say that an `APPEND` view will be refused, nor that
+  a hidden table is not there.
+- After a restore with `--resume` that failed, a refreshable view is on
+  until the next run. If a refresh then leaves a view that was loaded with
+  no rows, or with more than before, the next run refuses to go on, as for
+  any finished table that something else has changed.
+
+Tests: `clickhouse/innertable_test.go`, `cmd/dbdr/restore_native_test.go`
+and integration case `ch-mv-inner`.

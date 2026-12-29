@@ -32,6 +32,10 @@ type fakeServer struct {
 	attachFails   bool
 	stillRunning  int // how many times the processes check says the insert is running
 
+	own    string   // answer to the lookup of a view with a table of its own (JSONEachRow)
+	noOwn  bool     // the server shows no such table
+	tables []string // the table of each count, insert and truncate, as SQL names
+
 	inserts int
 }
 
@@ -39,6 +43,7 @@ func (f *fakeServer) handler(w http.ResponseWriter, r *http.Request) {
 	if q := r.URL.Query().Get("query"); strings.HasPrefix(q, "INSERT INTO") {
 		f.mu.Lock()
 		f.seen = append(f.seen, "insert")
+		f.tables = append(f.tables, "insert "+strings.Fields(q)[2])
 		f.inserts++
 		n := f.inserts
 		f.mu.Unlock()
@@ -63,8 +68,19 @@ func (f *fakeServer) handler(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		_, _ = io.WriteString(w, "0\n")
+	case strings.HasPrefix(stmt, "SELECT count() FROM system.tables"):
+		f.seen = append(f.seen, "exists "+stmt[strings.Index(stmt, "name = "):])
+		n := "1\n"
+		if f.noOwn {
+			n = "0\n"
+		}
+		_, _ = io.WriteString(w, n)
+	case strings.Contains(stmt, "toString(uuid)"):
+		f.seen = append(f.seen, "own")
+		_, _ = io.WriteString(w, f.own)
 	case strings.HasPrefix(stmt, "SELECT count() FROM"):
 		f.seen = append(f.seen, "count")
+		f.tables = append(f.tables, "count "+strings.Fields(stmt)[3])
 		_, _ = io.WriteString(w, f.rows+"\n")
 	case strings.Contains(stmt, "dependencies_table"):
 		f.seen = append(f.seen, "deps")
@@ -73,6 +89,7 @@ func (f *fakeServer) handler(w http.ResponseWriter, r *http.Request) {
 		}
 	case strings.HasPrefix(stmt, "TRUNCATE TABLE"):
 		f.seen = append(f.seen, "truncate")
+		f.tables = append(f.tables, "truncate "+strings.Fields(stmt)[2])
 		if f.truncateFails {
 			w.WriteHeader(403)
 			_, _ = io.WriteString(w, "Code: 497. DB::Exception: Not enough privileges. (ACCESS_DENIED)")

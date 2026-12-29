@@ -199,7 +199,7 @@ func sayLayer(e *entity, t increment.Table, of int) {
 // reads from: it would write its result for the rows that are dropped
 // again, and once more for those that replace them.
 func (d *Dumper) MayDropPartitions(ctx context.Context, cfg *config.Config, tables []dumper.TableRef) error {
-	l, err := newNativeLoader(cfg)
+	l, err := d.loader(cfg)
 	if err != nil {
 		return err
 	}
@@ -219,14 +219,14 @@ func (d *Dumper) MayDropPartitions(ctx context.Context, cfg *config.Config, tabl
 // DropPartitions removes partitions, by ID, from a table that the running
 // restore has filled. One that is not there is not an error.
 func (d *Dumper) DropPartitions(ctx context.Context, cfg *config.Config, database, table string, ids []string) error {
-	l, err := newNativeLoader(cfg)
+	l, err := d.loader(cfg)
 	if err != nil {
 		return err
 	}
 	for _, id := range ids {
 		// The server's limit on the size of what may be dropped guards
 		// against mistakes; these rows are this restore's own.
-		q := fmt.Sprintf("ALTER TABLE %s DROP PARTITION ID %s SETTINGS max_partition_size_to_drop = 0, alter_sync = 2", tableName(database, table), quoteString(id))
+		q := fmt.Sprintf("ALTER TABLE %s DROP PARTITION ID %s SETTINGS max_partition_size_to_drop = 0, alter_sync = 2", l.tableName(database, table), quoteString(id))
 		if _, err := l.query(ctx, q); err != nil {
 			return fmt.Errorf("drop partition %s of %s.%s, which an increment replaces: %w", id, database, table, err)
 		}

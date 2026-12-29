@@ -535,6 +535,12 @@ func restoreData(ctx context.Context, d dumper.Dumper, cfg *config.Config, files
 		return err
 	}
 
+	guard, guarded := d.(dumper.LoadGuard)
+	if guarded {
+		if err := guard.PutBack(ctx, cfg); err != nil {
+			return err
+		}
+	}
 	if rc, ok := d.(dumper.RowChecker); ok && !rargs.Append {
 		// What an earlier run loaded, or was loading, may hold rows.
 		untouched := slices.DeleteFunc(slices.Clone(entries), func(e nativeEntry) bool {
@@ -545,7 +551,7 @@ func restoreData(ctx context.Context, d dumper.Dumper, cfg *config.Config, files
 		}
 	}
 
-	if guard, ok := d.(dumper.LoadGuard); ok {
+	if guarded {
 		refs := make([]dumper.TableRef, len(archive))
 		for i, e := range archive {
 			refs[i] = dumper.TableRef{Database: e.Database, Table: e.Table}

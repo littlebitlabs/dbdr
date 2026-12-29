@@ -20,6 +20,7 @@
 #        ch-null-key pg-null-key                       (bug 0012)
 #        ch-native-faults                              (bug 0010)
 #        ch-mv-history                                 (bug 0013)
+#        ch-mv-inner                                   (bug 0022)
 #        ch-restore-beside pg-restore-beside           (bug 0015)
 #        pg-partitions                                 (bug 0016)
 #        pg-generated                                  (bug 0017)
@@ -92,7 +93,7 @@ CASES=()
 for arg in "$@"; do
   case "$arg" in
     --keep) KEEP=1 ;;
-    -h|--help) sed -n '2,66p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,67p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) CASES+=("$arg") ;;
   esac
 done
@@ -102,7 +103,7 @@ ALL_CASES=(ch-sql ch-native ch-portable-ch ch-portable-pg pg-native pg-portable-
   pg-generated pg-fk-cycle pg-password-file pg-left-out ch-writes-during-dump table-filter pg-snapshot manifest-verify exit-codes dry-run
   pg-objects pg-load-order pg-row-security load-limits pg-vector ch-encrypt pg-encrypt
   s3-formats s3-failures resume-dump resume-restore ch-incremental pg-incremental
-  portable-missing-file portable-schemas)
+  portable-missing-file portable-schemas ch-mv-inner)
 [ ${#CASES[@]} -eq 0 ] && CASES=("${ALL_CASES[@]}")
 for c in "${CASES[@]}"; do
   [[ " ${ALL_CASES[*]} " == *" $c "* ]] || { echo "unknown case: $c" >&2; exit 2; }
@@ -673,6 +674,162 @@ SQL
   expect_eq "ch-mv-history (--rebuild-mv-data rebuilds from the source)" "1440 1440 1440" \
     "$(ch_q $IT_NAME-ch-dst "SELECT (SELECT sum(v) FROM it_mv.src), (SELECT sum(v) FROM it_mv.hourly), (SELECT sum(v) FROM it_mv.daily)" | tr '\t' ' ')"
   echo "ok   ch-mv-history (--rebuild-mv-data)"
+}
+
+# in_totals <container> <database> -- rows and checksum of every table and
+# of every view with a table of its own.
+in_totals() {
+  local t
+  for t in $(ch_q "$1" "SELECT name FROM system.tables WHERE database = '$2' AND NOT startsWith(name, '.inner') ORDER BY name"); do
+    echo "$t $(ch_q "$1" "SELECT count(), sum(cityHash64(*)) FROM $2.$t")"
+  done
+}
+# in_refreshed <query> <want> -- waits until the destination answers so.
+in_refreshed() {
+  local i; for i in $(seq 1 40); do [ "$(ch_q $IT_NAME-ch-dst "$1")" != "$2" ] || return 0; sleep 0.5; done
+  echo "FAIL ch-mv-inner: [$1] did not become $2" >&2; return 1
+}
+
+# Bug 0022: a view with no TO table is loaded while it is detached, into
+# the hidden table that holds its rows.
+case_ch-mv-inner() {
+  local d="$WORK/inner" src=$IT_NAME-ch-src dst=$IT_NAME-ch-dst db want; rm -rf "$d"; mkdir -p "$d"
+  ch_fresh it_in
+  ch_multi $src <<'SQL'
+CREATE TABLE it_in.src (ts DateTime, v UInt64) ENGINE = MergeTree ORDER BY ts;
+CREATE MATERIALIZED VIEW it_in.mv ENGINE = SummingMergeTree ORDER BY h AS SELECT toStartOfHour(ts) AS h, sum(v) AS v FROM it_in.src GROUP BY h;
+CREATE MATERIALIZED VIEW it_in.void ENGINE = MergeTree ORDER BY ts AS SELECT ts FROM it_in.src WHERE v = 77;
+INSERT INTO it_in.src SELECT toDateTime('2026-01-01 00:00:00') + number * 60, 1 FROM numbers(2880);
+OPTIMIZE TABLE it_in.mv FINAL;
+CREATE MATERIALIZED VIEW it_in.pop ENGINE = MergeTree ORDER BY ts POPULATE AS SELECT ts, v FROM it_in.src;
+CREATE MATERIALIZED VIEW it_in.reads_mv ENGINE = MergeTree ORDER BY d POPULATE AS SELECT toDate(h) AS d, v FROM it_in.mv;
+CREATE TABLE it_in.zz (id UInt64) ENGINE = MergeTree ORDER BY id;
+INSERT INTO it_in.zz SELECT number FROM numbers(10);
+ALTER TABLE it_in.src DELETE WHERE ts < toDateTime('2026-01-02 00:00:00') SETTINGS mutations_sync = 2;
+SQL
+  want="$(in_totals $src it_in)"
+  expect_eq "ch-mv-inner fixture (rows per table)" "mv 48 pop 2880 reads_mv 48 src 1440 void 0 zz 10" "$(echo "$want" | awk '{print $1, $2}' | paste -sd' ' -)"
+  local dump=(dbdr_ch_src -db=it_in --only=data -fmt=native --manifest-checksums) sum="SELECT (SELECT sum(v) FROM it_in.src), (SELECT sum(v) FROM it_in.mv)"
+  "${dump[@]}" --schema-output="$d/s.sql" -o="$d/full.zip"
+  restore_ch_dst -s="$d/s.sql" -d="$d/full.zip"
+  compare "ch-mv-inner (full dump)" "$want" "$(in_totals $dst it_in)"
+  rc_is "ch-mv-inner (verify)" 0 "checksum as recorded" verify_ "$d/full.zip.manifest.json" -un=default -pn="$CH_DST_TCP" --tls=disable
+  ch_q $dst "INSERT INTO it_in.src VALUES ('2026-02-02 10:00:00', 1000)"
+  expect_eq "ch-mv-inner (one new row reaches the view once)" "2440 3880" "$(ch_q $dst "$sum" | tr '\t' ' ')"
+  restore_ch_dst -d="$d/full.zip" --append
+  expect_eq "ch-mv-inner (--append)" "3880 6760" "$(ch_q $dst "$sum" | tr '\t' ' ')"
+
+  # One table at a time.
+  ch_q $dst "DROP DATABASE it_in SYNC"; restore_ch_dst -s="$d/s.sql"
+  restore_ch_dst -d="$d/full.zip" --include-table=src
+  expect_eq "ch-mv-inner (--include-table=src loads src only)" "1440 0" "$(ch_q $dst "$sum" | tr '\t' ' ')"
+  restore_ch_dst -d="$d/full.zip" --include-table=mv
+  expect_eq "ch-mv-inner (then --include-table=mv)" "1440 2880" "$(ch_q $dst "$sum" | tr '\t' ' ')"
+  "${dump[@]}" --rebuild-mv-data -o="$d/rebuild.zip"
+  ch_q $dst "DROP DATABASE it_in SYNC"; restore_ch_dst -s="$d/s.sql" -d="$d/rebuild.zip"
+  expect_eq "ch-mv-inner (--rebuild-mv-data)" "1440 1440" "$(ch_q $dst "$sum" | tr '\t' ' ')"
+
+  # Logins: with grants on the database, and on the view alone.
+  ch_q $dst "TRUNCATE TABLE it_in.src"; ch_q $dst "TRUNCATE TABLE it_in.mv"
+  ch_q $dst "DROP USER IF EXISTS it_in_lim"; ch_q $dst "CREATE USER it_in_lim IDENTIFIED BY '$PASSWORD'"
+  local lim=("$WORK/dbdr" restore -un=it_in_lim -pn="$CH_DST_TCP" --http-port="$CH_DST_HTTP" --tls=disable -d="$d/full.zip" --include-table=mv)
+  ch_q $dst "GRANT INSERT, SELECT, TRUNCATE, CREATE VIEW, CREATE TABLE, DROP VIEW ON it_in.mv TO it_in_lim"
+  ch_q $dst "GRANT SELECT ON it_in.src TO it_in_lim" # to count the rows of the view
+  rc_is "ch-mv-inner (grants on the view alone)" 4 "this login has no grant on it" "${lim[@]}"
+  expect_eq "ch-mv-inner (the view is still there)" "0 0" "$(ch_q $dst "$sum" | tr '\t' ' ')"
+  ch_q $dst "GRANT INSERT, SELECT, TRUNCATE, CREATE VIEW, CREATE TABLE, DROP VIEW ON it_in.* TO it_in_lim"
+  "${lim[@]}"
+  expect_eq "ch-mv-inner (grants on the database)" "0 2880" "$(ch_q $dst "$sum" | tr '\t' ' ')"
+  ch_q $dst "DROP USER it_in_lim"
+
+  # Two increments; the view changes in the first only.
+  ch_q $src "INSERT INTO it_in.src VALUES ('2026-01-05 10:00:00', 5)"
+  "${dump[@]}" -o="$d/1.zip" --base="$d/full.zip.manifest.json"
+  ch_q $src "INSERT INTO it_in.zz VALUES (99)"
+  "${dump[@]}" --schema-output="$d/2.sql" -o="$d/2.zip" --base="$d/1.zip.manifest.json"
+  expect_eq "ch-mv-inner (which archives hold the view)" "full.zip 1.zip" \
+    "$(cd "$d"; for f in full.zip 1.zip 2.zip; do ! python3 -m zipfile -l $f | grep -q "it_in/mv.native" || echo $f; done | paste -sd' ' -)"
+  ch_q $dst "DROP DATABASE it_in SYNC"
+  restore_ch_dst -s="$d/2.sql" -d="$d/full.zip" --increment="$d/1.zip" --increment="$d/2.zip"
+  compare "ch-mv-inner (full and two increments)" "$(in_totals $src it_in)" "$(in_totals $dst it_in)"
+
+  # A database of the old kind names the hidden table after the view.
+  local engine
+  for engine in Atomic Ordinary; do
+    for db in $src $dst; do ch_q $db "DROP DATABASE IF EXISTS it_ino SYNC"; done
+    ch_multi $src <<'SQL'
+SET allow_deprecated_database_ordinary = 1;
+CREATE DATABASE it_ino ENGINE = Ordinary;
+CREATE TABLE it_ino.src (id UInt64) ENGINE = MergeTree ORDER BY id;
+CREATE MATERIALIZED VIEW it_ino.mv ENGINE = MergeTree ORDER BY id AS SELECT id FROM it_ino.src;
+INSERT INTO it_ino.src SELECT number FROM numbers(100);
+TRUNCATE TABLE it_ino.src;
+INSERT INTO it_ino.src VALUES (500);
+SQL
+    echo "SET allow_deprecated_database_ordinary = 1; CREATE DATABASE it_ino ENGINE = $engine;" | ch_multi $dst
+    dbdr_ch_src -db=it_ino --only=data -fmt=native --schema-output="$d/o.sql" -o="$d/o.zip"
+    restore_ch_dst -s="$d/o.sql" -d="$d/o.zip"
+    compare "ch-mv-inner (from an Ordinary database into an $engine one)" "$(in_totals $src it_ino)" "$(in_totals $dst it_ino)"
+  done
+
+  # Large enough to be cut off: by the network, and by a kill.
+  ch_fresh it_in
+  ch_multi $src <<'SQL'
+CREATE TABLE it_in.src (id UInt64, v String) ENGINE = MergeTree ORDER BY id;
+CREATE MATERIALIZED VIEW it_in.mv ENGINE = MergeTree ORDER BY id AS SELECT id, v FROM it_in.src;
+INSERT INTO it_in.src SELECT number, randomPrintableASCII(200) FROM numbers(40000);
+ALTER TABLE it_in.src DELETE WHERE id < 1000 SETTINGS mutations_sync = 2;
+SQL
+  want="$(in_totals $src it_in)"
+  dbdr_ch_src -db=it_in --only=data -fmt=native --schema-output="$d/b.sql" -o="$d/b.zip"
+  restore_ch_dst -s="$d/b.sql"; restore_ch_dst -d="$d/b.zip" --include-table=src
+  : > "$WORK/faultproxy.log"; start_proxy "$CH_DST_HTTP" cut-mid 4000000
+  rc_is "ch-mv-inner (cut off while the view is loaded)" 0 "retrying it_in.mv" \
+    "$WORK/dbdr" restore -un=default -pn="$CH_DST_TCP" --http-port="$PROXY" --tls=disable -d="$d/b.zip" --include-table=mv
+  stop_proxy
+  grep -q "cut the connection" "$WORK/faultproxy.log" || { echo "FAIL ch-mv-inner: the proxy injected no fault" >&2; return 1; }
+  compare "ch-mv-inner (cut off, emptied and loaded again)" "$want" "$(in_totals $dst it_in)"
+  local t st="$WORK/res.state" cmd=("$WORK/dbdr" restore -un=default -pn="$CH_DST_TCP" --http-port="$CH_DST_HTTP" --tls=disable --resume="$WORK/res.state" -s="$d/b.sql" -d="$d/b.zip")
+  for t in src mv; do
+    ch_q $dst "DROP DATABASE it_in SYNC"; rm -f "$st"*
+    res_kill "ch-mv-inner (killed at $t)" KILL "$st" "s.get('current') == 'it_in/$t'" "${cmd[@]}" --max-rate=5MB
+    expect_eq "ch-mv-inner (killed at $t: the view is off)" 0 "$(ch_q $dst "SELECT count() FROM system.tables WHERE database = 'it_in' AND name = 'mv'")"
+    # As in resume-restore: make sure that the load has left something.
+    db=$t; [ $t = src ] || db="$(ch_q $dst "SELECT name FROM system.tables WHERE database = 'it_in' AND startsWith(name, '.inner')")"
+    ch_q $dst "INSERT INTO it_in.\`$db\` SELECT * FROM generateRandom() LIMIT 10"
+    rc_is "ch-mv-inner (killed at $t, resumed)" 0 "it_in.$t: emptied" "${cmd[@]}"
+    compare "ch-mv-inner (killed at $t, resumed)" "$want" "$(in_totals $dst it_in)"
+  done
+  ch_q $dst "INSERT INTO it_in.src VALUES (99999, 'x')"
+  expect_eq "ch-mv-inner (the view is attached again)" 40001 "$(ch_q $dst "SELECT count() FROM it_in.mv")"
+
+  # Views with a schedule of their own: one that replaces its rows at each
+  # refresh, and one that adds to them, which is refused.
+  ch_fresh it_in
+  ch_multi $src <<'SQL'
+CREATE TABLE it_in.src (id UInt64) ENGINE = MergeTree ORDER BY id;
+INSERT INTO it_in.src SELECT number FROM numbers(20);
+CREATE MATERIALIZED VIEW it_in.adds REFRESH EVERY 1 YEAR APPEND ENGINE = MergeTree ORDER BY id AS SELECT id FROM it_in.src;
+CREATE MATERIALIZED VIEW it_in.redo REFRESH EVERY 1 YEAR ENGINE = MergeTree ORDER BY id AS SELECT id FROM it_in.src;
+SYSTEM WAIT VIEW it_in.adds;
+SYSTEM WAIT VIEW it_in.redo;
+ALTER TABLE it_in.src DELETE WHERE id < 10 SETTINGS mutations_sync = 2;
+SQL
+  want="$(in_totals $src it_in)"
+  expect_eq "ch-mv-inner fixture (refreshable views)" "adds 20 redo 20 src 10" "$(echo "$want" | awk '{print $1, $2}' | paste -sd' ' -)"
+  dbdr_ch_src -db=it_in --only=data -fmt=native --schema-output="$d/r.sql" -o="$d/r.zip"
+  rc_is "ch-mv-inner (REFRESH ... APPEND)" 4 "SYSTEM STOP VIEW \`it_in\`.\`adds\`" restore_ch_dst -s="$d/r.sql" -d="$d/r.zip"
+  expect_eq "ch-mv-inner (the refusal loaded nothing)" "0 3" "$(ch_q $dst "SELECT (SELECT count() FROM it_in.src), (SELECT count() FROM system.tables WHERE database = 'it_in' AND NOT startsWith(name, '.'))" | tr '\t' ' ')"
+  rc_is "ch-mv-inner (REFRESH, and the other left out)" 0 "it_in.redo refreshes itself: its rows are replaced at its next refresh" \
+    restore_ch_dst -d="$d/r.zip" --exclude-table=adds
+  in_refreshed "SELECT count() FROM it_in.redo" 10
+  # What the refusal says to do for the one that adds.
+  ch_q $dst "SYSTEM STOP VIEW it_in.adds"; ch_q $dst "TRUNCATE TABLE it_in.adds"
+  python3 -c 'import sys, zipfile; sys.stdout.buffer.write(zipfile.ZipFile(sys.argv[1]).read("it_in/adds.native"))' "$d/r.zip" |
+    docker exec -i $dst clickhouse-client --password "$PASSWORD" --query "INSERT INTO it_in.adds FORMAT Native"
+  ch_q $dst "SYSTEM START VIEW it_in.adds"; sleep 2
+  compare "ch-mv-inner (REFRESH ... APPEND, by hand)" "$(echo "$want" | grep -v redo)" "$(in_totals $dst it_in | grep -v redo)"
+  for db in it_in it_ino; do ch_q $src "DROP DATABASE $db SYNC"; ch_q $dst "DROP DATABASE $db SYNC"; done
 }
 
 # Bug 0015: --database is honoured or refused, a table that holds rows is

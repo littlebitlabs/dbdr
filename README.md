@@ -779,7 +779,14 @@ dumped like any other table, so a backup is complete.
   detach is not `PERMANENTLY`, so a server restart also brings them back.
   Restoring into a database that is taking writes at the same time is not
   supported: rows written to a source table while its view is detached do
-  not reach the target.
+  not reach the target. A view without `TO` keeps its rows in a hidden
+  table of its own (`.inner_id.<uuid>`), and restore loads them straight
+  into that, so the login needs its grants on the whole database. A
+  refreshable view (`REFRESH EVERY ...`) without `TO` is loaded with a
+  note that its next refresh replaces the rows, which may be at once. One
+  with `APPEND` would add rows to the restored ones as soon as it is back,
+  so restore refuses it before it loads anything (exit 4) and says how to
+  load it by hand.
 
 **`--rebuild-mv-data`:** no materialized view's own data is dumped, and
 neither is the data of any table that is an explicit `TO`-target of one.

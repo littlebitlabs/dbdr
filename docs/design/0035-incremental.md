@@ -116,10 +116,6 @@ It works with `--resume` (the unit is the table, through the whole chain),
 
 - An unpartitioned ClickHouse table is one piece: one insert and it is
   dumped whole. So is a PostgreSQL table; partition large ones.
-- A database with a materialized view that has a table of its own (no
-  `TO`) cannot be restored from any native dump yet, full or increment:
-  the restore takes the view off and then does not find it. Found while
-  this was tested, present in v0.18.1, to be handled as a bug of its own.
 - All dumps of a chain are needed. Take a full one regularly, and delete a
   chain only as a whole.
 - A materialized view that stays attached during the load would count the

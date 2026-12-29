@@ -234,3 +234,36 @@ func TestRestore_LoadGuardUndoFailureIsReported(t *testing.T) {
 		t.Fatalf("want both errors, got %v", err)
 	}
 }
+
+// Bug 0022: what an interrupted run took off is put back before anything
+// looks at the tables.
+func TestRestore_PutsBackBeforeItLooks(t *testing.T) {
+	resetFake(t)
+	zipPath := nativeZip(t, "shop/a.native", "shop/b.native")
+	if err := runRestore([]string{"-e=mysql", "-un=u", "--data=" + zipPath}); err != nil {
+		t.Fatal(err)
+	}
+	if lastFake.putBack == nil || len(lastFake.putBack) != 0 {
+		t.Errorf("without --resume: events before PutBack: %v, want none", lastFake.putBack)
+	}
+
+	resetFake(t)
+	fakeResumes = true
+	t.Cleanup(func() { fakeResumes = false })
+	args := []string{"-e=mysql", "-un=u", "--data=" + zipPath, "--resume=" + filepath.Join(t.TempDir(), "state")}
+	fakeLoadErr, fakeLoadFailTable = errors.New("connection lost"), "b"
+	if err := runRestore(args); err == nil {
+		t.Fatal("want the load error")
+	}
+	fakeLoadErr = nil
+	if err := runRestore(args); err != nil {
+		t.Fatal(err)
+	}
+	if lastFake.putBack == nil || len(lastFake.putBack) != 0 {
+		t.Errorf("with --resume: events before PutBack: %v, want none", lastFake.putBack)
+	}
+	want := []string{"before", "count shop.a", "empty shop.b", "count shop.b", "load shop.b", "count shop.b", "after"}
+	if !reflect.DeepEqual(lastFake.events, want) {
+		t.Errorf("events %v, want %v", lastFake.events, want)
+	}
+}
