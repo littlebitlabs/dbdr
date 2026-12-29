@@ -19,6 +19,7 @@
 #        ch-native-memory ch-native-failed-read        (bugs 0014, 0011)
 #        ch-null-key pg-null-key                       (bug 0012)
 #        ch-duplicate-keys                             (bug 0030)
+#        pg-decimals                                   (bug 0031)
 #        ch-native-faults                              (bug 0010)
 #        ch-mv-history                                 (bug 0013)
 #        ch-mv-inner                                   (bug 0022)
@@ -95,12 +96,12 @@ CASES=()
 for arg in "$@"; do
   case "$arg" in
     --keep) KEEP=1 ;;
-    -h|--help) sed -n '2,69p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,70p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) CASES+=("$arg") ;;
   esac
 done
 ALL_CASES=(ch-sql ch-native ch-portable-ch ch-portable-pg pg-native pg-portable-pg pg-portable-ch
-  ch-native-memory ch-native-failed-read ch-null-key pg-null-key ch-duplicate-keys ch-native-faults
+  ch-native-memory ch-native-failed-read ch-null-key pg-null-key ch-duplicate-keys pg-decimals ch-native-faults
   ch-mv-history ch-restore-beside pg-restore-beside pg-partitions
   pg-generated pg-fk-cycle pg-password-file pg-left-out ch-writes-during-dump table-filter pg-snapshot manifest-verify exit-codes dry-run
   pg-objects pg-load-order pg-row-security load-limits pg-vector ch-encrypt pg-encrypt
@@ -560,6 +561,25 @@ SQL
   dbdr_ch_src -db=it_nullsql --fetch-batch-size=500 --split-insert-size=500 -o="$WORK/nullsql.sql"
   ch_multi $IT_NAME-ch-dst < "$WORK/nullsql.sql"
   compare "ch-null-key (sql)" "$(ch_q $IT_NAME-ch-src "$qs")" "$(ch_q $IT_NAME-ch-dst "$qs")"
+}
+
+# Decimals of more digits than a float has, through portable (bug 0031).
+case_pg-decimals() {
+  pg_fresh it_dec
+  pg_load $IT_NAME-pg-src it_dec <<'SQL'
+CREATE TABLE t (id int PRIMARY KEY, money numeric(24,4), fine numeric(38,24), whole numeric(38,0));
+INSERT INTO t SELECT g, (g::numeric * 7919 + 91234567890123456789) / 10000, (g::numeric * 104729 + 12345678901234567890123456789012345678) / 1e24,
+  g::numeric * 100000000000000000000000000000000 FROM generate_series(1, 2000) g;
+INSERT INTO t SELECT -id, -money, -fine, -whole FROM t;
+ANALYZE t;
+SQL
+  local want; want="$(pg_q $IT_NAME-pg-src it_dec "SELECT id, money, fine, whole FROM t ORDER BY id" | md5sum)"
+  dbdr_pg_src -db=it_dec --only=schema -fmt=portable -o="$WORK/dec.dbschema"
+  dbdr_pg_src -db=it_dec --only=data -fmt=portable -o="$WORK/dec.dbdata"
+  restore_pg_dst -s="$WORK/dec.dbschema" -d="$WORK/dec.dbdata"
+  compare "pg-decimals (PostgreSQL)" "$want" "$(pg_q $IT_NAME-pg-dst it_dec "SELECT id, money, fine, whole FROM t ORDER BY id" | md5sum)"
+  restore_ch_dst -s="$WORK/dec.dbschema" -d="$WORK/dec.dbdata"
+  compare "pg-decimals (ClickHouse)" "$want" "$(ch_q $IT_NAME-ch-dst "SELECT concat(toString(id), '|', toDecimalString(money, 4), '|', toDecimalString(fine, 24), '|', toDecimalString(whole, 0)) FROM it_dec.t ORDER BY id" | md5sum)"
 }
 
 # Sorting keys that many rows share, across the ends of the ranges (bug

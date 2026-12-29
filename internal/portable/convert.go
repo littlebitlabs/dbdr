@@ -163,7 +163,7 @@ func toAnySlice(v any) ([]any, error) {
 
 // formatNumeric renders a pgx pgtype.Numeric (used for Postgres numeric
 // columns, notably the numeric(20,0) this tool maps ClickHouse UInt64
-// to) as a plain integer/decimal string.
+// to) as a plain integer/decimal string, exactly.
 func formatNumeric(n pgtype.Numeric) string {
 	if !n.Valid {
 		return ""
@@ -171,26 +171,13 @@ func formatNumeric(n pgtype.Numeric) string {
 	if n.NaN {
 		return "NaN"
 	}
+	if n.InfinityModifier != pgtype.Finite {
+		return n.InfinityModifier.String()
+	}
 	if n.Int == nil {
 		return "0"
 	}
-	if n.Exp == 0 {
-		return n.Int.String()
-	}
-	f := new(big.Float).SetInt(n.Int)
-	scale := new(big.Float).SetFloat64(1)
-	ten := big.NewFloat(10)
-	exp := n.Exp
-	if exp > 0 {
-		for i := int32(0); i < exp; i++ {
-			scale.Mul(scale, ten)
-		}
-		f.Mul(f, scale)
-	} else {
-		for i := int32(0); i < -exp; i++ {
-			scale.Mul(scale, ten)
-		}
-		f.Quo(f, scale)
-	}
-	return f.Text('f', -1)
+	// By digits: a binary fraction changes values of 20 digits and more
+	// (bug 0031).
+	return decimal.NewFromBigInt(n.Int, n.Exp).String()
 }
