@@ -7,7 +7,7 @@
 # compares row counts, sums and (same engine) a checksum on both sides.
 # See book Volume I, Chapter 8.
 #
-# Needs: bash, docker, go, python3, openssl. Run from anywhere:
+# Needs: bash, docker, go, python3, openssl, curl. Run from anywhere:
 #
 #   scripts/integration.sh            # run every case, remove containers
 #   scripts/integration.sh --keep     # leave the containers up afterwards
@@ -57,6 +57,7 @@
 #        pg-large-objects pg-large-objects-faults      (bug 0033)
 #        pg-not-owner                                  (bugs 0026, 0032)
 #        pg-load-cut ch-load-cut                       (bug 0034)
+#        tls-client-cert                               (--tls-cert, --tls-key)
 #        pg-vector   (needs pgvector in the Postgres image; issue #32)
 #
 # Environment overrides:
@@ -67,9 +68,10 @@
 #   IT_REQUIRE_VECTOR=1  fail pg-vector, not skip it, if the Postgres
 #                        image has no pgvector (CI sets it for the
 #                        pgvector/pgvector image)
-#   IT_PORT_BASE  first of 8 host ports to use (default 19000); the 7th is
+#   IT_PORT_BASE  first of 10 host ports to use (default 19000); the 7th is
 #                 the fault proxy's (scripts/faultproxy), used by some cases,
-#                 the 8th the S3 server's
+#                 the 8th the S3 server's, the last two those of the
+#                 servers of tls-client-cert
 #   IT_OLD_DBDR   a dbdr v0.23.1, for the checks that an older one loads or
 #                 refuses new dumps; without it they are skipped
 #   MINIO_BIN     the MinIO program the s3 cases run (default: built from
@@ -82,7 +84,8 @@
 #
 # Containers are named $IT_NAME-*; only those are ever started or removed.
 # Every server listens on 127.0.0.1 only and has no TLS, so dbdr runs with
-# --tls=disable and the password below is a throwaway test value.
+# --tls=disable (tls-client-cert starts its own, which have). The password
+# below is a throwaway test value.
 
 set -euo pipefail
 
@@ -102,6 +105,7 @@ CH_SRC_TCP=$((BASE + 0)); CH_SRC_HTTP=$((BASE + 1))
 CH_DST_TCP=$((BASE + 2)); CH_DST_HTTP=$((BASE + 3))
 PG_SRC=$((BASE + 4));     PG_DST=$((BASE + 5))
 PROXY=$((BASE + 6));      S3_PORT=$((BASE + 7))
+TLS_PORT=$((BASE + 8));   TLS_HTTPS=$((BASE + 9))
 MINIO_VERSION="v0.0.0-20260212201848-7aac2a2c5b7c"
 
 PASSWORD="dbdr-it-throwaway"
@@ -125,14 +129,14 @@ ALL_CASES=(ch-sql ch-native ch-portable-ch ch-portable-pg pg-native pg-portable-
   portable-missing-file portable-schemas ch-mv-inner ch-mv-target hostile-names
   portable-values pg-not-valid ch-materialized
   ch-sql-types pg-dotted-names pg-schema-complete pg-reported pg-extension pg-not-owner pg-large-objects pg-large-objects-faults pg-load-cut ch-load-cut
-  ch-view-through ch-view-refresh ch-view-renamed ch-detached ch-engines portable-views portable-again)
+  ch-view-through ch-view-refresh ch-view-renamed ch-detached ch-engines portable-views portable-again tls-client-cert)
 [ ${#CASES[@]} -eq 0 ] && CASES=("${ALL_CASES[@]}")
 for c in "${CASES[@]}"; do
   [[ " ${ALL_CASES[*]} " == *" $c "* ]] || { echo "unknown case: $c" >&2; exit 2; }
 done
 
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/dbdr-it.XXXXXX")"
-CONTAINERS=($IT_NAME-ch-src $IT_NAME-ch-dst $IT_NAME-pg-src $IT_NAME-pg-dst)
+CONTAINERS=($IT_NAME-ch-src $IT_NAME-ch-dst $IT_NAME-pg-src $IT_NAME-pg-dst $IT_NAME-tls)
 
 PROXY_PID=""
 stop_proxy() {
@@ -6200,6 +6204,68 @@ case_ch-load-cut() {
   docker exec -u 0 $IT_NAME-ch-dst rm /etc/clickhouse-server/users.d/it_lc.xml; ch_q $IT_NAME-ch-dst "SYSTEM RELOAD CONFIG"
   ch_fresh it_lc; ch_q $IT_NAME-ch-src "DROP DATABASE it_lc SYNC"
   [ -z "$failed" ] || { echo "FAIL ch-load-cut: parts$failed" >&2; return 1; }
+}
+
+# Servers that accept only a client that shows a certificate of their CA.
+# Each is a server of its own, made for this case.
+tls_cert() { # <name> <CA>
+  openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -subj "/CN=$1" -keyout "$1.key" -out "$1.csr" 2>/dev/null
+  openssl x509 -req -in "$1.csr" -CA "$2.pem" -CAkey "$2.key" -CAcreateserial -days 2 -extfile ext -out "$1.crt" 2>/dev/null
+}
+# tls_round <engine> <name of its dump of shop> <totals function> <what a refusal says> <connection flags...>
+tls_round() {
+  local e="$1" d="$2" totals="$3" no="$4" src=$IT_NAME-ch-src; shift 4
+  local c=("$@" --tls-ca=ca.pem) id=(--tls-cert=client.crt --tls-key=client.key) http=(--http-port="$TLS_HTTPS")
+  [ "$e" != postgres ] || src=$IT_NAME-pg-src
+  rc_is "tls-client-cert ($e: no certificate)" 3 "$no" "$WORK/dbdr" restore "${c[@]}" "${http[@]}" -s="$d.sql"
+  rc_is "tls-client-cert ($e: one of another CA)" 3 "" "$WORK/dbdr" restore "${c[@]}" "${http[@]}" -s="$d.sql" --tls-cert=stranger.crt --tls-key=stranger.key
+  "$WORK/dbdr" restore "${c[@]}" "${http[@]}" "${id[@]}" -s="$d.sql" -d="$d.zip"
+  compare "tls-client-cert ($e: restore)" "$($totals "$src")" "$($totals $IT_NAME-tls)"
+  rc_is "tls-client-cert ($e: list-databases)" 0 "shop" "$WORK/dbdr" list-databases "${c[@]}" "${id[@]}"
+  "$WORK/dbdr" "${c[@]}" "${http[@]}" "${id[@]}" -db=shop --only=data -fmt=native --manifest-checksums -o="$d-2.zip"
+  rc_is "tls-client-cert ($e: dump and verify)" 0 "checksum as recorded" verify_ "$d-2.zip.manifest.json" "${c[@]}" "${id[@]}"
+}
+case_tls-client-cert() {
+  local w="$WORK/tls" n=$IT_NAME-tls ca f; rm -rf "$w"; mkdir -p "$w/certs"
+  dbdr_ch_src -db=shop --only=schema -o="$w/ch.sql"; dbdr_ch_src -db=shop --only=data -fmt=native -o="$w/ch.zip"
+  dbdr_pg_src -db=shop --only=schema -o="$w/pg.sql"; dbdr_pg_src -db=shop --only=data -fmt=native -o="$w/pg.zip"
+  cd "$w"
+  for ca in ca other; do
+    openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 2 -subj "/CN=dbdr-it $ca" -keyout $ca.key -out $ca.pem 2>/dev/null
+  done
+  printf 'subjectAltName=DNS:localhost\nbasicConstraints=CA:FALSE\n' >ext
+  tls_cert localhost ca; tls_cert client ca; tls_cert stranger other; chmod 600 ./*.key
+  cp localhost.crt localhost.key ca.pem certs; chmod 755 certs; chmod 644 certs/*
+
+  cat >tls.xml <<'XML'
+<clickhouse><https_port>8443</https_port><tcp_port_secure>9440</tcp_port_secure><openSSL><server>
+<certificateFile>/certs/localhost.crt</certificateFile><privateKeyFile>/certs/localhost.key</privateKeyFile>
+<caConfig>/certs/ca.pem</caConfig><loadDefaultCAFile>false</loadDefaultCAFile><verificationMode>strict</verificationMode>
+</server></openSSL></clickhouse>
+XML
+  chmod 644 tls.xml
+  docker create --name $n -p "127.0.0.1:$TLS_PORT:9440" -p "127.0.0.1:$TLS_HTTPS:8443" -e CLICKHOUSE_USER=default \
+    -e CLICKHOUSE_PASSWORD="$PASSWORD" --ulimit nofile=262144:262144 "$CH_IMAGE" >/dev/null
+  docker cp certs $n:/certs >/dev/null; docker cp tls.xml $n:/etc/clickhouse-server/config.d/tls.xml >/dev/null
+  docker start $n >/dev/null; wait_for $n ch_q $n "SELECT 1"
+  # Both ports of this server ask for it: the rows go through the second.
+  local ping=(curl -sS --cacert ca.pem "https://localhost:$TLS_HTTPS/ping")
+  expect_fail "tls-client-cert (the HTTPS port: no certificate)" "" "${ping[@]}"
+  rc_is "tls-client-cert (the HTTPS port: a certificate)" 0 "Ok." "${ping[@]}" --cert client.crt --key client.key
+  tls_round clickhouse ch ch_totals_full "certificate required" -un=default -hn=localhost -pn="$TLS_PORT"
+  docker rm -fv $n >/dev/null
+
+  printf "ssl = on\nssl_cert_file = '/certs/localhost.crt'\nssl_key_file = '/certs/localhost.key'\nssl_ca_file = '/certs/ca.pem'\n" >pg.conf
+  printf 'local all all trust\nhostssl all all all scram-sha-256 clientcert=verify-ca\n' >hba.conf; chmod 644 pg.conf hba.conf
+  docker run -d --name $n -p "127.0.0.1:$TLS_PORT:5432" -e POSTGRES_PASSWORD="$PASSWORD" "$PG_IMAGE" >/dev/null
+  # Over TCP: the server that initdb runs first has only its socket.
+  wait_for $n docker exec $n pg_isready -q -h 127.0.0.1
+  docker cp certs $n:/certs >/dev/null; for f in pg.conf hba.conf; do docker cp $f $n:/tmp/$f >/dev/null; done
+  docker exec -u 0 $n sh -c 'chown -R postgres /certs && chmod 600 /certs/localhost.key
+    cat /tmp/pg.conf >>"$PGDATA/postgresql.conf" && cat /tmp/hba.conf >"$PGDATA/pg_hba.conf"'
+  docker restart $n >/dev/null; wait_for $n pg_q $n postgres "SELECT 1"
+  tls_round postgres pg pg_totals_full "valid client certificate" -e=postgres -un=postgres -hn=localhost -pn="$TLS_PORT"
+  docker rm -fv $n >/dev/null
 }
 
 # ---------------------------------------------------------------- main
