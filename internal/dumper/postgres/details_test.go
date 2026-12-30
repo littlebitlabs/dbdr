@@ -22,6 +22,14 @@ func TestColumnDetailStatements(t *testing.T) {
 	if got := columnDetailStatements(columnDetail{Relation: relRef{"s", "t"}, Name: "a"}); got != nil {
 		t.Errorf("an ordinary column: %q", got)
 	}
+	// Bug 0035: PostgreSQL 18.7 keeps an option of its own on every column.
+	if got := columnDetailStatements(columnDetail{Relation: relRef{"s", "v"}, Name: "a", Options: []string{"pg_attver=240350056"}}); got != nil {
+		t.Errorf("the server's own option: %q", got)
+	}
+	got = columnDetailStatements(columnDetail{Relation: relRef{"s", "t"}, Name: "a", Options: []string{"pg_attver=1", "n_distinct=5"}})
+	if want := []string{`ALTER TABLE ONLY "s"."t" ALTER COLUMN "a" SET ("n_distinct"='5')`}; !reflect.DeepEqual(got, want) {
+		t.Errorf("beside the server's own option: %q", got)
+	}
 }
 
 func TestCreateTableClauses(t *testing.T) {

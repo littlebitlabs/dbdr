@@ -57,8 +57,21 @@ func columnDetailStatements(c columnDetail) []string {
 	if c.Statistics != nil {
 		out = append(out, column+fmt.Sprintf("SET STATISTICS %d", *c.Statistics))
 	}
-	if len(c.Options) > 0 {
-		out = append(out, column+"SET ("+optionList(c.Options)+")")
+	if options := settableOptions(c.Options); len(options) > 0 {
+		out = append(out, column+"SET ("+optionList(options)+")")
+	}
+	return out
+}
+
+// settableOptions leaves out pg_attver, which PostgreSQL 18.7 keeps among
+// the options of every column. It is the server's own: pg_dump does not
+// write it, and on a column of a view the server refuses it (bug 0035).
+func settableOptions(options []string) []string {
+	var out []string
+	for _, o := range options {
+		if !strings.HasPrefix(o, "pg_attver=") {
+			out = append(out, o)
+		}
 	}
 	return out
 }
