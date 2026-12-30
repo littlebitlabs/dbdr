@@ -2,7 +2,7 @@
 
 Research: [0037 research](0037-unchecked-lengths-research.md).
 **Approved** by the owner of the project on 2026-12-30, with 1 (a), 2 (a) and 3 (a).
-Implemented on `dev`; the last section has the results.
+Implemented in v0.25.4; the last section has the results.
 
 ## Rule
 

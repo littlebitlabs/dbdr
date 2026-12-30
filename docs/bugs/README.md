@@ -43,7 +43,7 @@ tested). Each bug also has a GitHub issue.
 | 34 | [#59](https://github.com/littlebitlabs/dbdr/issues/59) | PostgreSQL: a table load whose line is cut hangs, and one that is run again can double its rows, also on ClickHouse | fixed (v0.25.1) | [research](0034-interrupted-table-load-research.md) | [design](0034-interrupted-table-load-design.md) |
 | 35 | [#60](https://github.com/littlebitlabs/dbdr/issues/60) | PostgreSQL 18.7: a schema dump of a database with a view cannot be restored | fixed (v0.25.3) | [research](0035-server-column-option-research.md) | [design](0035-server-column-option-design.md) |
 | 36 | [#61](https://github.com/littlebitlabs/dbdr/issues/61) | PostgreSQL: a partitioned table and its partitions lose their owner, without a message | fixed (v0.25.3) | [research](0036-partition-owners-research.md) | [design](0036-partition-owners-design.md) |
-| 37 | none before the release | A damaged or crafted dump file can crash a restore, or make it take all memory | fixed on `dev` | [research](0037-unchecked-lengths-research.md) | [design](0037-unchecked-lengths-design.md) |
+| 37 | [#62](https://github.com/littlebitlabs/dbdr/issues/62) | A damaged or crafted dump file can crash a restore, or make it take all memory | fixed (v0.25.4) | [research](0037-unchecked-lengths-research.md) | [design](0037-unchecked-lengths-design.md) |
 
 Bugs 1 to 4 were found on 2026-11-27, while every transcript in the
 `book/` was checked against real ClickHouse 26.6 and Postgres 16
