@@ -41,6 +41,8 @@ tested). Each bug also has a GitHub issue.
 | 32 | [#57](https://github.com/littlebitlabs/dbdr/issues/57) | PostgreSQL: a schema dump also writes the views and tables of an extension, such as `pg_stat_statements`, and cannot be restored | fixed (v0.24.1) | [research](0032-extension-objects-research.md) | [design](0032-extension-objects-design.md) |
 | 33 | [#58](https://github.com/littlebitlabs/dbdr/issues/58) | PostgreSQL: large objects are in no dump. The columns that hold their numbers are, and point at nothing after a restore | fixed (v0.25.1) | [research](0033-large-objects-research.md) | [design](0033-large-objects-design.md) |
 | 34 | [#59](https://github.com/littlebitlabs/dbdr/issues/59) | PostgreSQL: a table load whose line is cut hangs, and one that is run again can double its rows, also on ClickHouse | fixed (v0.25.1) | [research](0034-interrupted-table-load-research.md) | [design](0034-interrupted-table-load-design.md) |
+| 35 | none yet | PostgreSQL 18.7: a schema dump of a database with a view cannot be restored | fixed on `dev` | [research](0035-server-column-option-research.md) | [design](0035-server-column-option-design.md) |
+| 36 | none yet | PostgreSQL: a partitioned table and its partitions lose their owner, without a message | fixed on `dev` | [research](0036-partition-owners-research.md) | [design](0036-partition-owners-design.md) |
 
 Bugs 1 to 4 were found on 2026-11-27, while every transcript in the
 `book/` was checked against real ClickHouse 26.6 and Postgres 16
@@ -139,3 +141,8 @@ on PostgreSQL 17.10. Three independent reviews approved its design on 2026-12-30
 with changes. The fix is checked by the integration cases `pg-load-cut`, on
 PostgreSQL 17.10 and 18, and `ch-load-cut`, on ClickHouse
 26.10.40.7 and 24.8.
+
+Bugs 35 and 36 were found on 2026-12-30 by dumping and restoring the databases of a
+real installation on PostgreSQL 18.7. The owner of the project approved both
+fixes that day. They are checked by the integration case `pg-schema-complete` and,
+for bug 35, by a unit test.

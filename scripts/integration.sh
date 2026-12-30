@@ -4445,6 +4445,8 @@ CREATE TABLE parted (id int NOT NULL, k text COLLATE "C", note text DEFAULT 'x')
 CREATE TABLE parted_1 PARTITION OF parted FOR VALUES FROM (0) TO (10); CREATE UNLOGGED TABLE parted_2 PARTITION OF parted FOR VALUES FROM (10) TO (20);
 ALTER TABLE parted ADD PRIMARY KEY (id); CREATE INDEX parted_k ON parted (k); ALTER TABLE parted_1 ALTER k SET STATISTICS 9;
 CREATE TRIGGER parted_t BEFORE INSERT ON parted FOR EACH ROW EXECUTE FUNCTION touch();
+-- Bug 0036: a partitioned table and a partition that somebody else owns.
+ALTER TABLE parted OWNER TO it_full_app; ALTER TABLE parted_1 OWNER TO it_full_app;
 CREATE TABLE base (id int NOT NULL, v text); CREATE TABLE kid (id int NOT NULL, v text, w int) INHERITS (base);
 CREATE FUNCTION f(a int, b text DEFAULT 'q') RETURNS int LANGUAGE sql AS 'SELECT 1'; CREATE PROCEDURE p(n int) LANGUAGE sql AS 'SELECT 1';
 CREATE AGGREGATE total(int) (SFUNC = int4pl, STYPE = int);

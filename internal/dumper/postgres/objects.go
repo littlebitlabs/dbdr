@@ -827,7 +827,9 @@ func ownerStatement(o ownedObject) string {
 
 // introspectOwners returns every table, view, sequence, type and
 // routine of the database's own schemas with its owner. A sequence a
-// column owns is left to its table: it always has the table's owner.
+// column owns is left to its table: it always has the table's owner. A
+// partition and a partitioned table depend on something in the same way,
+// and have an owner of their own (bug 0036).
 func introspectOwners(ctx context.Context, conn *pgx.Conn) ([]ownedObject, error) {
 	rows, err := conn.Query(ctx, `
 		SELECT kind, schema, name, args, owner FROM (
@@ -835,7 +837,7 @@ func introspectOwners(ctx context.Context, conn *pgx.Conn) ([]ownedObject, error
 			       n.nspname::text AS schema, c.relname::text AS name, '' AS args, pg_get_userbyid(c.relowner)::text AS owner, 2 AS ord
 			FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
 			WHERE c.relkind IN ('r', 'p', 'v', 'm', 'S') AND `+userNamespace+`
-			  AND NOT EXISTS (SELECT 1 FROM pg_depend xd WHERE xd.classid = 'pg_class'::regclass AND xd.objid = c.oid AND xd.deptype IN ('a', 'i', 'e'))
+			  AND NOT EXISTS (SELECT 1 FROM pg_depend xd WHERE xd.classid = 'pg_class'::regclass AND xd.objid = c.oid AND (xd.deptype = 'e' OR (c.relkind = 'S' AND xd.deptype IN ('a', 'i'))))
 			UNION ALL
 			SELECT CASE t.typtype WHEN 'd' THEN 'DOMAIN' ELSE 'TYPE' END, n.nspname, t.typname, '', pg_get_userbyid(t.typowner), 0
 			FROM pg_type t JOIN pg_namespace n ON n.oid = t.typnamespace
