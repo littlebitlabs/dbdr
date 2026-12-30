@@ -36,6 +36,14 @@
             "integration_id": 15368
           },
           {
+            "context": "integration (PostgreSQL 18 with pgvector)",
+            "integration_id": 15368
+          },
+          {
+            "context": "integration (ClickHouse 24.8)",
+            "integration_id": 15368
+          },
+          {
             "context": "govulncheck",
             "integration_id": 15368
           }
