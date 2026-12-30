@@ -191,3 +191,70 @@ func TestRegisterTLSFlags(t *testing.T) {
 		t.Errorf("got %+v, %v; want disable", got, err)
 	}
 }
+
+// writeTestPair writes a certificate and its key as PEM, the key with mode.
+func writeTestPair(t *testing.T, mode os.FileMode) (certFile, keyFile string) {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(2),
+		Subject:      pkix.Name{CommonName: "dbdr test client"},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyDER, err := x509.MarshalPKCS8PrivateKey(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	certFile, keyFile = filepath.Join(dir, "c.crt"), filepath.Join(dir, "c.key")
+	if err := os.WriteFile(certFile, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(keyFile, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER}), mode); err != nil {
+		t.Fatal(err)
+	}
+	return certFile, keyFile
+}
+
+func TestClientCertificateFlags(t *testing.T) {
+	crt, key := writeTestPair(t, 0o600)
+	_, open := writeTestPair(t, 0o640)
+	_, other := writeTestPair(t, 0o600)
+	for name, c := range map[string]struct {
+		args []string
+		ok   bool
+	}{
+		"both":           {[]string{"--tls-cert=" + crt, "--tls-key=" + key}, true},
+		"no key":         {[]string{"--tls-cert=" + crt}, false},
+		"no certificate": {[]string{"--tls-key=" + key}, false},
+		"readable key":   {[]string{"--tls-cert=" + crt, "--tls-key=" + open}, false},
+		"another's key":  {[]string{"--tls-cert=" + crt, "--tls-key=" + other}, false},
+		"without TLS":    {[]string{"--tls=disable", "--tls-cert=" + crt, "--tls-key=" + key}, false},
+	} {
+		fs := flag.NewFlagSet(name, flag.ContinueOnError)
+		resolve := RegisterTLSFlags(fs)
+		if err := fs.Parse(c.args); err != nil {
+			t.Fatal(err)
+		}
+		got, err := resolve()
+		if (err == nil) != c.ok {
+			t.Errorf("%s: error %v; want ok %v", name, err, c.ok)
+		}
+		if !c.ok || err != nil {
+			continue
+		}
+		conf, err := got.ClientConfig("db.example")
+		if err != nil || len(conf.Certificates) != 1 {
+			t.Errorf("%s: %d certificates, %v; want the one given", name, len(conf.Certificates), err)
+		}
+	}
+}

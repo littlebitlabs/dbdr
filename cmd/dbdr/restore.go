@@ -1590,6 +1590,8 @@ Flags:
                            text: the password and all data are readable on the network)
   --tls-ca                 PEM file of CAs to trust (default: the system trust store)
   --tls-server-name        Name to verify the certificate against, if not --hostname
+  --tls-cert, --tls-key    PEM files of a certificate and its private key, to show a server
+                           that asks its clients for one
   --engine, -e             clickhouse | postgres | mysql (default "clickhouse")
                            For a portable restore, this is the destination -- it can
                            differ from whichever engine produced the dump.

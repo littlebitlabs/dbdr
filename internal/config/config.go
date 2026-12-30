@@ -779,6 +779,8 @@ Connection:
                            text: the password and all data are readable on the network)
   --tls-ca                 PEM file of CAs to trust (default: the system trust store)
   --tls-server-name        Name to verify the certificate against, if not --hostname
+  --tls-cert, --tls-key    PEM files of a certificate and its private key, to show a server
+                           that asks its clients for one
 
 Dump behavior:
   --only                   "schema" (CREATE statements, no data) or "data" (INSERT

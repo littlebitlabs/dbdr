@@ -412,6 +412,8 @@ Flags:
   --tls                    verify-full (default) | require | disable
   --tls-ca                 PEM file of CAs to trust (default: the system trust store)
   --tls-server-name        Name to verify the certificate against, if not --hostname
+  --tls-cert, --tls-key    PEM files of a certificate and its private key, to show a server
+                           that asks its clients for one
   --password-file          Read the password from this file (private to its owner)
 
 The password is read from the DBDR_PASSWORD environment variable or

@@ -139,6 +139,8 @@ Flags:
                            text: the password and all data are readable on the network)
   --tls-ca                 PEM file of CAs to trust (default: the system trust store)
   --tls-server-name        Name to verify the certificate against, if not --hostname
+  --tls-cert, --tls-key    PEM files of a certificate and its private key, to show a server
+                           that asks its clients for one
   --password-file          Read the password from this file (private to its owner)
 
 Password: never a flag. Checked in order -- the file named by

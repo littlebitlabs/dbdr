@@ -27,12 +27,14 @@ const (
 	TLSDisable TLSMode = "disable"
 )
 
-// TLS holds the --tls, --tls-ca and --tls-server-name settings, shared by
+// TLS holds the --tls, --tls-ca, --tls-server-name, --tls-cert and --tls-key settings, shared by
 // every command and every engine (bugs 0006, 0007).
 type TLS struct {
 	Mode       TLSMode
 	CAFile     string // PEM bundle of trusted CAs; empty means the system trust store
 	ServerName string // name to verify the certificate against; empty means the host
+	CertFile   string // PEM certificate to show a server that asks clients for one; empty means none
+	KeyFile    string // the private key of CertFile
 }
 
 // Enabled reports whether connections are encrypted.
@@ -77,13 +79,38 @@ func (t TLS) ClientConfig(host string) (*tls.Config, error) {
 		}
 		c.RootCAs = pool
 	}
+	if t.CertFile != "" {
+		cert, err := clientCertificate(t.CertFile, t.KeyFile)
+		if err != nil {
+			return nil, err
+		}
+		c.Certificates = []tls.Certificate{cert}
+	}
 	if t.Mode == TLSRequire {
 		c.InsecureSkipVerify = true // encrypt only; documented as such
 	}
 	return c, nil
 }
 
-// RegisterTLSFlags adds --tls, --tls-ca and --tls-server-name to fs, and
+// clientCertificate reads the pair of --tls-cert and --tls-key. The key is a
+// secret, so its file is held to the rule of --password-file.
+func clientCertificate(certFile, keyFile string) (tls.Certificate, error) {
+	key, err := readPrivateFile("--tls-key", keyFile)
+	if err != nil {
+		return tls.Certificate{}, err
+	}
+	certPEM, err := os.ReadFile(certFile)
+	if err != nil {
+		return tls.Certificate{}, fmt.Errorf("--tls-cert: %w", err)
+	}
+	cert, err := tls.X509KeyPair(certPEM, key)
+	if err != nil {
+		return tls.Certificate{}, fmt.Errorf("--tls-cert %s with --tls-key %s: %w", certFile, keyFile, err)
+	}
+	return cert, nil
+}
+
+// RegisterTLSFlags adds --tls, --tls-ca, --tls-server-name, --tls-cert and --tls-key to fs, and
 // returns a function that, after fs.Parse, validates them (including
 // that --tls-ca is a readable PEM bundle) and prints DisableWarning when
 // plain text was asked for.
@@ -91,12 +118,20 @@ func RegisterTLSFlags(fs *flag.FlagSet) func() (TLS, error) {
 	mode := fs.String("tls", string(TLSVerifyFull), "Connection encryption: verify-full (encrypt and verify the server certificate; default) | require (encrypt, don't verify) | disable (plain text)")
 	ca := fs.String("tls-ca", "", "PEM file of CA certificates to trust for --tls=verify-full (default: the system trust store)")
 	serverName := fs.String("tls-server-name", "", "Name to verify the server certificate against, when it differs from --hostname (e.g. through a tunnel)")
+	cert := fs.String("tls-cert", "", "PEM file of the certificate to show a server that asks its clients for one; needs --tls-key")
+	key := fs.String("tls-key", "", "PEM file of the private key of --tls-cert. The file must not be readable by group or others")
 	return func() (TLS, error) {
 		m, err := ParseTLSMode(*mode)
 		if err != nil {
 			return TLS{}, err
 		}
-		t := TLS{Mode: m, CAFile: *ca, ServerName: *serverName}
+		if (*cert == "") != (*key == "") {
+			return TLS{}, fmt.Errorf("--tls-cert and --tls-key go together; only one was given")
+		}
+		if m == TLSDisable && *cert != "" {
+			return TLS{}, fmt.Errorf("--tls-cert needs TLS, and --tls=disable turns it off")
+		}
+		t := TLS{Mode: m, CAFile: *ca, ServerName: *serverName, CertFile: *cert, KeyFile: *key}
 		if _, err := t.ClientConfig("validate"); err != nil {
 			return TLS{}, err
 		}

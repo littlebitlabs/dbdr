@@ -66,25 +66,34 @@ func RegisterPasswordFileFlag(fs interface {
 	return &path
 }
 
-// readPasswordFile reads the password from path: the file's content
-// without its trailing newline. A file that group or others can read is
-// refused, not warned about: a secret other accounts can read is no
-// longer one. (Windows has no such permission bits, so the check is not
-// made there.)
-func readPasswordFile(path string) (string, error) {
+// readPrivateFile reads the secret that flag names a file for. A file that
+// group or others can read is refused, not warned about: a secret other
+// accounts can read is no longer one. (Windows has no such permission bits,
+// so the check is not made there.)
+func readPrivateFile(flag, path string) ([]byte, error) {
 	info, err := os.Stat(path)
 	if err != nil {
-		return "", fmt.Errorf("--password-file: %w", err)
+		return nil, fmt.Errorf("%s: %w", flag, err)
 	}
 	if !info.Mode().IsRegular() {
-		return "", fmt.Errorf("--password-file: %s is not a regular file", path)
+		return nil, fmt.Errorf("%s: %s is not a regular file", flag, path)
 	}
 	if runtime.GOOS != "windows" && info.Mode().Perm()&0o077 != 0 {
-		return "", fmt.Errorf("--password-file: %s is readable by group or others (mode %04o); make it private, e.g. chmod 600", path, info.Mode().Perm())
+		return nil, fmt.Errorf("%s: %s is readable by group or others (mode %04o); make it private, e.g. chmod 600", flag, path, info.Mode().Perm())
 	}
 	data, err := os.ReadFile(path)
 	if err != nil {
-		return "", fmt.Errorf("--password-file: %w", err)
+		return nil, fmt.Errorf("%s: %w", flag, err)
+	}
+	return data, nil
+}
+
+// readPasswordFile reads the password from path: the file's content
+// without its trailing newline.
+func readPasswordFile(path string) (string, error) {
+	data, err := readPrivateFile("--password-file", path)
+	if err != nil {
+		return "", err
 	}
 	pw := strings.TrimRight(string(data), "\r\n")
 	if pw == "" {

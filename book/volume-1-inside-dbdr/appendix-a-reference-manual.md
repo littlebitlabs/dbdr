@@ -108,6 +108,7 @@ the first request is 3.
 | `--tls` | | `verify-full` | `verify-full`, `require` or `disable` (A.2a) |
 | `--tls-ca` | | system trust store | PEM file of CAs to trust |
 | `--tls-server-name` | | `--hostname` | name to verify the certificate against |
+| `--tls-cert`, `--tls-key` | | | PEM files of a certificate and its private key, to show a server that asks its clients for one; the key file must be readable by its owner only |
 | `--only` | | both | `schema` or `data` |
 | `--format` | `-fmt` | `sql` | `sql`, `native` or `portable` |
 | `--output` | `-o` | see A.6 | |
@@ -215,7 +216,7 @@ A database that the base does not have gets a full archive.
 | `--hostname` | `-hn` | `localhost` | |
 | `--port-number` | `-pn` | by engine and TLS, as for a dump | the destination engine's port |
 | `--http-port` | | `8443` (`8123` with `--tls=disable`) | ClickHouse HTTP(S) port, for native data |
-| `--tls`, `--tls-ca`, `--tls-server-name` | | `verify-full` | as for a dump (A.2a) |
+| `--tls`, `--tls-ca`, `--tls-server-name`, `--tls-cert`, `--tls-key` | | `verify-full` | as for a dump (A.2a) |
 | `--engine` | `-e` | `clickhouse` | the destination engine |
 | `--schema` | `-s` | | a `.sql` or a `.dbschema` file |
 | `--data` | `-d` | | a `.zip` or a `.dbdata` file |

@@ -105,6 +105,7 @@ inspect output).
 | `--tls` | | `verify-full` (default: encrypt and verify the server certificate) \| `require` (encrypt, don't verify) \| `disable` (plain text, with a warning) -- see [Encryption in transit](#encryption-in-transit---tls) |
 | `--tls-ca` | | PEM file of CA certificates to trust (default: the system trust store) |
 | `--tls-server-name` | | Name to verify the server certificate against, when it differs from `--hostname` (e.g. through a tunnel) |
+| `--tls-cert`, `--tls-key` | | PEM files of a certificate and its private key, to show a server that asks its clients for one. The key file must be readable by its owner only |
 | `--engine` | `-e` | `clickhouse` \| `postgres` \| `mysql` (default `clickhouse`) |
 | `--only` | | `schema` (`CREATE` statements, no data) or `data` (`INSERT`/native-format data, no `CREATE`/`DROP`; assumes schema already exists at the destination); unset dumps both |
 | `--format` | `-fmt` | `sql` (portable `INSERT` statements, default; ClickHouse only for now -- see below) \| `native` (the database's own binary wire format -- ClickHouse's `Native` format or Postgres's binary `COPY` format -- fastest, but tied to that engine; requires `--only=data` -- see below) \| `portable` (engine-neutral IR + binary rows; the only format restorable into a *different* engine than it was dumped from; requires `--only=schema` or `--only=data` -- see [Cross-engine dumps](#cross-engine-dumps---formatportable) below) |
