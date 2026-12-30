@@ -57,6 +57,7 @@
 #        pg-large-objects pg-large-objects-faults      (bug 0033)
 #        pg-not-owner                                  (bugs 0026, 0032)
 #        pg-load-cut ch-load-cut                       (bug 0034)
+#        damaged-files                                 (bug 0037)
 #        tls-client-cert                               (--tls-cert, --tls-key)
 #        pg-vector   (needs pgvector in the Postgres image; issue #32)
 #
@@ -129,7 +130,7 @@ ALL_CASES=(ch-sql ch-native ch-portable-ch ch-portable-pg pg-native pg-portable-
   portable-missing-file portable-schemas ch-mv-inner ch-mv-target hostile-names
   portable-values pg-not-valid ch-materialized
   ch-sql-types pg-dotted-names pg-schema-complete pg-reported pg-extension pg-not-owner pg-large-objects pg-large-objects-faults pg-load-cut ch-load-cut
-  ch-view-through ch-view-refresh ch-view-renamed ch-detached ch-engines portable-views portable-again tls-client-cert)
+  ch-view-through ch-view-refresh ch-view-renamed ch-detached ch-engines portable-views portable-again tls-client-cert damaged-files)
 [ ${#CASES[@]} -eq 0 ] && CASES=("${ALL_CASES[@]}")
 for c in "${CASES[@]}"; do
   [[ " ${ALL_CASES[*]} " == *" $c "* ]] || { echo "unknown case: $c" >&2; exit 2; }
@@ -6266,6 +6267,79 @@ XML
   docker restart $n >/dev/null; wait_for $n pg_q $n postgres "SELECT 1"
   tls_round postgres pg pg_totals_full "valid client certificate" -e=postgres -un=postgres -hn=localhost -pn="$TLS_PORT"
   docker rm -fv $n >/dev/null
+}
+
+# Bug 0037: files whose lengths cannot be right end with exit status 6 and
+# their name, and not with a crash or all the memory.
+case_damaged-files() {
+  local w="$WORK/dmg" e; rm -rf "$w"; mkdir -p "$w/own" "$w/main"
+  python3 - "$w" <<'PY'
+import sys
+w = sys.argv[1]
+def num(n):
+    out = b""
+    while n > 127:
+        out, n = out + bytes([n & 127 | 128]), n >> 7
+    return out + bytes([n])
+def text(s): return num(len(s)) + s.encode()
+def table(name, rows, end):
+    column = num(1) + text("c") + text("string") + num(0) * 3 + b"\0\0"
+    return b"\1" + text(name) + column + b"".join(b"\1\1" + text("r%d" % i) for i in range(rows)) + end
+def write(path, content): open(f"{w}/{path}", "wb").write(content)
+head, endless = b"DBDR" + num(1) + text("v0.25.3"), b"\1\1" + num(1 << 62)
+write("header.dbdata", b"DBDR" + num(1) + num(1 << 62))
+write("main/all.dbdata", head + table("a", 1000, b"\0") + table("b", 1000, endless))
+write("own/all.dbdata", head + table("a", 1000, b"\0") + b"\0")
+write("own/all_b.dbdata", head + table("b", 250000, endless))
+PY
+  pg_done it_dmg; pg_fresh it_dmg; ch_fresh it_dmg
+  pg_q $IT_NAME-pg-dst postgres "CREATE DATABASE it_dmg" >/dev/null
+  pg_q $IT_NAME-pg-dst it_dmg "CREATE TABLE a (c text); CREATE TABLE b (c text)" >/dev/null
+  ch_q $IT_NAME-ch-dst "CREATE DATABASE it_dmg"
+  for e in a b; do ch_q $IT_NAME-ch-dst "CREATE TABLE it_dmg.$e (c String) ENGINE = MergeTree ORDER BY c"; done
+  dmg_rows() { # <engine>
+    if [ "$1" = pg ]; then pg_q $IT_NAME-pg-dst it_dmg "SELECT (SELECT count(*) FROM a) || ' ' || (SELECT count(*) FROM b)"
+    else ch_q $IT_NAME-ch-dst "SELECT concat(toString((SELECT count() FROM it_dmg.a)), ' ', toString((SELECT count() FROM it_dmg.b)))"; fi
+  }
+  for e in pg ch; do
+    rc_is "damaged-files ($e: the header)" 6 "header.dbdata" "restore_${e}_dst" -db=it_dmg -d="$w/header.dbdata"
+    rc_is "damaged-files ($e: the main file)" 6 "main/all.dbdata: the file ends too early" "restore_${e}_dst" -db=it_dmg -d="$w/main/all.dbdata"
+    expect_eq "damaged-files ($e: nothing was loaded)" "0 0" "$(dmg_rows $e)"
+    rc_is "damaged-files ($e: a large table's own file)" 6 "own/all_b.dbdata" "restore_${e}_dst" -db=it_dmg -d="$w/own/all.dbdata"
+  done
+  # PostgreSQL loads a table in one statement; ClickHouse has the batches before.
+  expect_eq "damaged-files (pg: the table is as before)" "1000 0" "$(dmg_rows pg)"
+  expect_eq "damaged-files (ch: whole batches)" "1000 200000" "$(dmg_rows ch)"
+
+  # An increment, and a full dump, with an entry that unpacks to 400 MiB.
+  ch_q $IT_NAME-ch-src "CREATE TABLE it_dmg.p (id UInt32, m UInt32 MATERIALIZED id * 2) ENGINE = MergeTree PARTITION BY id % 4 ORDER BY id"
+  ch_q $IT_NAME-ch-src "INSERT INTO it_dmg.p SELECT number FROM numbers(100)"
+  dbdr_ch_src -db=it_dmg --only=data -fmt=native -o="$w/full.zip"
+  ch_q $IT_NAME-ch-src "INSERT INTO it_dmg.p VALUES (400)"
+  dbdr_ch_src -db=it_dmg --only=data -fmt=native --base="$w/full.zip.manifest.json" -o="$w/inc.zip"
+  python3 - "$w" <<'PY'
+import sys, zipfile
+w = sys.argv[1]
+for name, entry in (("inc", "increment.json"), ("full", "columns.json")):
+    old, n = zipfile.ZipFile(f"{w}/{name}.zip"), 0
+    with zipfile.ZipFile(f"{w}/{name}-long.zip", "w", zipfile.ZIP_DEFLATED) as new:
+        for i in old.infolist():
+            if not i.filename.endswith("/" + entry):
+                new.writestr(i.filename, old.read(i))
+                continue
+            n += 1
+            with new.open(i.filename, "w") as f:
+                f.write(b'{"version":1,"tables":[{"name":"')
+                for _ in range(400):
+                    f.write(b"a" * (1 << 20))
+        new.comment = old.comment
+    assert n == 1, (name, n)
+PY
+  ch_q $IT_NAME-ch-dst "DROP DATABASE it_dmg SYNC"
+  rc_is "damaged-files (increment.json)" 6 "inc-long.zip" restore_ch_dst -d="$w/full.zip" --increment="$w/inc-long.zip"
+  rc_is "damaged-files (increment.json says why)" 6 "increment.json is longer than 64 MiB" restore_ch_dst -d="$w/full.zip" --increment="$w/inc-long.zip"
+  rc_is "damaged-files (columns.json)" 6 "columns.json is longer than 64 MiB" restore_ch_dst -d="$w/full-long.zip"
+  rm -rf "$w"; pg_done it_dmg; ch_fresh it_dmg; ch_q $IT_NAME-ch-src "DROP DATABASE it_dmg SYNC"
 }
 
 # ---------------------------------------------------------------- main

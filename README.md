@@ -2031,6 +2031,11 @@ by hand is 24.8.
 
 ## Known limitations
 
+- **A few sizes have a limit**, so that a damaged file cannot take all memory. In a
+  portable dump a name has up to 64 KiB and an array up to 64 levels. In a native
+  archive the list of what an increment changed, and that of the columns, have up
+  to 64 MiB each: about two million partitions. A dump that would pass one fails,
+  and a file that does is refused (exit 6). A single value has no limit.
 - **ClickHouse, `--format=sql`:** a table with a `Variant`, `Dynamic`,
   `JSON` or `Geometry` column is refused, by name and before anything is
   written (exit 4): the text of such a value does not say which type it has.

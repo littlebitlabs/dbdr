@@ -4,13 +4,13 @@
 package increment
 
 import (
-	"encoding/json"
 	"fmt"
 	"io"
 	"slices"
 
 	"github.com/littlebitlabs/dbdr/internal/exitcode"
 	"github.com/littlebitlabs/dbdr/internal/formatver"
+	"github.com/littlebitlabs/dbdr/internal/jsonentry"
 	"github.com/littlebitlabs/dbdr/internal/report"
 )
 
@@ -42,14 +42,14 @@ func (t *Table) Unchanged() bool { return !t.Whole && len(t.Replaced) == 0 && le
 
 // Write writes the layer's JSON.
 func Write(w io.Writer, tables []Table) error {
-	return json.NewEncoder(w).Encode(Layer{Version: 1, Tables: tables})
+	return jsonentry.Encode(w, Entry, Layer{Version: 1, Tables: tables}, "Too many partitions changed for an increment: take a full dump")
 }
 
 // Read reads it back.
 func Read(r io.Reader) ([]Table, error) {
 	var l Layer
-	if err := json.NewDecoder(r).Decode(&l); err != nil {
-		return nil, fmt.Errorf("%s: %w", Entry, err)
+	if err := jsonentry.Decode(r, Entry, &l); err != nil {
+		return nil, err
 	}
 	if l.Version != 1 {
 		return nil, fmt.Errorf("%s has version %d, which this dbdr does not know", Entry, l.Version)

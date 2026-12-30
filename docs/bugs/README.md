@@ -35,7 +35,7 @@ tested). Each bug also has a GitHub issue.
 | 26 | [#54](https://github.com/littlebitlabs/dbdr/issues/54) | Dumps leave something out, or change it, without a word: ClickHouse values in SQL, PostgreSQL comments, constraints, sequence values and more, tables with one name | fixed (v0.24.1) | [research](0026-silent-omissions-research.md) | [design](0026-silent-omissions-design.md) |
 | 27 | [#55](https://github.com/littlebitlabs/dbdr/issues/55) | The portable format changes dates, times and arrays of arrays without a message | fixed (v0.24.1) | [research](0027-portable-values-research.md) | [design](0027-portable-values-design.md) |
 | 28 | [#56](https://github.com/littlebitlabs/dbdr/issues/56) | Dumps that exit 0 and cannot be restored (`bytea`, arrays, `NOT VALID`), and `MATERIALIZED` columns that are computed anew | fixed (v0.24.1) | [research](0028-unrestorable-dumps-research.md) | [design](0028-unrestorable-dumps-design.md) |
-| 29 | none before the release | Security: a table's or column's name can put its own SQL into a dump, which runs when the dump is replayed; names with a backslash lose rows | fixed (v0.23.2) | [research](0029-name-quoting-research.md) | [design](0029-name-quoting-design.md) |
+| 29 | [advisory](https://github.com/littlebitlabs/dbdr/security/advisories/GHSA-pgj4-72v4-pwx8) | Security: a table's or column's name can put its own SQL into a dump, which runs when the dump is replayed; names with a backslash lose rows | fixed (v0.23.2) | [research](0029-name-quoting-research.md) | [design](0029-name-quoting-design.md) |
 | 30 | [#51](https://github.com/littlebitlabs/dbdr/issues/51), [#53](https://github.com/littlebitlabs/dbdr/issues/53) | A ClickHouse dump with `--format=sql` leaves out rows that share a sorting key; `native` and `portable` hold some rows twice | fixed (v0.23.2) | [research](0030-sql-dump-skips-duplicate-keys-research.md) | [design](0030-sql-dump-skips-duplicate-keys-design.md) |
 | 31 | [#52](https://github.com/littlebitlabs/dbdr/issues/52) | A portable dump of PostgreSQL changes `numeric` values of 20 digits and more | fixed (v0.23.2) | [research](0031-portable-decimals-inexact-research.md) | [design](0031-portable-decimals-inexact-design.md) |
 | 32 | [#57](https://github.com/littlebitlabs/dbdr/issues/57) | PostgreSQL: a schema dump also writes the views and tables of an extension, such as `pg_stat_statements`, and cannot be restored | fixed (v0.24.1) | [research](0032-extension-objects-research.md) | [design](0032-extension-objects-design.md) |
@@ -43,6 +43,7 @@ tested). Each bug also has a GitHub issue.
 | 34 | [#59](https://github.com/littlebitlabs/dbdr/issues/59) | PostgreSQL: a table load whose line is cut hangs, and one that is run again can double its rows, also on ClickHouse | fixed (v0.25.1) | [research](0034-interrupted-table-load-research.md) | [design](0034-interrupted-table-load-design.md) |
 | 35 | [#60](https://github.com/littlebitlabs/dbdr/issues/60) | PostgreSQL 18.7: a schema dump of a database with a view cannot be restored | fixed (v0.25.3) | [research](0035-server-column-option-research.md) | [design](0035-server-column-option-design.md) |
 | 36 | [#61](https://github.com/littlebitlabs/dbdr/issues/61) | PostgreSQL: a partitioned table and its partitions lose their owner, without a message | fixed (v0.25.3) | [research](0036-partition-owners-research.md) | [design](0036-partition-owners-design.md) |
+| 37 | none before the release | A damaged or crafted dump file can crash a restore, or make it take all memory | fixed on `dev` | [research](0037-unchecked-lengths-research.md) | [design](0037-unchecked-lengths-design.md) |
 
 Bugs 1 to 4 were found on 2026-11-27, while every transcript in the
 `book/` was checked against real ClickHouse 26.6 and Postgres 16
@@ -146,3 +147,7 @@ Bugs 35 and 36 were found on 2026-12-30 by dumping and restoring the databases o
 real installation on PostgreSQL 18.7. The owner of the project approved both
 fixes that day. They are checked by the integration case `pg-schema-complete` and,
 for bug 35, by a unit test.
+
+Bug 37 was found on 2026-12-30 while a dependency update was reviewed, and
+reproduced that day. The owner of the project approved its design. The fix is
+checked by the integration case `damaged-files`, by unit tests and by a fuzz test.

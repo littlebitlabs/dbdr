@@ -26,6 +26,7 @@ import (
 	"github.com/littlebitlabs/dbdr/internal/envelope"
 	"github.com/littlebitlabs/dbdr/internal/exitcode"
 	"github.com/littlebitlabs/dbdr/internal/formatver"
+	"github.com/littlebitlabs/dbdr/internal/jsonentry"
 	"github.com/littlebitlabs/dbdr/internal/largeobject"
 	"github.com/littlebitlabs/dbdr/internal/limit"
 	"github.com/littlebitlabs/dbdr/internal/portable"
@@ -1310,10 +1311,10 @@ func (fs *dumpFiles) nativeColumnsFromZip(zr *zip.Reader) (columns map[string][]
 			return nil, nil, fmt.Errorf("open %s: %w", f.Name, err)
 		}
 		var cf config.NativeColumnsFile
-		err = json.NewDecoder(io.LimitReader(r, 64<<20)).Decode(&cf)
+		err = jsonentry.Decode(r, f.Name, &cf)
 		r.Close()
 		if err != nil {
-			return nil, nil, fmt.Errorf("read %s: %w", f.Name, err)
+			return nil, nil, err
 		}
 		if cf.Version != 1 {
 			return nil, nil, fmt.Errorf("%s has version %d, and this dbdr reads version 1; use a newer dbdr", f.Name, cf.Version)

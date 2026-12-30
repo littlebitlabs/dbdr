@@ -23,12 +23,14 @@ package portable
 import (
 	"bufio"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"github.com/littlebitlabs/dbdr/internal/exitcode"
 	"io"
 	"math"
 	"net"
 	"net/netip"
+	"slices"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgtype"
@@ -99,10 +101,14 @@ func ContinueWriter(w io.Writer, version int) *Writer {
 }
 
 // WriteTable starts a new table section: name (a SectionName), then its
-// column types.
+// column types. What a Reader would refuse is an error, and nothing of the
+// table is written.
 // Call WriteRow for each row, then EndTable when done with this table's
 // rows. Call Close after the last table.
 func (w *Writer) WriteTable(name string, columns []schema.Column) error {
+	if err := checkTable(name, columns); err != nil {
+		return err
+	}
 	if err := w.header(); err != nil {
 		return err
 	}
@@ -208,7 +214,7 @@ func (r *Reader) header() (version int, writer string, err error) {
 	if v > math.MaxInt32 {
 		return 0, "", fmt.Errorf("portable: format version %d is not one dbdr ever wrote", v)
 	}
-	if r.writer, err = readString(r.r); err != nil {
+	if r.writer, err = readName(r.r); err != nil {
 		return 0, "", err
 	}
 	r.version = int(v)
@@ -239,7 +245,7 @@ func (r *Reader) nextTable() (name string, columns []schema.Column, ok bool, err
 	if marker == 0 {
 		return "", nil, false, nil
 	}
-	name, err = readString(r.r)
+	name, err = readName(r.r)
 	if err != nil {
 		return "", nil, false, err
 	}
@@ -247,12 +253,12 @@ func (r *Reader) nextTable() (name string, columns []schema.Column, ok bool, err
 	if err != nil {
 		return "", nil, false, err
 	}
-	columns = make([]schema.Column, numCols)
-	for i := range columns {
-		columns[i], err = readColumn(r.r)
+	for range numCols { // no room in advance: the file may not have them
+		c, err := readColumn(r.r, 0)
 		if err != nil {
 			return "", nil, false, err
 		}
+		columns = append(columns, c)
 	}
 	return name, columns, true, nil
 }
@@ -298,6 +304,40 @@ func (r *Reader) skipTable(columns []schema.Column) error {
 	}
 }
 
+// --- limits (bug 0037) ---
+
+const (
+	// maxName is the longest name, in bytes; that of a table counts as it
+	// is written, with its schema and its escapes.
+	maxName = 64 << 10
+	// maxDepth is how deep arrays can be nested.
+	maxDepth = 64
+	// firstPiece is how much room is made for a value before any of it has
+	// been read.
+	firstPiece = 1 << 20
+)
+
+var errTooDeep = fmt.Errorf("portable: arrays are nested more than %d levels deep", maxDepth)
+
+// checkTable refuses what a Reader would.
+func checkTable(name string, columns []schema.Column) error {
+	if len(name) > maxName {
+		return fmt.Errorf("portable: the name of table %.40q... takes %d bytes, and a dump holds up to %d KiB", name, len(name), maxName>>10)
+	}
+	for _, c := range columns {
+		if len(c.Name) > maxName {
+			return fmt.Errorf("portable: table %.80q: the name of column %.40q... takes %d bytes, and a dump holds up to %d KiB", name, c.Name, len(c.Name), maxName>>10)
+		}
+		depth := 0
+		for t := &c.Type; t.Elem != nil; t = t.Elem {
+			if depth++; depth > maxDepth {
+				return fmt.Errorf("table %.80q, column %.80q: %w", name, c.Name, errTooDeep)
+			}
+		}
+	}
+	return nil
+}
+
 // --- column-type framing ---
 
 func writeColumn(w io.Writer, c schema.Column) error {
@@ -336,12 +376,17 @@ func writeColumn(w io.Writer, c schema.Column) error {
 	return writeByte(w, nullable)
 }
 
-func readColumn(r *bufio.Reader) (schema.Column, error) {
-	name, err := readString(r)
+// readColumn reads a column, or the elements of an array that is itself
+// inside depth others.
+func readColumn(r *bufio.Reader, depth int) (schema.Column, error) {
+	if depth > maxDepth {
+		return schema.Column{}, errTooDeep
+	}
+	name, err := readName(r)
 	if err != nil {
 		return schema.Column{}, err
 	}
-	kind, err := readString(r)
+	kind, err := readName(r)
 	if err != nil {
 		return schema.Column{}, err
 	}
@@ -363,7 +408,7 @@ func readColumn(r *bufio.Reader) (schema.Column, error) {
 	}
 	var elem *schema.Type
 	if hasElem == 1 {
-		elemCol, err := readColumn(r)
+		elemCol, err := readColumn(r, depth+1)
 		if err != nil {
 			return schema.Column{}, err
 		}
@@ -418,11 +463,37 @@ func readString(r *bufio.Reader) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	buf := make([]byte, n)
-	if _, err := io.ReadFull(r, buf); err != nil {
+	return readBytes(r, n)
+}
+
+// readBytes reads n bytes. The file says what n is, so room is made for
+// firstPiece at most, and then for as much again as has arrived.
+func readBytes(r *bufio.Reader, n uint64) (string, error) {
+	buf := make([]byte, min(n, firstPiece))
+	for have := 0; ; {
+		if _, err := io.ReadFull(r, buf[have:]); err != nil {
+			return "", err
+		}
+		have = len(buf)
+		left := n - uint64(have)
+		if left == 0 {
+			return string(buf), nil
+		}
+		more := int(min(left, uint64(have)))
+		buf = slices.Grow(buf, more)[:have+more]
+	}
+}
+
+// readName reads the name of a table, a column, a type or a dbdr.
+func readName(r *bufio.Reader) (string, error) {
+	n, err := readVarint(r)
+	if err != nil {
 		return "", err
 	}
-	return string(buf), nil
+	if n > maxName {
+		return "", fmt.Errorf("portable: a name of %d bytes, and none is longer than %d KiB: the file is damaged, or was not written by dbdr", n, maxName>>10)
+	}
+	return readBytes(r, n)
 }
 
 func writeInt64(w io.Writer, v int64) error {
@@ -690,19 +761,21 @@ func decodeArray(r *bufio.Reader, version int, t schema.Type) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	out := make([]any, n)
-	for i := range out {
+	out := make([]any, 0, min(n, 1024)) // the file says what n is
+	for range n {
 		if version >= formatver.WideValues {
 			if mark, err := r.ReadByte(); err != nil {
 				return nil, err
 			} else if mark == 0 {
+				out = append(out, nil)
 				continue
 			}
 		}
-		out[i], err = decodeValue(r, version, elemType)
+		v, err := decodeValue(r, version, elemType)
 		if err != nil {
 			return nil, err
 		}
+		out = append(out, v)
 	}
 	return out, nil
 }
@@ -712,28 +785,39 @@ func decodeArray(r *bufio.Reader, version int, t schema.Type) (any, error) {
 // not decode. That is what tells a damaged file from a failed server in
 // dbdr's exit status.
 
+func unreadable(err error) error {
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		err = fmt.Errorf("the file ends too early, it is cut short or damaged: %w", io.ErrUnexpectedEOF)
+	}
+	return exitcode.Wrap(exitcode.Archive, err)
+}
+
 // Header reads the stream's header: the format version and the dbdr
-// that wrote it. A stream from before headers existed reports version 0.
+// that wrote it. A stream from before headers existed reports version 0,
+// and an empty one io.EOF.
 func (r *Reader) Header() (version int, writer string, err error) {
+	if _, err := r.r.Peek(1); err != nil && !r.headerDone {
+		return 0, "", exitcode.Wrap(exitcode.Archive, err)
+	}
 	version, writer, err = r.header()
-	return version, writer, exitcode.Wrap(exitcode.Archive, err)
+	return version, writer, unreadable(err)
 }
 
 // NextTable reads the next table section's name and columns. ok is
 // false at the end of the stream.
 func (r *Reader) NextTable() (name string, columns []schema.Column, ok bool, err error) {
 	name, columns, ok, err = r.nextTable()
-	return name, columns, ok, exitcode.Wrap(exitcode.Archive, err)
+	return name, columns, ok, unreadable(err)
 }
 
 // NextRow reads the current table's next row. ok is false at the end of
 // the table.
 func (r *Reader) NextRow(columns []schema.Column) (values []any, ok bool, err error) {
 	values, ok, err = r.nextRow(columns)
-	return values, ok, exitcode.Wrap(exitcode.Archive, err)
+	return values, ok, unreadable(err)
 }
 
 // SkipTable reads past the rest of the current table's rows.
 func (r *Reader) SkipTable(columns []schema.Column) error {
-	return exitcode.Wrap(exitcode.Archive, r.skipTable(columns))
+	return unreadable(r.skipTable(columns))
 }

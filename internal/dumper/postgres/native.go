@@ -41,6 +41,7 @@ import (
 	"fmt"
 	"github.com/littlebitlabs/dbdr/internal/exitcode"
 	"github.com/littlebitlabs/dbdr/internal/formatver"
+	"github.com/littlebitlabs/dbdr/internal/jsonentry"
 	"github.com/littlebitlabs/dbdr/internal/safe"
 	"io"
 	"maps"
@@ -234,7 +235,7 @@ func (d *Dumper) DumpNative(ctx context.Context, zipPath string, cfg *config.Con
 	if len(columns.Tables) > 0 && !archive.Whole() {
 		cw, err := archive.Entry(prefix + config.NativeColumnsEntry)
 		if err == nil {
-			err = json.NewEncoder(cw).Encode(columns)
+			err = jsonentry.Encode(cw, config.NativeColumnsEntry, columns, "Dump the tables in groups, with --include-table")
 		}
 		if err == nil {
 			err = archive.EndEntry()
